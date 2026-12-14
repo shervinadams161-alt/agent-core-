@@ -44,5 +44,9 @@ class StateError(AgentCoreError):
     """Invalid lifecycle state transition."""
 
 
+class PlanningError(AgentCoreError):
+    """No valid, constraint-satisfying plan could be produced."""
+
+
 class PersistenceError(AgentCoreError):
     """Persistence layer failure (corrupt data, IO error)."""

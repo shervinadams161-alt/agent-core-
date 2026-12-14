@@ -1,4 +1,4 @@
-"""Agent Core — Phase 4 validation baseline.
+"""Agent Core — offline-first orchestration and goal-oriented reasoning.
 
 Stdlib-only library covering orchestration, lifecycle, memory, tool
 governance, multi-agent execution, API facade, persistence, provider
@@ -18,6 +18,7 @@ from agent_core.errors import (
     ConfigurationError,
     NotFoundError,
     PersistenceError,
+    PlanningError,
     ProviderError,
     StateError,
     TimeoutError,
@@ -32,6 +33,37 @@ from agent_core.api import AgentAPI
 from agent_core.persistence import FileStore
 from agent_core.providers import FakeTransport, MockProvider, Provider, ProviderResponse
 from agent_core.security import SecretRedactor, keys_match, validate_identifier, validate_input, validate_timeout
+from agent_core.reasoning import (
+    DecisionEngine,
+    DecisionRecord,
+    DependencyGraph,
+    DeterministicPlanningStrategy,
+    EvaluationCriteria,
+    EvaluationResult,
+    ExecutionStatus,
+    Goal,
+    GoalManager,
+    GoalRunResult,
+    GoalRunner,
+    GoalStatus,
+    Plan,
+    PlanExecutionResult,
+    PlanExecutor,
+    PlanProposal,
+    PlanValidation,
+    PlanningContext,
+    PlanningEngine,
+    PlanningRequest,
+    PlanningStrategy,
+    ReasoningConfig,
+    ScriptedPlanningStrategy,
+    SelfEvaluator,
+    TaskContext,
+    TaskHandler,
+    TaskOutcome,
+    TaskRunStatus,
+    TaskSpec,
+)
 
 __version__ = "0.1.0"
 __all__ = [
@@ -42,6 +74,7 @@ __all__ = [
     "ConfigurationError",
     "NotFoundError",
     "PersistenceError",
+    "PlanningError",
     "ProviderError",
     "StateError",
     "TimeoutError",
@@ -68,4 +101,33 @@ __all__ = [
     "validate_identifier",
     "validate_input",
     "validate_timeout",
+    "ReasoningConfig",
+    "DecisionEngine",
+    "DecisionRecord",
+    "DependencyGraph",
+    "DeterministicPlanningStrategy",
+    "EvaluationCriteria",
+    "EvaluationResult",
+    "ExecutionStatus",
+    "Goal",
+    "GoalManager",
+    "GoalRunResult",
+    "GoalRunner",
+    "GoalStatus",
+    "Plan",
+    "PlanExecutionResult",
+    "PlanExecutor",
+    "PlanProposal",
+    "PlanValidation",
+    "PlanningContext",
+    "PlanningEngine",
+    "PlanningRequest",
+    "PlanningStrategy",
+    "ScriptedPlanningStrategy",
+    "SelfEvaluator",
+    "TaskContext",
+    "TaskHandler",
+    "TaskOutcome",
+    "TaskRunStatus",
+    "TaskSpec",
 ]

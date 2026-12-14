@@ -10,7 +10,8 @@ class TestPublicAPI(unittest.TestCase):
             "Agent", "AgentConfig", "AgentAPI", "AgentState", "AuditEntry",
             "FileStore", "MemoryManager", "Message", "MultiAgentSystem",
             "MockProvider", "Provider", "ProviderResponse", "Tool", "ToolRegistry",
-            "Orchestrator", "Task", "TaskStatus", "PersistenceError", "StateError",
+            "Orchestrator", "Task", "TaskStatus", "PersistenceError", "PlanningError", "StateError",
+            "GoalManager", "PlanningEngine", "GoalRunner", "PlanExecutor", "ReasoningConfig",
             "SecretRedactor", "validate_input", "validate_timeout",
         ):
             with self.subTest(name=name):
