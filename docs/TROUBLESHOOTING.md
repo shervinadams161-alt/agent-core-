@@ -16,7 +16,9 @@ how to diagnose them, and what the runtime is actually doing.
    code/classification, attempts/retries, routing explanation) and `proposals`.
 5. Server logs — structured JSON: `router.decision`, `router.retry`,
    `router.provider_failure`, `model.context_built`, `model.request_failed`,
-   `model.routing_failed`. Prompt content is not logged.
+   `model.routing_failed`; at DEBUG level the Anthropic provider also emits
+   `provider.request` (provider/model/request id/message and tool counts — no
+   prompt content, no headers). Prompt content is not logged.
 
 ## Task fails with `no_compatible_provider`
 
