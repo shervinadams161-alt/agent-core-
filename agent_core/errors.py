@@ -78,6 +78,12 @@ class ToolNotRegisteredError(NotFoundError):
     code = "tool_not_registered"
 
 
+class ToolDisabledError(ConflictError):
+    """The tool exists but is disabled: it cannot be executed or newly granted."""
+
+    code = "tool_disabled"
+
+
 class ApprovalRequiredError(AgentCoreError):
     """The operation needs an operator approval before it may run."""
 

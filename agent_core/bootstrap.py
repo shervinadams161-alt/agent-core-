@@ -53,6 +53,8 @@ from .tasks.queue import TaskQueue
 from .tasks.service import TaskService
 from .tasks.steps import StepService
 from .tools.builtin import make_default_registry
+from .tools.extensions import ExtensionHost
+from .tools.governance import ToolGovernanceService
 from .tools.memory import MemoryRecallTool, MemoryRememberTool
 from .tools.registry import ToolRegistry
 
@@ -65,6 +67,8 @@ class Container:
     db: SqliteDatabase
     uow: SqliteUnitOfWork
     registry: ToolRegistry
+    tool_governance: ToolGovernanceService
+    extensions: ExtensionHost
     events: EventBus
     tracer: Tracer
     logger: JsonLogger
@@ -278,6 +282,16 @@ def build_container(
     tool_registry = registry or make_default_registry()
     events = EventBus(uow.events, clock=clock)
     tracer = Tracer()
+    tool_governance = ToolGovernanceService(tool_registry, events=events, clock=clock)
+    # No extension is activated here: the host only knows how to enforce the
+    # allowlist for extensions an embedder chooses to activate.
+    extensions = ExtensionHost(
+        tool_registry,
+        events=events,
+        allowlist=settings.extension_allowlist,
+        allowed_capabilities=settings.extension_capabilities,
+        clock=clock,
+    )
 
     agents = AgentService(uow, tool_registry, events=events, clock=clock)
     sessions = SessionService(
@@ -375,6 +389,8 @@ def build_container(
         db=db,
         uow=uow,
         registry=tool_registry,
+        tool_governance=tool_governance,
+        extensions=extensions,
         events=events,
         tracer=tracer,
         logger=log,

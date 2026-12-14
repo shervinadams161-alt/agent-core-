@@ -35,15 +35,23 @@ bearer token can create agents, sessions and tasks; only a caller with the
   no runtime path, by which an agent or a task can grant itself tools. The
   `AgentService.update_permissions` method is only called from the
   operator-gated route.
-- Tool grants are validated against the registry; unknown tools are rejected.
+- Tool grants are validated against the registry; unknown tools are rejected
+  (`tool_not_registered`) and so are disabled tools (`tool_disabled`). A grant
+  made before a tool was disabled is kept, but the tool cannot execute while
+  it is disabled.
 - Calls are bounded by `max_tool_calls_per_task` (default 10, max 1000);
   exceeding it fails the task with `tool_budget_exceeded`.
 
 ### Sensitive tools and approvals
 
-- Tools carry a `sensitive` flag in their `ToolSpec`. A granted sensitive
-  tool cannot run until an operator explicitly approves a request scoped to
-  that task, that tool and **the exact arguments** being executed.
+- Tools carry a `sensitive` flag and a `risk` level (`low`, `medium`, `high`,
+  `critical`) in their `ToolSpec`. A granted tool cannot run until an operator
+  explicitly approves a request scoped to that task, that tool and **the exact
+  arguments** being executed when the tool is `sensitive` **or** its risk is
+  `high`/`critical`. The risk level is copied onto the approval (and into the
+  `approval.requested` event) when the request is made, so a decision can be
+  audited in the context it was taken in. A risk level never widens access:
+  it can only add the approval requirement.
 - **Argument binding is enforced twice**: the runtime only looks up approvals
   whose stored arguments are structurally equal to the step's arguments, and
   the permission policy independently compares the approved arguments with the
@@ -87,6 +95,36 @@ bearer token can create agents, sessions and tasks; only a caller with the
   stored or returned.
 - Every execution — including denials — is persisted (`tool_executions`) and
   emitted as an event (`tool.executed` / `tool.denied`).
+
+### Tool governance, output validation and extensions (Phase 3)
+
+- **Enable state.** A tool can be disabled by an operator
+  (`PATCH /v1/tools/{name}`). A disabled tool stays discoverable but the
+  registry refuses to execute it — the tool body never runs — and it cannot be
+  granted to an agent. It is not advertised to a model, so a model cannot
+  propose it; a proposal that names it anyway fails with `tool_disabled`. Every
+  change emits `tool.enabled` / `tool.disabled` with the actor.
+- **Output validation.** A successful result is validated against the tool's
+  declared `output_schema` (the same JSON-Schema subset as inputs, unknown
+  properties rejected). A result that does not match is turned into an
+  `invalid_output` failure; the details carry the offending path, never the
+  output itself. A tool cannot return one shape and declare another.
+- **Extensions.** Third-party tools can only enter through `ExtensionHost`:
+  the extension must be on the explicit allowlist
+  (`AGENT_CORE_EXTENSION_ALLOWLIST`, empty by default), every capability it
+  declares (`filesystem`, `network`, `browser`, `terminal`,
+  `external_service`, `memory`) must be granted
+  (`AGENT_CORE_EXTENSION_CAPABILITIES`, empty by default), and its tool names
+  must be namespaced under the extension name, so it can never shadow a
+  built-in tool. **Every extension tool is forced `sensitive` with a risk of
+  at least `high`**, whatever it declares. Activation and deactivation are
+  audited (`extension.activated` / `extension.deactivated`). No extension is
+  shipped with this repository, and the host is an admission control, not a
+  sandbox — see the gaps below.
+- **Audit trail.** `GET /v1/audit` exposes the append-only event log by
+  category (`permissions`, `approvals`, `tools`, `memory`, `sessions`, `tasks`)
+  with cursor paging. It requires the operator key because event payloads can
+  contain tool arguments, approval arguments and memory content.
 
 ### API and secrets
 
@@ -304,9 +342,16 @@ only to agents whose input you trust. See [`MEMORY.md`](MEMORY.md).
   scoping in Phase 1. An attacker holding the bearer token can act as any
   agent on the API; the operator key is the only privilege split.
 - **No sandboxing of tool code** — tools run in the API/runtime process with
-  its privileges. Phase 1 tools are safe by construction; any future tool
-  that touches the host, filesystem or network must bring its own isolation
+  its privileges. Built-in tools are safe by construction; the extension host
+  decides *whether* an extension may be activated and forces the approval
+  gate, but it does not isolate the code it admits. Any future tool that
+  touches the host, filesystem or network must bring its own isolation
   (e.g. the dev-environment sandbox) and review.
+- **Tool enable state is process-local** — a disabled tool is remembered in
+  memory only and is enabled again after a restart. Use the allowlist
+  configuration (`AGENT_CORE_EXTENSION_ALLOWLIST`) for a durable decision.
+- **Audit payloads are stored as emitted** — the audit view filters and pages
+  events, it does not redact them; treat the operator key as the boundary.
 - **SQLite file is unencrypted** — anyone who can read `var/agent_core.db`
   sees all state. Filesystem permissions are the protection.
 - **Lazy expiry** — approvals are enforced only when read

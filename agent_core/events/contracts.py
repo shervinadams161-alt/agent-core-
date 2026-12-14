@@ -58,6 +58,66 @@ class EventType:
     MEMORY_EXPIRED = "memory.expired"
     MEMORY_EVICTED = "memory.evicted"
     MEMORY_ACCESS_DENIED = "memory.access_denied"
+    # ---- Phase 3: tool governance and extensions ----
+    TOOL_ENABLED = "tool.enabled"
+    TOOL_DISABLED = "tool.disabled"
+    EXTENSION_ACTIVATED = "extension.activated"
+    EXTENSION_DEACTIVATED = "extension.deactivated"
+
+
+#: Audit views over the append-only event log: category -> event type names.
+#: A category is a named slice of the log, never a new store; ``GET /v1/audit``
+#: filters the same events the runtime already emits.
+AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "permissions": (
+        EventType.AGENT_REGISTERED,
+        EventType.AGENT_PERMISSIONS_CHANGED,
+        EventType.AGENT_MODEL_CONFIG_CHANGED,
+        EventType.TOOL_ENABLED,
+        EventType.TOOL_DISABLED,
+        EventType.EXTENSION_ACTIVATED,
+        EventType.EXTENSION_DEACTIVATED,
+    ),
+    "approvals": (
+        EventType.APPROVAL_REQUESTED,
+        EventType.APPROVAL_DECIDED,
+        EventType.TASK_STEP_AWAITING_APPROVAL,
+        EventType.PROPOSAL_AWAITING_APPROVAL,
+        EventType.PROPOSAL_REJECTED,
+    ),
+    "tools": (
+        EventType.TOOL_EXECUTED,
+        EventType.TOOL_DENIED,
+    ),
+    "memory": (
+        EventType.MEMORY_CREATED,
+        EventType.MEMORY_UPDATED,
+        EventType.MEMORY_SUPERSEDED,
+        EventType.MEMORY_DELETED,
+        EventType.MEMORY_EXPIRED,
+        EventType.MEMORY_EVICTED,
+        EventType.MEMORY_ACCESS_DENIED,
+    ),
+    "sessions": (
+        EventType.SESSION_CREATED,
+        EventType.SESSION_STATUS_CHANGED,
+        EventType.SESSION_EXPIRED,
+    ),
+    "tasks": (
+        EventType.TASK_CREATED,
+        EventType.TASK_STATUS_CHANGED,
+        EventType.TASK_ATTEMPT_STARTED,
+        EventType.TASK_ATTEMPT_FINISHED,
+        EventType.TASK_RETRY_SCHEDULED,
+        EventType.TASK_RECOVERED,
+        EventType.TASK_STEPS_CREATED,
+        EventType.TASK_STEP_STARTED,
+        EventType.TASK_STEP_SUCCEEDED,
+        EventType.TASK_STEP_FAILED,
+        EventType.TASK_STEP_CANCELLED,
+        EventType.TASK_STEP_RESET,
+    ),
+}
 
 
 def proposal_event(status: Any) -> str:

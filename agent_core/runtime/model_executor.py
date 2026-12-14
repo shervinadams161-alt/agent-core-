@@ -231,16 +231,17 @@ class ModelTaskRunner(RuntimeSupport):
         return f"task:{task_id}:tool:{position}"
 
     def _available_tool_definitions(self, agent: Agent) -> tuple[ToolDefinition, ...]:
-        """Tool schemas the model may see: only tools already granted to the agent.
+        """Tool schemas the model may see: granted tools that are also enabled.
 
         Ungranted tools are never advertised (default-deny is enforced twice:
         the model is not told about them, and the policy denies any proposal
-        that names one anyway).
+        that names one anyway).  Disabled tools are withheld for the same
+        reason: the registry refuses them even if the model proposes them.
         """
         specs = [
             self._registry.spec(name)
             for name in sorted(agent.allowed_tools)
-            if self._registry.has(name)
+            if self._registry.is_enabled(name)
         ]
         return tuple(ToolDefinition.from_spec(spec) for spec in specs)
 
@@ -793,7 +794,7 @@ class ModelTaskRunner(RuntimeSupport):
             self._approvals.latest_for_task_tool(
                 task.id, proposal.tool_name, arguments=proposal.arguments
             )
-            if spec.sensitive
+            if spec.requires_approval
             else None
         )
         decision = check_tool_permission(
@@ -803,7 +804,13 @@ class ModelTaskRunner(RuntimeSupport):
         if not decision.allowed:
             if decision.reason in APPROVAL_REQUEST_REASONS:
                 return self._park_proposal_for_approval(
-                    task, agent, session, proposal, trace_id=trace_id, executed=executed
+                    task,
+                    agent,
+                    session,
+                    proposal,
+                    risk=spec.risk.value,
+                    trace_id=trace_id,
+                    executed=executed,
                 )
             # Hard denial: rejected/expired/cancelled approval or missing grant.
             target = (
@@ -972,6 +979,7 @@ class ModelTaskRunner(RuntimeSupport):
         session: Session,
         proposal: ToolProposal,
         *,
+        risk: str,
         trace_id: str,
         executed: list[dict[str, Any]],
     ) -> ExecutionReport:
@@ -986,9 +994,10 @@ class ModelTaskRunner(RuntimeSupport):
                 tool_name=proposal.tool_name,
                 arguments=proposal.arguments,
                 reason=(
-                    f"model-proposed tool {proposal.tool_name} is marked sensitive "
-                    "and requires operator approval"
+                    f"model-proposed tool {proposal.tool_name} requires operator "
+                    f"approval (risk: {risk})"
                 ),
+                risk=risk,
                 trace_id=trace_id,
             )
         if proposal.status is ProposalStatus.PENDING or proposal.approval_id != pending.id:

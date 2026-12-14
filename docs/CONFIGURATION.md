@@ -19,7 +19,7 @@ and non-secret defaults only — never commit a real key.
 | `AGENT_CORE_API_HOST` | `127.0.0.1` | Non-loopback binds require `AGENT_CORE_API_TOKEN` |
 | `AGENT_CORE_API_PORT` | `8430` | `0..65535` (`0` = ephemeral) |
 | `AGENT_CORE_API_TOKEN` | unset | Bearer token for all non-public routes |
-| `AGENT_CORE_OPERATOR_KEY` | unset | `X-Operator-Key` for permission/model-config changes and approval decisions; **disabled when unset** |
+| `AGENT_CORE_OPERATOR_KEY` | unset | `X-Operator-Key` for permission/model-config changes, tool enable/disable, the audit trail and approval decisions; **disabled when unset** |
 | `AGENT_CORE_LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 | `AGENT_CORE_MAX_BODY_BYTES` | `262144` | `>= 1024` |
 | `AGENT_CORE_APPROVAL_TTL_SECONDS` | `900` | `1..86400` |
@@ -52,6 +52,20 @@ Per-record values (`scope`, `kind`, `key`, `tags`, `importance`,
 `confidence`, `expires_at` / `ttl_seconds`, `on_conflict`) are set on the
 record (`POST /v1/memories` or the `memory.remember` tool). See
 [`MEMORY.md`](MEMORY.md).
+
+## Tool extensions (`Settings`)
+
+| Variable | Default | Bounds / notes |
+|---|---|---|
+| `AGENT_CORE_EXTENSION_ALLOWLIST` | empty | Comma-separated extension names that `ExtensionHost` may activate; each must match `^[a-z0-9][a-z0-9_.-]{0,63}$`. **Empty means no extension can be activated** |
+| `AGENT_CORE_EXTENSION_CAPABILITIES` | empty | Comma-separated capabilities an extension may declare: `filesystem`, `network`, `browser`, `terminal`, `external_service`, `memory`; an unknown value is a `ConfigError`. An extension that declares a capability outside this set is refused |
+
+Both are reported by `GET /v1/config` under `extensions`. The allowlist is the
+durable counterpart to the process-local enable state: a tool disabled with
+`PATCH /v1/tools/{name}` is enabled again after a restart, an extension that is
+not on the allowlist can never be activated. Activating an extension is a
+programmatic call (`container.extensions.activate(extension)`); no extension
+ships with this repository.
 
 ## Model routing and provider selection (`Settings` + `providers/config.py`)
 

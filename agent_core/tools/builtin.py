@@ -7,8 +7,9 @@ external service:
 * ``time.now`` — returns the current UTC time.
 * ``math.evaluate`` — evaluates a restricted arithmetic expression (no eval).
 * ``text.summarize`` — deterministic word/character statistics.
-* ``mock.publish_report`` — **sensitive**: simulated external side effect that
-  always requires operator approval (demonstrates the approval gate).
+* ``mock.publish_report`` — **sensitive**, risk ``high``: simulated external
+  side effect that always requires operator approval (demonstrates the
+  approval gate).
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from .base import ToolContext, ToolError, ToolResult, ToolSpec
+from .base import RiskLevel, ToolContext, ToolError, ToolResult, ToolSpec
 from .registry import ToolRegistry
 
 
@@ -40,6 +41,7 @@ class EchoTool:
             "type": "object",
             "properties": {"message": {"type": "string"}},
             "required": ["message"],
+            "additionalProperties": False,
         },
         tags=("mock", "safe"),
     )
@@ -57,6 +59,7 @@ class TimeNowTool:
             "type": "object",
             "properties": {"utc": {"type": "string"}},
             "required": ["utc"],
+            "additionalProperties": False,
         },
         tags=("mock", "safe"),
     )
@@ -133,6 +136,7 @@ class MathEvaluateTool:
             "type": "object",
             "properties": {"result": {"type": "number"}},
             "required": ["result"],
+            "additionalProperties": False,
         },
         tags=("mock", "safe"),
     )
@@ -168,6 +172,7 @@ class TextSummarizeTool:
                 "preview": {"type": "string"},
             },
             "required": ["words", "characters", "preview"],
+            "additionalProperties": False,
         },
         tags=("mock", "safe"),
     )
@@ -213,10 +218,14 @@ class MockPublishReportTool:
                 "channel": {"type": "string"},
                 "title": {"type": "string"},
                 "body_length": {"type": "integer"},
+                "simulated": {"type": "boolean"},
+                "task_id": {"type": "string"},
             },
             "required": ["published", "channel", "title"],
+            "additionalProperties": False,
         },
         sensitive=True,
+        risk=RiskLevel.HIGH,
         tags=("mock", "sensitive"),
     )
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from ..clock import Clock, SystemClock
@@ -52,7 +52,21 @@ class EventBus:
         return stored
 
     def list(
-        self, *, aggregate_id: str | None = None, event_type: str | None = None, limit: int = 1000
+        self,
+        *,
+        aggregate_id: str | None = None,
+        aggregate_type: str | None = None,
+        event_type: str | None = None,
+        event_types: Collection[str] | None = None,
+        after_id: int | None = None,
+        limit: int = 1000,
     ) -> list[dict[str, Any]]:
-        records = self._repo.list(aggregate_id=aggregate_id, event_type=event_type, limit=limit)
+        records = self._repo.list(
+            aggregate_id=aggregate_id,
+            aggregate_type=aggregate_type,
+            event_type=event_type,
+            event_types=event_types,
+            after_id=after_id,
+            limit=limit,
+        )
         return [r.to_dict() for r in records]

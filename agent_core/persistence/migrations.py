@@ -349,6 +349,17 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=5,
+        name="approval_risk_level",
+        sql=(
+            # Risk level of the tool an approval was requested for.  Rows
+            # created before risk levels existed were all for ``sensitive``
+            # tools, whose precise level is unknown: they backfill to the
+            # conservative ``high``.
+            "ALTER TABLE approvals ADD COLUMN risk TEXT NOT NULL DEFAULT 'high'",
+        ),
+    ),
 )
 
 

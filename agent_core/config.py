@@ -45,6 +45,9 @@ class Settings:
     memory_max_tokens: int = 1024
     memory_retrieval_limit: int = 8
     session_ttl_seconds: int = 0
+    # ---- Phase 3: tool governance and extensions ----
+    extension_allowlist: tuple[str, ...] = ()
+    extension_capabilities: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -107,6 +110,8 @@ class Settings:
             memory_max_tokens=_int("AGENT_CORE_MEMORY_MAX_TOKENS", "1024"),
             memory_retrieval_limit=_int("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT", "8"),
             session_ttl_seconds=_int("AGENT_CORE_SESSION_TTL_SECONDS", "0"),
+            extension_allowlist=_parse_list(source.get("AGENT_CORE_EXTENSION_ALLOWLIST")),
+            extension_capabilities=_parse_list(source.get("AGENT_CORE_EXTENSION_CAPABILITIES")),
         )
         settings.validate()
         return settings
@@ -176,6 +181,24 @@ class Settings:
             raise ConfigError("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT must be 1..50")
         if not (0 <= self.session_ttl_seconds <= 365 * 86400):
             raise ConfigError("AGENT_CORE_SESSION_TTL_SECONDS must be 0..31536000 (0 = no expiry)")
+        from .errors import ValidationError
+        from .tools.extensions import ExtensionManifest, parse_capability
+
+        for name in self.extension_allowlist:
+            try:
+                ExtensionManifest(name=name, version="0")
+            except ValidationError as exc:
+                raise ConfigError(
+                    f"AGENT_CORE_EXTENSION_ALLOWLIST contains an invalid extension name: {name!r}"
+                ) from exc
+        for capability in self.extension_capabilities:
+            try:
+                parse_capability(capability)
+            except ValidationError as exc:
+                raise ConfigError(
+                    "AGENT_CORE_EXTENSION_CAPABILITIES contains an unknown capability: "
+                    f"{capability!r}"
+                ) from exc
 
     def to_public_dict(self) -> dict[str, object]:
         """Config snapshot safe to return over HTTP: secrets reduced to presence flags."""
@@ -216,7 +239,18 @@ class Settings:
                 "retrieval_limit": self.memory_retrieval_limit,
             },
             "sessions": {"ttl_seconds": self.session_ttl_seconds},
+            "extensions": {
+                "allowlist": list(self.extension_allowlist),
+                "capabilities": list(self.extension_capabilities),
+            },
         }
+
+
+def _parse_list(raw: str | None) -> tuple[str, ...]:
+    """Split a comma-separated environment value into a tuple of trimmed items."""
+    if not raw:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
 def _parse_bool(raw: str | None, *, default: bool, name: str) -> bool:

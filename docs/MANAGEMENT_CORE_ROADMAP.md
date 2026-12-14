@@ -193,7 +193,7 @@ Deviations from the design above, recorded as limitations:
   model immune to instructions hidden in record content; `shared` records are
   readable by every agent.
 
-## Increment 3 — Tool and permission hardening (`planned`)
+## Increment 3 — Tool and permission hardening (`done` — 2026-12-14)
 
 Closes G and H.
 
@@ -208,6 +208,74 @@ Closes G and H.
 
 Tests: risk matrix, disabled tools, timeout behaviour, output validation,
 extension host allowlist and forced sensitivity, audit categories and cursor.
+
+### Delivered (what the code actually does)
+
+* `RiskLevel` (`low`, `medium`, `high`, `critical`) on `ToolSpec`;
+  `ToolSpec.requires_approval` is true for `sensitive` tools **or** risk
+  `high`/`critical`. `check_tool_permission` gates on it — the grant is still
+  checked first and is never waived — and returns the level on the decision.
+  `ApprovalService.request` copies it onto the approval and into
+  `approval.requested`; migration v5 `approval_risk_level` adds
+  `approvals.risk` (`NOT NULL DEFAULT 'high'`, so earlier approvals backfill
+  to the conservative level). Built-ins: `mock.publish_report` `high`,
+  `memory.remember` `medium`, everything else `low`.
+* Enable state in `ToolRegistry` (`is_enabled`, `set_enabled`): a disabled
+  tool stays registered and discoverable, but `execute` returns a
+  `tool_disabled` failure before the tool body runs, `AgentService` refuses to
+  grant it (`409 tool_disabled`, stored grants unchanged), `ModelTaskRunner`
+  does not advertise it, and the API reports it (`GET /v1/tools`,
+  `GET /v1/tools/{name}`, `GET /v1/agents/{id}/configuration`). The operator
+  route `PATCH /v1/tools/{name}` goes through `ToolGovernanceService`, which
+  emits `tool.enabled` / `tool.disabled` on every change.
+* Output validation: `ToolRegistry.execute` validates every successful result
+  against a declared `output_schema` (same JSON-Schema subset as inputs, with
+  `type` lists supported) and turns a mismatch into `invalid_output` whose
+  details carry the path, never the output. Tools without an
+  `output_schema` are not checked. This found and fixed real schema drift in
+  `mock.publish_report` and both memory tools.
+* `ExtensionManifest`, `ToolExtension` Protocol and `ExtensionHost`:
+  activation requires the extension name to be on
+  `AGENT_CORE_EXTENSION_ALLOWLIST` and every declared capability to be in
+  `AGENT_CORE_EXTENSION_CAPABILITIES` (both empty by default), tool names must
+  be namespaced under the extension name, activation is all-or-nothing, and
+  every tool is wrapped so it is forced `sensitive` with risk at least `high`.
+  `extension.activated` / `extension.deactivated` are emitted. No extension
+  is implemented.
+* Audit: `AUDIT_CATEGORIES` (`permissions`, `approvals`, `tools`, `memory`,
+  `sessions`, `tasks`); the event repository and `EventBus.list` gain
+  `event_types`, `aggregate_type` and an exclusive `after_id` cursor;
+  `GET /v1/audit` (operator key) filters by category, pages with
+  `cursor` / `next_cursor` / `has_more`, and accepts `aggregate_type` /
+  `aggregate_id`.
+* Documentation: API, SECURITY, CONFIGURATION, ARCHITECTURE, LIMITATIONS,
+  DEVELOPMENT, TROUBLESHOOTING, README and `.env.example` updated.
+
+Deviations from the design above, recorded as limitations:
+
+* the timeout item was already delivered in Increment 1 (registry-bounded
+  execution, `tool_timeout`, late result discarded); Increment 3 adds no
+  timeout code and relies on the existing `tests/unit/test_timeouts.py`;
+* the enable state is process-local: it is not persisted and does not survive
+  a restart; a tool disabled while a task is running that tool is not
+  interrupted, and earlier grants are kept (they become effective again on
+  re-enable);
+* risk levels are declared by the tool author and never inferred from code;
+  an extension's declared level is only raised, never trusted to be lower;
+* the extension host is admission control, not a sandbox, and activation is a
+  programmatic call — there is no HTTP endpoint for extensions;
+* the audit endpoint is operator-only (event payloads can contain tool
+  arguments, approval arguments and memory content) and its categories are a
+  fixed mapping in code;
+* output validation checks shape after the tool has run; it contains the
+  result, it does not prevent side effects.
+
+Test status after Increment 3 (executed in this session, offline): 996
+passed, 19 skipped; `ruff format --check`, `ruff check` and `mypy` clean.
+New suites: `test_tool_risk.py`, `test_tool_governance.py`,
+`test_tool_output_validation.py`, `test_extensions.py`, `test_audit_api.py`,
+`test_migration_v5.py`, and the extension settings in
+`test_configuration.py`.
 
 ## Increment 4 — Observability, API hardening, configuration (`planned`)
 

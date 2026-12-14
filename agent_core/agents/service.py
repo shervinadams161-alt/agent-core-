@@ -17,7 +17,13 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..clock import Clock, SystemClock
-from ..errors import ConflictError, NotFoundError, ToolNotRegisteredError, ValidationError
+from ..errors import (
+    ConflictError,
+    NotFoundError,
+    ToolDisabledError,
+    ToolNotRegisteredError,
+    ValidationError,
+)
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..lifecycle.machines import agent_machine
@@ -101,6 +107,12 @@ class AgentService:
             raise ToolNotRegisteredError(
                 f"cannot grant unknown tool(s): {', '.join(unknown)}",
                 details={"tools": unknown},
+            )
+        disabled = sorted(t for t in allowed_tools if not self._registry.is_enabled(t))
+        if disabled:
+            raise ToolDisabledError(
+                f"cannot grant disabled tool(s): {', '.join(disabled)}",
+                details={"tools": disabled},
             )
 
     # -- commands -----------------------------------------------------------
@@ -315,14 +327,16 @@ class AgentService:
         """Retrieve an agent's effective configuration including tool schemas."""
         agent = self.get(agent_id)
         tools = [
-            spec.to_dict()
+            {**spec.to_dict(), "enabled": self._registry.is_enabled(spec.name)}
             for spec in self._registry.list_specs()
             if spec.name in agent.allowed_tools
         ]
+        disabled_tools = sorted(tool["name"] for tool in tools if not tool["enabled"])
         return {
             "agent": agent.to_dict(),
             "effective_permissions": {
                 "allowed_tools": sorted(agent.allowed_tools),
+                "disabled_tools": disabled_tools,
                 "max_tool_calls_per_task": agent.max_tool_calls_per_task,
                 "default_policy": "deny",
             },

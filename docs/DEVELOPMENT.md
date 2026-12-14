@@ -78,7 +78,10 @@ curl -s -X POST http://127.0.0.1:8430/v1/agents \
   expiry (`test_memory_store.py` — one contract suite run against both
   backends, `test_memory_retrieval.py`, `test_memory_service.py`,
   `test_memory_tools.py`, `test_memory_model_context.py`,
-  `test_api_memory.py`, `test_session_expiry.py`, `test_migration_v4.py`).
+  `test_api_memory.py`, `test_session_expiry.py`, `test_migration_v4.py`),
+  and tool / permission hardening (`test_tool_risk.py`,
+  `test_tool_governance.py`, `test_tool_output_validation.py`,
+  `test_extensions.py`, `test_audit_api.py`, `test_migration_v5.py`).
 - No test constructs a service directly: use the `tests/conftest.py` fixtures
   (`settings`, `container`, `manual_clock`, `clock_container`).
 - `tests/integration/` — real HTTP over an ephemeral loopback port, full state
@@ -146,6 +149,15 @@ runs on push/PR) that runs `tests/integration/real_gemini` using the
   `InvalidTransitionError` for state conflicts; `NotFoundError` for missing
   entities) and let `api/` map them to HTTP via `errors.http_status`.
 - Never let a tool raise across the `Tool` boundary; return `ToolResult`.
+- A tool that declares an `output_schema` must return that shape: the registry
+  validates every successful result and turns a mismatch into `invalid_output`.
+  Keep the declared schema and the implementation in the same commit.
+- Tools that need host capabilities go through `ExtensionHost` (allowlist +
+  capability grants + forced approval gate); do not register them directly on
+  the built-in registry and do not relax the forced `sensitive` / risk >= `high`
+  wrapper.
+- Operator-only actions (grants, approval decisions, tool enable/disable, the
+  audit trail) stay behind `require_operator`.
 - New migrations are **append-only** (add a new `Migration`, never edit an
   existing one).
 - No secrets in code or committed state; no runtime dependencies without an

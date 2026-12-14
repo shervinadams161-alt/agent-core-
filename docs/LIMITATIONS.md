@@ -54,6 +54,24 @@ a deliberate scope boundary or a gap to close in a later phase.
   worker sweep and an operator endpoint; expired sessions refuse new tasks.
 - See [`MEMORY.md`](MEMORY.md).
 
+## Implemented in Phase 3 Increment 3 (tool and permission hardening)
+
+- Risk levels on tools (`low` / `medium` / `high` / `critical`); an operator
+  approval is required for `sensitive` tools **or** risk `high`/`critical`,
+  and the level is recorded on the approval.
+- Registry enable state: a disabled tool cannot execute and cannot be newly
+  granted, is not advertised to a model, and is reported as disabled by
+  `GET /v1/tools` and `PATCH /v1/tools/{name}` (operator).
+- Output validation: a successful tool result is checked against the declared
+  `output_schema` (`invalid_output` on a mismatch).
+- `ExtensionManifest` / `ToolExtension` / `ExtensionHost`: explicit allowlist,
+  declared capabilities, namespaced tool names, every extension tool forced
+  sensitive with risk at least `high`, audited activation. No extension is
+  shipped.
+- `GET /v1/audit` (operator): category filter and cursor over the append-only
+  event log.
+- Tool timeouts were already delivered in Increment 1.
+
 ## Deliberately out of scope (not implemented)
 
 - **Autonomous multi-agent orchestration** — no orchestration, delegation,
@@ -66,7 +84,8 @@ a deliberate scope boundary or a gap to close in a later phase.
   mock tools (`echo`, `time.now`, `math.evaluate`, `text.summarize`, plus the
   sensitive simulation `mock.publish_report`). No shell, browser, terminal,
   filesystem, network or arbitrary code execution tool exists; no real
-  external publication/notification integration exists.
+  external publication/notification integration exists. The extension host is
+  the admission path for such tools, not an implementation of any of them.
 - **Semantic memory** — memory records exist (Increment 2) but retrieval is
   lexical only: no embeddings, no vector store, no semantic similarity, no
   automatic summarisation or knowledge base.
@@ -182,13 +201,23 @@ a deliberate scope boundary or a gap to close in a later phase.
   only.
 - **No request-id/correlation header propagation beyond `X-Trace-Id`** (and
   the generated `request_id` on model invocations).
+- **Tool enable state is process-local** — a disabled tool is enabled again
+  after a restart; use the extension allowlist for a durable decision.
+- **The audit view does not redact payloads** — it filters and pages the event
+  log as emitted (tool arguments, approval arguments and memory content can
+  appear), which is why it is operator-only.
+- **The extension host is not a sandbox** — it decides whether an extension
+  may be activated and forces the approval gate; admitted code runs in the
+  API/runtime process.
 
 ## Schema / validation limits
 
-- Tool input validation supports a **subset** of JSON Schema (`type`,
+- Tool input **and output** validation supports a **subset** of JSON Schema
+  (`type` — a single type or a list such as `["string", "null"]` —
   `properties`, `required`, `additionalProperties`, `enum`, string/number
   bounds, `items`, `maxItems`, `maxProperties`). Not supported: `oneOf`/`anyOf`/
   `allOf`, `pattern`/format, `$ref`, nested `required` beyond the subset.
+  Output validation applies only when a tool declares an `output_schema`.
 - Tool-plan tasks: one tool or up to 20 steps; no conditional/branching plan.
   Step dependencies may only point at earlier steps. A step may reference the
   output of an earlier step with a single `{"$from": ..., "path": ...}`
@@ -197,9 +226,10 @@ a deliberate scope boundary or a gap to close in a later phase.
 - Model-task input: `prompt` (<= 32000 chars), optional `provider`, `model`,
   `max_output_tokens` (1..32000); unknown keys ignored.
 - Schema migrations are append-only (v1 Phase 1, v2 Phase 2, v3 Phase 3
-  Increment 1, v4 Phase 3 Increment 2); no down-migrations. Tasks created
-  before v3 are backfilled with one attempt and `normal` priority; sessions
-  created before v4 never expire.
+  Increment 1, v4 Phase 3 Increment 2, v5 Phase 3 Increment 3); no
+  down-migrations. Tasks created before v3 are backfilled with one attempt and
+  `normal` priority; sessions created before v4 never expire; approvals created
+  before v5 backfill to risk `high`.
 - Memory records: content ≤ 8000 characters, `data` ≤ 16 KiB encoded, ≤ 20
   tags, key ≤ 128 characters, `ttl_seconds` ≤ 31 536 000, search limit ≤ 100.
 
@@ -260,6 +290,34 @@ a deliberate scope boundary or a gap to close in a later phase.
 - **"Act as agent" is a bearer-token claim** — over HTTP the acting agent is
   the `agent_id` in the request, as for the rest of the API; the operator key
   is the only privilege split.
+
+## Tool governance limitations (Phase 3 Increment 3)
+
+- **Risk levels are declared, not inferred** — the level comes from the
+  `ToolSpec` an operator or tool author wrote; nothing inspects a tool's code
+  to verify it. An extension's declared level is only ever raised (to at
+  least `high`), never trusted to be lower.
+- **Enable state is process-local and per registry** — it is not persisted,
+  not shared between processes, and lost on restart. Disabling a tool does not
+  cancel tasks already running it or revoke grants made earlier.
+- **Output validation checks shape, not truth** — a tool can return
+  well-typed wrong data; the schema cannot tell. Validation runs after the
+  tool has already run, so it contains the result, it does not prevent side
+  effects.
+- **Extensions run in-process** — the host enforces allowlist, capabilities,
+  namespacing and the approval gate, but provides no isolation, resource
+  limits or sandbox. An activated extension has the privileges of the
+  API/runtime process.
+- **Extension activation is programmatic** — there is no HTTP endpoint to
+  list or activate extensions; an embedder calls
+  `container.extensions.activate(...)` at startup.
+- **Audit categories are fixed** — the six categories are a constant mapping
+  in `events/contracts.py`; adding one is a code change, and events that
+  belong to no category are only visible through `GET /v1/events` or an
+  unfiltered `GET /v1/audit`.
+- **The audit cursor is the event id** — ids are monotonic per database, so a
+  cursor stays valid across restarts, but it is not a snapshot: events
+  inserted between two page requests appear on the later page.
 
 ## Operational
 

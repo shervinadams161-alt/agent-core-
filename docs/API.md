@@ -32,7 +32,7 @@ returned (config output exposes only `*_configured` booleans).
 | 403 | `permission_denied` | agent not granted the tool |
 | 404 | `not_found`, `tool_not_found`, `approval_not_found` | unknown entity or route |
 | 405 | `method_not_allowed` | wrong verb for an existing path |
-| 409 | `conflict`, `invalid_transition`, `duplicate_execution`, `approval_required`, `approval_rejected`, `approval_expired`, `no_compatible_provider`, `unsupported_capability`, `dependencies_unsatisfied`, `task_not_runnable` | state conflicts; concurrent decision/transition races surface as `409 conflict`; routing errors; a task whose dependencies have not succeeded or whose schedule/backoff is in the future |
+| 409 | `conflict`, `invalid_transition`, `duplicate_execution`, `approval_required`, `approval_rejected`, `approval_expired`, `no_compatible_provider`, `unsupported_capability`, `dependencies_unsatisfied`, `task_not_runnable`, `tool_disabled` | state conflicts; concurrent decision/transition races surface as `409 conflict`; routing errors; a task whose dependencies have not succeeded or whose schedule/backoff is in the future; a grant that names a disabled tool |
 | 413 | `body_too_large` | body exceeds `AGENT_CORE_MAX_BODY_BYTES` (256 KiB default) |
 | 500 | `internal_error` | unexpected; details logged server-side only, never returned |
 | 502 | `tool_execution_failed` | reserved for tool runtime errors surfaced as exceptions |
@@ -59,8 +59,10 @@ any check is failing:
 `GET /v1/docs` → endpoint inventory. `GET /v1/config` → effective config with
 secrets reduced to presence flags; includes `model` (defaults, fallbacks,
 timeout, retries, streaming, max output tokens), `context` (max tokens,
-truncation strategy), `tasks` (retry backoff base/cap) and `worker` (enabled,
-poll interval, batch size) blocks.
+truncation strategy), `tasks` (retry backoff base/cap), `worker` (enabled,
+poll interval, batch size), `memory` (retention cap, token budget, retrieval
+limit), `sessions` (default TTL) and `extensions` (allowlist, allowed
+capabilities) blocks.
 
 ### Error taxonomy additions (Phase 2)
 
@@ -108,14 +110,20 @@ Unknown id → `404 not_found`.
 ```json
 {"agent": {...},
  "effective_permissions": {"allowed_tools": ["echo", "math.evaluate"],
+                           "disabled_tools": [],
                            "max_tool_calls_per_task": 10, "default_policy": "deny"},
  "tool_schemas": [{"name": "echo", "description": "...", "input_schema": {...},
-                   "output_schema": {...}, "sensitive": false, "version": "1.0", "tags": ["mock","safe"]}],
+                   "output_schema": {...}, "sensitive": false, "risk": "low",
+                   "requires_approval": false, "enabled": true,
+                   "version": "1.0", "tags": ["mock","safe"]}],
  "model_configuration": {"system_prompt_configured": true,
                          "preferred_provider": null, "preferred_model": null}}
 ```
 
-`tool_schemas` lists only granted tools.
+`tool_schemas` lists only granted tools. A tool that was disabled after it was
+granted stays listed with `"enabled": false` and appears in
+`effective_permissions.disabled_tools`; it is never advertised to a model and
+cannot execute.
 
 ### `POST /v1/agents/{agent_id}/status` — lifecycle transition
 
@@ -127,8 +135,10 @@ Body `{"status": "suspended", "reason": "optional"}`. Valid transitions per
 Header `X-Operator-Key` required. Body
 `{"allowed_tools": ["echo"], "max_tool_calls_per_task": 5}` (the second is
 optional). Replaces the allowlist wholesale; unknown tools → `404
-tool_not_registered`. Emits `agent.permissions_changed`. **There is no agent
-endpoint that calls this** — an agent cannot grant itself tools.
+tool_not_registered`; disabled tools → `409 tool_disabled` with
+`details.tools` (the stored grants are left unchanged). Emits
+`agent.permissions_changed`. **There is no agent endpoint that calls this** —
+an agent cannot grant itself tools.
 
 ### `PUT /v1/agents/{agent_id}/model-config` — operator only
 
@@ -432,7 +442,10 @@ with the API). The embedded worker never auto-recovers orphaned tasks.
 
 ### `GET /v1/approvals?task_id=…&status=…` · `GET /v1/approvals/{approval_id}`
 
-Reading lazily expires overdue pending approvals.
+Reading lazily expires overdue pending approvals. Every approval carries
+`risk` (`low` / `medium` / `high` / `critical`): the risk level of the tool at
+the moment the approval was requested. An approval is requested for every tool
+whose `sensitive` flag is set **or** whose risk is `high` or `critical`.
 
 ### `POST /v1/approvals/{approval_id}/decision` — operator only
 
@@ -486,29 +499,87 @@ a required capability → `409 unsupported_capability`; both include
 
 ## Tools, Events, Traces
 
-- `GET /v1/tools` → `200 {"tools": [ToolSpec...], "count": n}`
+- `GET /v1/tools` → `200 {"tools": [ToolSpec...], "count": n}` — every tool
+  with `risk`, `requires_approval` and `enabled`
 - `GET /v1/tools/{name}` → `200 {"tool": ToolSpec}` / `404 not_found`
+- `PATCH /v1/tools/{name}` — operator only, see below
 - `GET /v1/events?aggregate_id=…&type=…&limit=…` → append-only event log
+- `GET /v1/audit?category=…&cursor=…` — operator only, see below
 - `GET /v1/traces?limit=…` → recent in-memory spans (trace_id, name, duration_ms, attributes)
+
+### `PATCH /v1/tools/{name}` — operator only
+
+Header `X-Operator-Key` required. Body `{"enabled": true|false}`.
+→ `200 {"tool": ToolSpec}` with the new `enabled` value. Unknown tool → `404`;
+a non-boolean `enabled` → `400`. A change emits `tool.enabled` or
+`tool.disabled` (aggregate `tool`, payload `tool_name`, `enabled`, `risk`,
+`actor`); setting the state it already has emits nothing.
+
+A disabled tool stays registered and discoverable, but
+
+* the registry refuses to execute it (`tool_disabled` failure, the tool body
+  never runs), so a step task or a model proposal fails with
+  `task.error.code = "tool_disabled"` — a hard failure, never retried;
+* it cannot be granted to an agent (`409 tool_disabled`); grants made before
+  it was disabled are kept and become effective again when it is re-enabled;
+* it is not advertised to a model.
+
+The enable state is process-local: it is not persisted and does not survive a
+restart.
+
+### `GET /v1/audit?category=…&cursor=…&limit=…&aggregate_type=…&aggregate_id=…` — operator only
+
+Header `X-Operator-Key` required. A filtered, paged view of the append-only
+event log — the same events the runtime emits, not a second store.
+
+| `category` | Event types |
+|---|---|
+| `permissions` | `agent.registered`, `agent.permissions_changed`, `agent.model_config_changed`, `tool.enabled`, `tool.disabled`, `extension.activated`, `extension.deactivated` |
+| `approvals` | `approval.requested`, `approval.decided`, `task.step_awaiting_approval`, `proposal.awaiting_approval`, `proposal.rejected` |
+| `tools` | `tool.executed`, `tool.denied` |
+| `memory` | `memory.created`, `memory.updated`, `memory.superseded`, `memory.deleted`, `memory.expired`, `memory.evicted`, `memory.access_denied` |
+| `sessions` | `session.created`, `session.status_changed`, `session.expired` |
+| `tasks` | `task.created`, `task.status_changed`, `task.attempt_started`, `task.attempt_finished`, `task.retry_scheduled`, `task.recovered`, `task.steps_created`, `task.step_started`, `task.step_succeeded`, `task.step_failed`, `task.step_cancelled`, `task.step_reset` |
+
+```json
+{"events": [{"id": 41, "type": "tool.executed", "aggregate_type": "task",
+             "aggregate_id": "tsk_…", "payload": {...}, "trace_id": "trc_…",
+             "occurred_at": "2026-12-14T12:00:00Z"}],
+ "count": 1, "category": "tools", "next_cursor": 41, "has_more": true}
+```
+
+* Omit `category` for the whole log. An unknown category → `400` with
+  `details.allowed` listing the categories.
+* `cursor` is the `id` of the last event already seen; the next page starts
+  strictly after it. `next_cursor` is `null` on the last page and `has_more`
+  says whether another page exists. A non-integer or negative cursor → `400`.
+* `limit` is 1..1000 (default 100). Events are returned in `id` (insertion)
+  order, oldest first.
+* `aggregate_type` / `aggregate_id` narrow the result further (for example
+  `aggregate_type=task&aggregate_id=tsk_…`).
+* Event payloads can contain tool arguments, approval arguments and memory
+  content, which is why the endpoint requires the operator key.
 
 ## Built-in tools and their schemas
 
-| Tool | Sensitive | Input schema | Output |
-|---|---|---|---|
-| `echo` | no | `{message: string(1..2000)}` | `{message}` |
-| `time.now` | no | `{}` | `{utc: ISO-8601}` |
-| `math.evaluate` | no | `{expression: string(1..256)}` — `+ - * / // % **`, parentheses, numbers | `{result: number}` |
-| `text.summarize` | no | `{text: string(1..10000), max_words?: int(1..100)}` | `{words, characters, preview}` |
-| `mock.publish_report` | **yes** | `{title: string(1..200), body: string(1..5000), channel?: enum(mock-email, mock-slack, mock-webhook)}` | `{published, channel, title, body_length, simulated, task_id}` |
-| `memory.remember` | no | `{content: string(1..8000), kind?, key?, scope?: agent\|session, tags?, importance?, confidence?, data?, ttl_seconds?, on_conflict?}` | `{memory_id, created, superseded_id, key, scope, kind, version, expires_at}` |
-| `memory.recall` | no | `{query: string(1..2000), limit?: int(1..20), kind?, tags?, scope?}` | `{memories: [{id, scope, kind, key, content, data, tags, importance, confidence, score, updated_at}], count}` |
+| Tool | Sensitive | Risk | Input schema | Output |
+|---|---|---|---|---|
+| `echo` | no | `low` | `{message: string(1..2000)}` | `{message}` |
+| `time.now` | no | `low` | `{}` | `{utc: ISO-8601}` |
+| `math.evaluate` | no | `low` | `{expression: string(1..256)}` — `+ - * / // % **`, parentheses, numbers | `{result: number}` |
+| `text.summarize` | no | `low` | `{text: string(1..10000), max_words?: int(1..100)}` | `{words, characters, preview}` |
+| `mock.publish_report` | **yes** | `high` | `{title: string(1..200), body: string(1..5000), channel?: enum(mock-email, mock-slack, mock-webhook)}` | `{published, channel, title, body_length, simulated, task_id}` |
+| `memory.remember` | no | `medium` | `{content: string(1..8000), kind?, key?, scope?: agent\|session, tags?, importance?, confidence?, data?, ttl_seconds?, on_conflict?}` | `{memory_id, created, superseded_id, key, scope, kind, version, expires_at}` |
+| `memory.recall` | no | `low` | `{query: string(1..2000), limit?: int(1..20), kind?, tags?, scope?}` | `{memories: [{id, scope, kind, key, content, data, tags, importance, confidence, score, updated_at}], count}` |
 
 `memory.remember` and `memory.recall` are registered on the container's tool
 registry (not in `make_default_registry()`) and act as the executing agent in
 the executing session; an agent must be granted them explicitly. See
 [`docs/MEMORY.md`](MEMORY.md).
 
-All schemas reject unknown properties. `math.evaluate` parses with `ast` and
+All schemas reject unknown properties. Risk levels are `low`, `medium`, `high`
+and `critical`; a tool needs an operator approval when it is `sensitive` **or**
+its risk is `high`/`critical` (`requires_approval`). `math.evaluate` parses with `ast` and
 allows only numeric literals and arithmetic operators — no names, calls,
 attributes, subscripting or comprehensions; exponent/base/result magnitudes are
 bounded; division by zero is a structured error.
@@ -521,10 +592,19 @@ bounded; division by zero is a structured error.
 ```
 
 Tools never raise across the interface. Failure codes emitted by the registry:
-`invalid_arguments` (schema validation), `internal_tool_error` (unexpected
+`invalid_arguments` (input schema validation), `tool_disabled` (the tool is
+disabled; its body never runs), `invalid_output` (a successful result does not
+match the declared `output_schema`; `details.path` names the offending value
+and the output itself is never echoed), `internal_tool_error` (unexpected
 exception; message not leaked), `tool_timeout` (the call outlived its
 `ToolSpec.timeout_seconds`, the registry default, or the remaining task
 deadline; the late result is discarded), plus any `ToolError` code a tool
 raises. A tool may mark a failure transient with
 `ToolError(code, message, retryable=True)`; the task then retries when
-attempts remain.
+attempts remain. `tool_disabled` and `invalid_output` are deterministic and
+are never retried automatically.
+
+Output validation runs on every successful result whose `ToolSpec` declares an
+`output_schema`; the same JSON-Schema subset as input validation applies
+(`type` may also be a list, for example `["string", "null"]`), and unknown
+properties are rejected. A tool without an `output_schema` is not checked.

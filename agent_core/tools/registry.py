@@ -1,8 +1,12 @@
-"""Tool registry: registration, lookup, schema access and safe execution.
+"""Tool registry: registration, lookup, enable state, schema access and safe execution.
 
 The registry performs no permission checks itself — permissions are a separate
 boundary (:mod:`agent_core.permissions`).  The runtime composes the two:
 permission decision -> (optional approval) -> schema validation -> execution.
+
+Two controls live here because they are properties of the tool, not of a
+caller: the **enable state** (a disabled tool can be looked up but never
+executed) and **output validation** against the declared ``output_schema``.
 """
 
 from __future__ import annotations
@@ -12,7 +16,12 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from ..errors import ConflictError, ToolExecutionError, ToolNotFoundError
+from ..errors import (
+    ConflictError,
+    ToolExecutionError,
+    ToolNotFoundError,
+    ValidationError,
+)
 from .base import Tool, ToolContext, ToolError, ToolResult, ToolSpec
 from .validation import validate_arguments
 
@@ -23,10 +32,14 @@ class ToolRegistry:
     ``default_timeout_seconds`` applies to every tool that does not declare its
     own ``spec.timeout_seconds``; ``None`` (the default) disables the registry
     default so existing callers keep unbounded behaviour.
+
+    The enable state is process-local: a disabled tool stays registered and
+    discoverable but :meth:`execute` refuses it with ``tool_disabled``.
     """
 
     def __init__(self, *, default_timeout_seconds: float | None = None) -> None:
         self._tools: dict[str, Tool] = {}
+        self._disabled: set[str] = set()
         self._lock = threading.RLock()
         self.default_timeout_seconds = default_timeout_seconds
 
@@ -42,10 +55,31 @@ class ToolRegistry:
     def unregister(self, name: str) -> None:
         with self._lock:
             self._tools.pop(name, None)
+            self._disabled.discard(name)
 
     def has(self, name: str) -> bool:
         with self._lock:
             return name in self._tools
+
+    def is_enabled(self, name: str) -> bool:
+        """True when the tool is registered and not disabled (unknown → False)."""
+        with self._lock:
+            return name in self._tools and name not in self._disabled
+
+    def set_enabled(self, name: str, *, enabled: bool) -> bool:
+        """Enable or disable a registered tool; True when the state changed."""
+        with self._lock:
+            if name not in self._tools:
+                raise ToolNotFoundError(f"tool not found: {name}", details={"tool": name})
+            if name in self._disabled:
+                if enabled:
+                    self._disabled.discard(name)
+                    return True
+                return False
+            if enabled:
+                return False
+            self._disabled.add(name)
+            return True
 
     def get(self, name: str) -> Tool:
         with self._lock:
@@ -90,6 +124,9 @@ class ToolRegistry:
         tool-raised :class:`ToolError` become structured failure results;
         unexpected exceptions become ``internal_tool_error``.  The registry
         never raises for tool-level failures, so every execution is recordable.
+        A disabled tool fails with ``tool_disabled``; a successful result that
+        does not match the declared ``output_schema`` fails with
+        ``invalid_output``.
 
         With ``timeout_seconds`` (or a registry ``default_timeout_seconds``)
         the call runs on a dedicated daemon thread and a call that outlives the
@@ -100,17 +137,18 @@ class ToolRegistry:
         """
         tool = self.get(name)
         spec = tool.spec
+        if not self.is_enabled(name):
+            return (
+                ToolResult.failure("tool_disabled", f"tool {name} is disabled", tool=name),
+                0.0,
+            )
         try:
             validate_arguments(spec.input_schema, dict(arguments))
-        except Exception as exc:  # ValidationError from the validator
-            from ..errors import ValidationError
-
-            if isinstance(exc, ValidationError):
-                return (
-                    ToolResult.failure("invalid_arguments", exc.message, **exc.details),
-                    0.0,
-                )
-            raise
+        except ValidationError as exc:
+            return (
+                ToolResult.failure("invalid_arguments", exc.message, **exc.details),
+                0.0,
+            )
 
         if timeout_seconds is None:
             timeout_seconds = self.default_timeout_seconds
@@ -145,6 +183,20 @@ class ToolRegistry:
                 f"tool {name} returned a non-ToolResult value",
                 details={"tool": name},
             )
+        if result.ok and spec.output_schema:
+            try:
+                validate_arguments(spec.output_schema, result.output)
+            except ValidationError as exc:
+                # The details carry the offending path, never the output itself.
+                return (
+                    ToolResult.failure(
+                        "invalid_output",
+                        f"tool {name} returned output that does not match its declared schema",
+                        tool=name,
+                        **exc.details,
+                    ),
+                    duration,
+                )
         return result, duration
 
     def _execute_bounded(

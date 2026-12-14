@@ -16,7 +16,7 @@ from ..clock import format_iso
 from ..errors import AgentCoreError, PermissionDeniedError, ValidationError
 from ..memory.permissions import MemoryActor
 from ..memory.service import MemoryService
-from .base import ToolContext, ToolResult, ToolSpec
+from .base import RiskLevel, ToolContext, ToolResult, ToolSpec
 
 
 def _failure(exc: AgentCoreError) -> ToolResult:
@@ -70,9 +70,14 @@ class MemoryRememberTool:
                 "scope": {"type": "string"},
                 "kind": {"type": "string"},
                 "version": {"type": "integer"},
+                "expires_at": {"type": ["string", "null"]},
             },
             "required": ["memory_id", "created", "scope", "kind", "version"],
+            "additionalProperties": False,
         },
+        # Writes durable state the agent can read back later: more than a
+        # read-only tool, but not approval-gated.
+        risk=RiskLevel.MEDIUM,
         tags=("memory", "safe"),
     )
 
@@ -148,10 +153,42 @@ class MemoryRecallTool:
         output_schema={
             "type": "object",
             "properties": {
-                "memories": {"type": "array", "items": {"type": "object"}},
+                "memories": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "scope": {"type": "string"},
+                            "kind": {"type": "string"},
+                            "key": {"type": ["string", "null"]},
+                            "content": {"type": "string"},
+                            "data": {"type": ["object", "null"]},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "importance": {"type": "number"},
+                            "confidence": {"type": "number"},
+                            "score": {"type": "number"},
+                            "updated_at": {"type": "string"},
+                        },
+                        "required": [
+                            "id",
+                            "scope",
+                            "kind",
+                            "content",
+                            "tags",
+                            "importance",
+                            "confidence",
+                            "score",
+                            "updated_at",
+                        ],
+                        "additionalProperties": False,
+                    },
+                },
                 "count": {"type": "integer"},
             },
             "required": ["memories", "count"],
+            "additionalProperties": False,
         },
         tags=("memory", "safe"),
     )

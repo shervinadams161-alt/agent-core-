@@ -51,7 +51,15 @@ concurrency, per-record expiry and a per-agent retention cap; lexical (BM25)
 retrieval combined with importance, confidence and recency; `memory.remember` /
 `memory.recall` tools behind the normal grant gate; a budgeted, delimited
 memory section in model tasks; and session deadlines that close expired
-sessions and refuse new tasks.
+sessions and refuse new tasks. Increment 3 adds **tool and permission
+hardening**: risk levels on tools (an operator approval is required for
+`sensitive` tools *or* risk `high`/`critical`, and the level is recorded on the
+approval), a registry enable state (a disabled tool cannot execute or be newly
+granted and is reported as disabled by the API), output validation against
+each tool's declared `output_schema`, an extension host with an explicit
+allowlist, capability declarations and every extension tool forced sensitive,
+and an operator-only audit trail (`GET /v1/audit`) with category filter and
+cursor over the append-only event log.
 
 Out of scope (deliberately not implemented): autonomous multi-agent
 orchestration, autonomous planning loops, browsers, shell/terminal access,
@@ -133,9 +141,10 @@ agent_core/
   memory/          memory records: permissions, retrieval ranking, store protocol, service
   context/         structural context AND model context (budget, truncation, secret redaction)
   providers/       ModelProvider interface, mock + Anthropic + Gemini providers, registry+health, router, retries, HTTP
-  tools/           tool contracts, registry, schema validation, safe built-in tools, memory tools
-  permissions/     default-deny policy, sensitive-tool approval decisions
-  events/          internal event contracts, persisted append-only event bus
+  tools/           tool contracts (spec, risk level), registry with enable state, input/output
+                   validation, governance + extension host, safe built-in tools, memory tools
+  permissions/     default-deny policy, approval decisions for sensitive / high-risk tools
+  events/          internal event contracts, audit categories, persisted append-only event bus
   persistence/     SQLite database, migrations, repository interfaces + implementations,
                    SQLite memory store (memory_store.py)
   runtime/         executor (tool plans) + model task runner (proposal-gated model execution)
@@ -204,6 +213,18 @@ curl -s -X POST http://127.0.0.1:8430/v1/tasks \
 
 See [`docs/MEMORY.md`](docs/MEMORY.md) for scopes, permissions, conflict
 policies, retrieval, expiry, retention and the memory tools.
+
+Take a tool out of service, or read the audit trail (both need the operator key):
+
+```sh
+# disable a tool: it stays listed, cannot execute and cannot be newly granted
+curl -s -X PATCH http://127.0.0.1:8430/v1/tools/echo \
+  -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" -H "X-Operator-Key: $AGENT_CORE_OPERATOR_KEY" \
+  -H 'Content-Type: application/json' -d '{"enabled": false}'
+# who did what, by category, paged with a cursor
+curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
+  -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" -H "X-Operator-Key: $AGENT_CORE_OPERATOR_KEY"
+```
 
 ## Documentation
 

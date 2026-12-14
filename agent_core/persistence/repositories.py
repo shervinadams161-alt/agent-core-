@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Collection
 from contextlib import AbstractContextManager
 from typing import Any, Protocol
 
@@ -195,8 +196,22 @@ class EventRepository(Protocol):
     def add(self, event: EventRecord) -> EventRecord: ...
 
     def list(
-        self, *, aggregate_id: str | None = None, event_type: str | None = None, limit: int = 1000
-    ) -> list[EventRecord]: ...
+        self,
+        *,
+        aggregate_id: str | None = None,
+        aggregate_type: str | None = None,
+        event_type: str | None = None,
+        event_types: Collection[str] | None = None,
+        after_id: int | None = None,
+        limit: int = 1000,
+    ) -> list[EventRecord]:
+        """Events in insertion order (``id`` ascending).
+
+        ``after_id`` is an exclusive cursor (``id > after_id``); ``event_types``
+        restricts the result to a set of type names.  An empty ``event_types``
+        collection matches nothing.
+        """
+        ...
 
 
 class MessageRepository(Protocol):
@@ -371,6 +386,7 @@ def _row_to_approval(row: sqlite3.Row) -> Approval:
         decided_at=parse_iso(row["decided_at"]) if row["decided_at"] else None,
         decided_by=row["decided_by"],
         decision_reason=row["decision_reason"],
+        risk=row["risk"],
     )
 
 
@@ -1009,8 +1025,8 @@ class SqliteApprovalRepository:
                 """
                 INSERT INTO approvals (id, agent_id, task_id, session_id, tool_name, arguments,
                                        status, reason, requested_at, expires_at, decided_at,
-                                       decided_by, decision_reason)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       decided_by, decision_reason, risk)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     approval.id,
@@ -1026,6 +1042,7 @@ class SqliteApprovalRepository:
                     format_iso(approval.decided_at),
                     approval.decided_by,
                     approval.decision_reason,
+                    approval.risk,
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -1162,7 +1179,10 @@ class SqliteEventRepository:
         self,
         *,
         aggregate_id: str | None = None,
+        aggregate_type: str | None = None,
         event_type: str | None = None,
+        event_types: Collection[str] | None = None,
+        after_id: int | None = None,
         limit: int = 1000,
     ) -> list[EventRecord]:
         clauses: list[str] = []
@@ -1170,9 +1190,21 @@ class SqliteEventRepository:
         if aggregate_id is not None:
             clauses.append("aggregate_id = ?")
             params.append(aggregate_id)
+        if aggregate_type is not None:
+            clauses.append("aggregate_type = ?")
+            params.append(aggregate_type)
         if event_type is not None:
             clauses.append("event_type = ?")
             params.append(event_type)
+        if event_types is not None:
+            wanted = sorted(set(event_types))
+            if not wanted:
+                return []
+            clauses.append(f"event_type IN ({', '.join('?' * len(wanted))})")
+            params.extend(wanted)
+        if after_id is not None:
+            clauses.append("id > ?")
+            params.append(int(after_id))
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         rows = self._db.query_all(f"SELECT * FROM events{where} ORDER BY id LIMIT ?", tuple(params))

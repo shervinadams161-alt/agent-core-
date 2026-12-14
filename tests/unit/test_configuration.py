@@ -565,3 +565,82 @@ class TestPhase3Settings:
             assert (session.expires_at - session.created_at).total_seconds() == 600
         finally:
             container.close()
+
+
+class TestExtensionSettings:
+    """Tool extension allowlist and capability grants."""
+
+    def test_defaults_deny_every_extension(self) -> None:
+        settings = Settings()
+        assert settings.extension_allowlist == ()
+        assert settings.extension_capabilities == ()
+
+    def test_from_env_parses_comma_separated_lists(self, tmp_path: Path) -> None:
+        env = {
+            "AGENT_CORE_DB_PATH": str(tmp_path / "db.sqlite"),
+            "AGENT_CORE_API_TOKEN": "t",
+            "AGENT_CORE_EXTENSION_ALLOWLIST": " demo , other.ext ,, ",
+            "AGENT_CORE_EXTENSION_CAPABILITIES": "network, filesystem ,",
+        }
+        settings = Settings.from_env(env)
+        assert settings.extension_allowlist == ("demo", "other.ext")
+        assert settings.extension_capabilities == ("network", "filesystem")
+
+    def test_empty_values_mean_no_extensions(self, tmp_path: Path) -> None:
+        env = {
+            "AGENT_CORE_DB_PATH": str(tmp_path / "db.sqlite"),
+            "AGENT_CORE_EXTENSION_ALLOWLIST": "",
+            "AGENT_CORE_EXTENSION_CAPABILITIES": " , ",
+        }
+        settings = Settings.from_env(env)
+        assert settings.extension_allowlist == ()
+        assert settings.extension_capabilities == ()
+
+    @pytest.mark.parametrize(
+        "env_overrides",
+        [
+            {"AGENT_CORE_EXTENSION_ALLOWLIST": "Demo"},
+            {"AGENT_CORE_EXTENSION_ALLOWLIST": "demo/../etc"},
+            {"AGENT_CORE_EXTENSION_ALLOWLIST": "demo, bad name"},
+            {"AGENT_CORE_EXTENSION_CAPABILITIES": "sudo"},
+            {"AGENT_CORE_EXTENSION_CAPABILITIES": "network,shell"},
+        ],
+    )
+    def test_invalid_extension_configuration_raises_config_error(
+        self, tmp_path: Path, env_overrides: dict[str, str]
+    ) -> None:
+        env = {"AGENT_CORE_DB_PATH": str(tmp_path / "db.sqlite"), "AGENT_CORE_API_TOKEN": "t"}
+        env.update(env_overrides)
+        with pytest.raises(ConfigError):
+            Settings.from_env(env)
+
+    def test_direct_construction_is_validated(self) -> None:
+        with pytest.raises(ConfigError):
+            Settings(extension_allowlist=("Bad Name",)).validate()
+        with pytest.raises(ConfigError):
+            Settings(extension_capabilities=("telepathy",)).validate()
+        Settings(extension_allowlist=("demo",), extension_capabilities=("network",)).validate()
+
+    def test_public_dict_reports_the_extension_policy(self) -> None:
+        public = Settings(
+            extension_allowlist=("demo",), extension_capabilities=("network",)
+        ).to_public_dict()
+        assert public["extensions"] == {
+            "allowlist": ["demo"],
+            "capabilities": ["network"],
+        }
+        assert Settings().to_public_dict()["extensions"] == {"allowlist": [], "capabilities": []}
+
+    def test_container_wires_the_host_from_settings(self, tmp_path: Path) -> None:
+        settings = Settings(
+            db_path=str(tmp_path / "db.sqlite"),
+            api_token="t",
+            extension_allowlist=("demo",),
+            extension_capabilities=("network",),
+        )
+        container = build_container(settings, env={})
+        try:
+            assert container.extensions.allowlist == frozenset({"demo"})
+            assert container.extensions.active() == []
+        finally:
+            container.close()

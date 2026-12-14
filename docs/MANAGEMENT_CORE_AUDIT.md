@@ -331,3 +331,27 @@ passed, 19 skipped; `ruff format --check`, `ruff check` and `mypy` clean.
 New suites: memory store (both backends), retrieval, service, tools, model
 context, API, session expiry, migration v4, and the Phase 3 configuration
 settings (which also cover the Increment 1 retry/worker settings).
+
+## 9. Update after Increment 3 (2026-12-14)
+
+Sections 1–6 remain the baseline audit of PR #1 head `15621d9`. This section
+records what Increment 3 of the roadmap changed (see
+`docs/MANAGEMENT_CORE_ROADMAP.md`).
+
+| Area | Baseline | After Increment 3 |
+|---|---|---|
+| G. Risk classification | Missing — binary `sensitive` flag only | `RiskLevel` on `ToolSpec`; approval required for `sensitive` **or** risk `high`/`critical`; the level is recorded on the approval and in `approval.requested` (migration v5, `approvals.risk`). The level is declared, not inferred |
+| G. Audit trails | Partial — events exist, no audit query | `GET /v1/audit` (operator key): six categories, exclusive cursor, `aggregate_type` / `aggregate_id` filters. Payloads are returned as emitted, which is why the endpoint is operator-only |
+| H. Execution timeouts | Missing | Closed in Increment 1 (registry-bounded execution, `tool_timeout`); unchanged here |
+| H. Enable/disable | Missing | Registry enable state with audited changes (`tool.enabled` / `tool.disabled`, `PATCH /v1/tools/{name}`); a disabled tool cannot execute or be newly granted and is not advertised to a model. Process-local, not persisted |
+| H. Output validation | Missing — `output_schema` declared but never checked | Every successful result is validated against a declared `output_schema`; a mismatch is an `invalid_output` failure carrying the path, not the output |
+| H. Extension interface | Missing | `ExtensionManifest` + `ToolExtension` + `ExtensionHost`: explicit allowlist, capability grants, namespaced names, all-or-nothing activation, every tool forced sensitive with risk at least `high`, audited. No extension is shipped; the host is not a sandbox |
+| Debt 8 (event repository filtering/cursor) | open | fixed — type-set filter, `aggregate_type` filter and exclusive `after_id` cursor in the repository and the event bus |
+| Debt 6, 7, 9, 10 | open | unchanged |
+
+Test status after Increment 3 (executed in this session, offline): 996
+passed, 19 skipped; `ruff format --check`, `ruff check` and `mypy` clean.
+New suites: tool risk (policy matrix and runtime), tool governance (registry,
+grants, runtime, model runner, API), output validation, extension host,
+audit API and repository filtering, migration v5, and the extension settings
+in `test_configuration.py`.

@@ -292,6 +292,7 @@ class RuntimeSupport:
         tool: str,
         arguments: dict[str, Any],
         *,
+        risk: str,
         trace_id: str,
         executed: list[dict[str, Any]],
     ) -> ExecutionReport:
@@ -305,7 +306,8 @@ class RuntimeSupport:
                 task_id=task.id,
                 tool_name=tool,
                 arguments=arguments,
-                reason=f"tool {tool} is marked sensitive and requires operator approval",
+                reason=f"tool {tool} requires operator approval (risk: {risk})",
+                risk=risk,
                 trace_id=trace_id,
             )
         try:

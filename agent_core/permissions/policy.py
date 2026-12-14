@@ -4,10 +4,14 @@ Decision model (default-deny):
 
 1. The agent must have the tool name in ``allowed_tools`` — otherwise
    ``denied`` with reason ``not_granted``.
-2. Sensitive tools additionally require an operator approval.  The approval
-   must be in scope (same task, same tool) **and bound to the exact arguments
+2. Tools that require approval (``sensitive``, or risk ``high`` /
+   ``critical``) additionally need an operator approval.  The approval must
+   be in scope (same task, same tool) **and bound to the exact arguments
    being executed** — otherwise the request is denied.
 3. Everything else is ``allowed`` with reason ``granted``.
+
+The tool's risk level travels with the decision (``PermissionDecision.risk``)
+so the runtime can record it on the approval request.
 
 Argument binding
 ----------------
@@ -36,7 +40,7 @@ from enum import StrEnum
 from typing import Any
 
 from ..models import Agent, Approval, ApprovalStatus
-from ..tools.base import ToolSpec
+from ..tools.base import RiskLevel, ToolSpec
 
 
 class ApprovalDecision(StrEnum):
@@ -54,6 +58,7 @@ class PermissionDecision:
     reason: str
     requires_approval: bool
     approval: ApprovalDecision = ApprovalDecision.NOT_REQUIRED
+    risk: RiskLevel = RiskLevel.LOW
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -61,6 +66,7 @@ class PermissionDecision:
             "reason": self.reason,
             "requires_approval": self.requires_approval,
             "approval": self.approval.value,
+            "risk": self.risk.value,
         }
 
 
@@ -115,6 +121,7 @@ def check_tool_permission(
     supply ``arguments`` (``None``) fails closed with
     ``approval_arguments_mismatch``.
     """
+    risk = tool.risk
     # Rule 1: explicit grant only (default-deny).  An approval can never
     # substitute for a missing grant, so this is a flat denial.
     if tool.name not in agent.allowed_tools:
@@ -122,22 +129,25 @@ def check_tool_permission(
             allowed=False,
             reason="not_granted",
             requires_approval=False,
+            risk=risk,
         )
 
-    if not tool.sensitive:
+    if not tool.requires_approval:
         return PermissionDecision(
             allowed=True,
             reason="granted",
             requires_approval=False,
+            risk=risk,
         )
 
-    # Rule 2: sensitive tools need a matching, still-valid approval.
+    # Rule 2: approval-gated tools need a matching, still-valid approval.
     if approval is None:
         return PermissionDecision(
             allowed=False,
             reason="approval_required",
             requires_approval=True,
             approval=ApprovalDecision.PENDING,
+            risk=risk,
         )
 
     if task_id is None or approval.task_id != task_id or approval.tool_name != tool.name:
@@ -148,6 +158,7 @@ def check_tool_permission(
             reason="approval_required",
             requires_approval=True,
             approval=ApprovalDecision.PENDING,
+            risk=risk,
         )
 
     if not arguments_equal(arguments, approval.arguments):
@@ -158,6 +169,7 @@ def check_tool_permission(
             reason="approval_arguments_mismatch",
             requires_approval=True,
             approval=ApprovalDecision.MISMATCH,
+            risk=risk,
         )
 
     status = approval.status
@@ -167,6 +179,7 @@ def check_tool_permission(
             reason="approved",
             requires_approval=True,
             approval=ApprovalDecision.APPROVED,
+            risk=risk,
         )
     if status is ApprovalStatus.REJECTED:
         return PermissionDecision(
@@ -174,6 +187,7 @@ def check_tool_permission(
             reason="approval_rejected",
             requires_approval=True,
             approval=ApprovalDecision.REJECTED,
+            risk=risk,
         )
     if status is ApprovalStatus.EXPIRED:
         return PermissionDecision(
@@ -181,6 +195,7 @@ def check_tool_permission(
             reason="approval_expired",
             requires_approval=True,
             approval=ApprovalDecision.EXPIRED,
+            risk=risk,
         )
     if status is ApprovalStatus.CANCELLED:
         return PermissionDecision(
@@ -188,6 +203,7 @@ def check_tool_permission(
             reason="approval_cancelled",
             requires_approval=True,
             approval=ApprovalDecision.EXPIRED,
+            risk=risk,
         )
     if status is ApprovalStatus.CONSUMED:
         return PermissionDecision(
@@ -195,12 +211,14 @@ def check_tool_permission(
             reason="approval_consumed",
             requires_approval=True,
             approval=ApprovalDecision.EXPIRED,
+            risk=risk,
         )
     return PermissionDecision(
         allowed=False,
         reason="approval_required",
         requires_approval=True,
         approval=ApprovalDecision.PENDING,
+        risk=risk,
     )
 
 

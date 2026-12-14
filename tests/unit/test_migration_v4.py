@@ -128,7 +128,7 @@ class TestMigrationV4:
         db = SqliteDatabase(path)
         try:
             assert current_schema_version(db) == 3
-            assert apply_migrations(db) == 4
+            assert apply_migrations(db) == MIGRATIONS[-1].version
             session_columns = {row["name"] for row in db.query_all("PRAGMA table_info(sessions)")}
             assert {"expires_at", "last_activity_at"} <= session_columns
             row = db.query_one("SELECT * FROM sessions WHERE id = 'ses_legacy'")
@@ -153,7 +153,7 @@ class TestMigrationV4:
         db = SqliteDatabase(path)
         try:
             apply_migrations(db)
-            assert apply_migrations(db) == 4
+            assert apply_migrations(db) == MIGRATIONS[-1].version
             assert [
                 int(row["version"]) for row in db.query_all("SELECT version FROM schema_migrations")
             ] == [migration.version for migration in MIGRATIONS]
@@ -163,7 +163,7 @@ class TestMigrationV4:
     def test_fresh_database_is_at_the_latest_version(self, tmp_path: Path) -> None:
         db = SqliteDatabase(tmp_path / "fresh.db")
         try:
-            assert apply_migrations(db) == MIGRATIONS[-1].version == 4
+            assert apply_migrations(db) == MIGRATIONS[-1].version
         finally:
             db.close()
 

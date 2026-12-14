@@ -7,11 +7,13 @@ Auth model
 ----------
 * Every ``/v1`` route except ``GET /v1/health`` and ``GET /v1/version``
   requires the bearer token when one is configured.
-* Two operations additionally require the **operator key**
-  (``X-Operator-Key``): permission changes and approval decisions.  Both are
-  disabled unless ``AGENT_CORE_OPERATOR_KEY`` is configured — an agent that
-  holds the bearer token still cannot grant itself tools or approve its own
-  sensitive operations.
+* Operator-only operations additionally require the **operator key**
+  (``X-Operator-Key``): permission and model-config changes, tool
+  enable/disable, approval decisions, the audit trail, task recovery, session
+  expiry sweeps and worker start/stop.  They are disabled unless
+  ``AGENT_CORE_OPERATOR_KEY`` is configured — an agent that holds the bearer
+  token still cannot grant itself tools, re-enable a disabled tool, read the
+  audit trail or approve its own sensitive operations.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from .. import __version__
 from ..clock import parse_iso
 from ..errors import AuthenticationError, NotFoundError, ValidationError
+from ..events.contracts import AUDIT_CATEGORIES
 from ..memory.permissions import MemoryActor
 from ..models import AgentStatus, ApprovalStatus, TaskStatus
 from ..tasks.service import TaskHistory
@@ -95,8 +98,9 @@ _ENDPOINT_INVENTORY: list[tuple[str, str, str]] = [
     ("GET", "/v1/approvals", "list approvals"),
     ("GET", "/v1/approvals/{approval_id}", "get an approval"),
     ("POST", "/v1/approvals/{approval_id}/decision", "operator only: approve/reject"),
-    ("GET", "/v1/tools", "list registered tools and schemas"),
-    ("GET", "/v1/tools/{name}", "get a tool schema"),
+    ("GET", "/v1/tools", "list registered tools, schemas, risk and enable state"),
+    ("GET", "/v1/tools/{name}", "get a tool schema, risk and enable state"),
+    ("PATCH", "/v1/tools/{name}", "operator only: enable or disable a tool"),
     ("GET", "/v1/providers", "list model providers with health and public config"),
     ("GET", "/v1/models", "list models exposed by registered providers"),
     ("POST", "/v1/models/route", "explain the routing decision for a request"),
@@ -109,6 +113,7 @@ _ENDPOINT_INVENTORY: list[tuple[str, str, str]] = [
     ("DELETE", "/v1/memories/{memory_id}", "delete a memory record"),
     ("GET", "/v1/agents/{agent_id}/memories", "memories visible to an agent (own + shared)"),
     ("GET", "/v1/events", "internal event log"),
+    ("GET", "/v1/audit", "operator only: audit trail by category with cursor"),
     ("GET", "/v1/traces", "recent execution spans"),
 ]
 
@@ -696,14 +701,31 @@ def build_router(container: Container) -> Router:
 
     # -- tools / events / traces ---------------------------------------------
     def list_tools(_: Request) -> Response:
-        tools = [spec.to_dict() for spec in ctx.registry.list_specs()]
+        tools = ctx.tool_governance.list_tools()
         return Response(status=200, body={"tools": tools, "count": len(tools)})
 
     def get_tool(request: Request) -> Response:
         name = request.params["name"]
         if not ctx.registry.has(name):
             raise NotFoundError(f"tool not found: {name}", details={"tool": name})
-        return Response(status=200, body={"tool": ctx.registry.spec(name).to_dict()})
+        return Response(status=200, body={"tool": ctx.tool_governance.describe(name)})
+
+    def update_tool(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValidationError("enabled must be a boolean", details={"field": "enabled"})
+        name = request.params["name"]
+        if not ctx.registry.has(name):
+            raise NotFoundError(f"tool not found: {name}", details={"tool": name})
+        tool = ctx.tool_governance.set_enabled(
+            name,
+            enabled=enabled,
+            actor="operator",
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=200, body={"tool": tool})
 
     def list_events(request: Request) -> Response:
         limit_raw = request.query_one("limit")
@@ -721,6 +743,57 @@ def build_router(container: Container) -> Router:
             limit=limit,
         )
         return Response(status=200, body={"events": events, "count": len(events)})
+
+    def audit(request: Request) -> Response:
+        """Audit trail: a category slice of the append-only event log, paged by cursor.
+
+        ``cursor`` is the id of the last event already seen; the next page
+        starts strictly after it.  ``next_cursor`` is ``null`` on the last page.
+        """
+        require_operator(ctx, request)
+        category = request.query_one("category")
+        event_types: tuple[str, ...] | None = None
+        if category is not None:
+            event_types = AUDIT_CATEGORIES.get(category)
+            if event_types is None:
+                raise ValidationError(
+                    f"unknown audit category: {category}",
+                    details={"field": "category", "allowed": sorted(AUDIT_CATEGORIES)},
+                )
+        cursor_raw = request.query_one("cursor")
+        cursor: int | None = None
+        if cursor_raw is not None:
+            try:
+                cursor = int(cursor_raw)
+            except ValueError as exc:
+                raise ValidationError(
+                    "cursor must be an integer event id", details={"field": "cursor"}
+                ) from exc
+            if cursor < 0:
+                raise ValidationError(
+                    "cursor must be a non-negative event id", details={"field": "cursor"}
+                )
+        limit = _query_limit(request, default=100, maximum=1000)
+        events = ctx.events.list(
+            aggregate_type=request.query_one("aggregate_type"),
+            aggregate_id=request.query_one("aggregate_id"),
+            event_types=event_types,
+            after_id=cursor,
+            limit=limit + 1,  # one extra row tells us whether another page exists
+        )
+        has_more = len(events) > limit
+        page = events[:limit]
+        next_cursor = page[-1]["id"] if has_more and page else None
+        return Response(
+            status=200,
+            body={
+                "events": page,
+                "count": len(page),
+                "category": category,
+                "next_cursor": next_cursor,
+                "has_more": has_more,
+            },
+        )
 
     def list_traces(request: Request) -> Response:
         limit_raw = request.query_one("limit")
@@ -937,12 +1010,14 @@ def build_router(container: Container) -> Router:
 
     router.add("GET", "/v1/tools", list_tools)
     router.add("GET", "/v1/tools/{name}", get_tool)
+    router.add("PATCH", "/v1/tools/{name}", update_tool)
 
     router.add("GET", "/v1/providers", list_providers)
     router.add("GET", "/v1/models", list_models)
     router.add("POST", "/v1/models/route", route_model)
 
     router.add("GET", "/v1/events", list_events)
+    router.add("GET", "/v1/audit", audit)
     router.add("GET", "/v1/traces", list_traces)
     return router
 

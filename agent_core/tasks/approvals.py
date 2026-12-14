@@ -5,6 +5,9 @@ arguments**) tuple and authorizes a single invocation.  Only an operator
 decides it (the HTTP API requires the operator key); agents cannot decide
 their own approvals.
 
+The tool's risk level is copied onto the approval when it is requested, so a
+decision can be audited with the context it was made in.
+
 State transitions are **atomic conditional updates** over SQLite
 (``UPDATE approvals ... WHERE id = ? AND status = ?``):
 
@@ -35,6 +38,7 @@ from ..ids import approval_id as new_approval_id
 from ..models import Approval, ApprovalStatus
 from ..permissions.policy import arguments_equal
 from ..persistence.repositories import UnitOfWork
+from ..tools.base import RiskLevel, parse_risk
 
 DEFAULT_APPROVAL_TTL_SECONDS = 900
 
@@ -63,10 +67,12 @@ class ApprovalService:
         tool_name: str,
         arguments: dict[str, Any],
         reason: str,
+        risk: RiskLevel | str = RiskLevel.HIGH,
         ttl_seconds: int | None = None,
         trace_id: str | None = None,
     ) -> Approval:
         ttl = self._default_ttl if ttl_seconds is None else ttl_seconds
+        risk_level = parse_risk(risk)
         if ttl <= 0 or ttl > 86400:
             raise ValidationError(
                 "ttl_seconds must be between 1 and 86400", details={"field": "ttl_seconds"}
@@ -81,6 +87,7 @@ class ApprovalService:
             arguments=dict(arguments),
             status=ApprovalStatus.PENDING,
             reason=reason,
+            risk=risk_level.value,
             requested_at=now,
             expires_at=now + timedelta(seconds=ttl),
         )
@@ -94,6 +101,7 @@ class ApprovalService:
                     "task_id": task_id,
                     "agent_id": agent_id,
                     "tool_name": tool_name,
+                    "risk": risk_level.value,
                     "expires_at": format_iso(approval.expires_at),
                 },
                 trace_id=trace_id,

@@ -1,9 +1,10 @@
-"""Input validation for tool arguments.
+"""Schema validation for tool arguments and tool outputs.
 
 A deliberately small subset of JSON Schema is supported — enough to declare
 tool contracts precisely without a dependency:
 
-* ``type``: object | array | string | integer | number | boolean | null
+* ``type``: object | array | string | integer | number | boolean | null, or a
+  list of those (for example ``["string", "null"]``)
 * ``properties``: per-key schemas
 * ``required``: list of required keys
 * ``additionalProperties``: bool (defaults to **false** — unknown keys are rejected)
@@ -35,7 +36,9 @@ _PRIMITIVES: dict[str, tuple[type, ...]] = {
 }
 
 
-def _type_ok(value: Any, expected: str) -> bool:
+def _type_ok(value: Any, expected: str | list[str]) -> bool:
+    if isinstance(expected, list):
+        return any(_type_ok(value, item) for item in expected)
     if expected == "boolean" and isinstance(value, bool):
         return True
     if expected in ("integer", "number") and isinstance(value, bool):

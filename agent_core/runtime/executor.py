@@ -435,7 +435,7 @@ class SequentialRuntime(RuntimeSupport):
         # authorize this invocation.
         approval = (
             self._approvals.latest_for_task_tool(task.id, step.tool, arguments=arguments)
-            if spec.sensitive
+            if spec.requires_approval
             else None
         )
         decision = check_tool_permission(
@@ -455,6 +455,7 @@ class SequentialRuntime(RuntimeSupport):
                     session,
                     step.tool,
                     arguments,
+                    risk=spec.risk.value,
                     trace_id=trace_id,
                     executed=executed,
                 )

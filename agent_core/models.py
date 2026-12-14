@@ -500,6 +500,9 @@ class Approval:
     decided_at: datetime | None = None
     decided_by: str | None = None
     decision_reason: str | None = None
+    #: Risk level of the tool at the time the approval was requested
+    #: (``low`` / ``medium`` / ``high`` / ``critical``).
+    risk: str = "high"
 
     def to_dict(self) -> dict[str, Any]:
         from .clock import format_iso
@@ -512,6 +515,7 @@ class Approval:
             "tool_name": self.tool_name,
             "arguments": self.arguments,
             "status": self.status.value,
+            "risk": self.risk,
             "reason": self.reason,
             "requested_at": format_iso(self.requested_at),
             "expires_at": format_iso(self.expires_at),

@@ -211,6 +211,47 @@ not killed: it keeps running on a daemon thread and its late result is
 discarded, so the tool must tolerate that (no unbounded writes). Raise the
 timeout, or make the tool itself return promptly.
 
+## Task fails with `tool_disabled`
+
+The tool exists and may even be granted, but an operator disabled it
+(`PATCH /v1/tools/{name}` with `{"enabled": false}`). The registry refuses it
+before the tool body runs, so the task fails with
+`task.error.code = "tool_disabled"` and is not retried. `GET /v1/tools` shows
+`"enabled": false`; `GET /v1/agents/{id}/configuration` lists it under
+`effective_permissions.disabled_tools`. Re-enable it with the operator key.
+The state is process-local: after a restart the tool is enabled again.
+
+A grant that names a disabled tool answers `409 tool_disabled` with
+`details.tools`; `PUT /v1/agents/{id}/permissions` leaves the stored grants
+unchanged in that case.
+
+## Task fails with `invalid_output`
+
+The tool ran and returned a result that does not match its declared
+`output_schema`. `task.error.details.path` names the offending value (for
+example `$.count` or `$.items[2]`); the output itself is never echoed. This is
+a bug in the tool or a stale schema — fix the tool or the schema, it is a
+deterministic failure and is never retried. Tools without an `output_schema`
+are not checked.
+
+## Task parks in `waiting_approval` for a tool that is not marked sensitive
+
+The tool's risk level is `high` or `critical`. Approval is required for
+`sensitive` tools **or** risk >= `high`; the approval records the level
+(`risk` on the approval and in `approval.requested`). Lower the tool's risk in
+its `ToolSpec` only if the tool really cannot cause harm — an extension tool is
+always forced to at least `high`.
+
+## `GET /v1/audit` returns `401` or `400`
+
+The audit trail requires the operator key (`X-Operator-Key`); the bearer token
+alone is not enough, and the endpoint is disabled when
+`AGENT_CORE_OPERATOR_KEY` is unset (`operator_key_not_configured`). A `400`
+with `details.field = "category"` means an unknown category — `details.allowed`
+lists them; `details.field = "cursor"` means the cursor is not a non-negative
+integer event id. Paging: pass `next_cursor` back as `cursor` until `has_more`
+is `false`.
+
 ## Task stays `running` after a crash
 
 The executor was terminated before finalizing. Start the dedicated worker

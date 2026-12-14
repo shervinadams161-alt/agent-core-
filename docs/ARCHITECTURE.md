@@ -48,7 +48,9 @@ existing task lifecycle without weakening Phase 1 guarantees.
         │     │ permissions/ │  │  tools/     │ │  context/    │ │ observability│
         │     │ policy.py    │  │ registry,   │ │ ContextBuilder│ │ logging,     │
         │     │ default-deny │  │ validation, │ │ ExecutionContext│ tracing   │
-        │     │ approvals    │  │ builtin     │ │              │ │              │
+        │     │ approvals,   │  │ governance, │ │              │ │              │
+        │     │ risk levels  │  │ extensions, │ │              │ │              │
+        │     │              │  │ builtin     │ │              │ │              │
         │     └──────────────┘  └─────────────┘ └──────────────┘ └──────────────┘
         │
 ┌───────▼───────────────────────────────────────────────────────────────────────┐
@@ -224,6 +226,65 @@ Persistence additions (migration v4 `memory_and_session_expiry`): table
 `memories` (partial unique index on active keys), `sessions.expires_at` and
 `sessions.last_activity_at`.
 
+### Phase 3 layer: tool governance and extensions (Increment 3)
+
+```
+        ┌──────────────────────────────┐        ┌───────────────────────────────┐
+        │ api/routes.py                │        │ tools/governance.py           │
+        │ GET/PATCH /v1/tools/{name}   │───────▶│ ToolGovernanceService         │
+        │ GET /v1/audit                │        │ audited enable/disable        │
+        └──────────────┬───────────────┘        └───────────────┬───────────────┘
+                       │                                        │ set_enabled + event
+                       │                                        ▼
+                       │                        ┌───────────────────────────────┐
+        ┌──────────────▼───────────────┐        │ tools/registry.py             │
+        │ events/contracts.py          │        │ ToolRegistry                  │
+        │ AUDIT_CATEGORIES             │        │ enable state · input/output   │
+        │ events/bus.py + repositories │        │ validation · bounded execution│
+        │ type-set filter + cursor     │        └───────────────▲───────────────┘
+        └──────────────────────────────┘                        │ register (forced
+                                                                │ sensitive, risk >= high)
+                                                ┌───────────────┴───────────────┐
+                                                │ tools/extensions.py           │
+                                                │ ExtensionManifest             │
+                                                │ ToolExtension (Protocol)      │
+                                                │ ExtensionHost                 │
+                                                │ allowlist · capabilities      │
+                                                └───────────────────────────────┘
+```
+
+- **Risk levels** (`tools/base.py`): `RiskLevel` (`low`, `medium`, `high`,
+  `critical`) on `ToolSpec`; `ToolSpec.requires_approval` is true for
+  `sensitive` tools and for risk `high`/`critical`.
+  `permissions/policy.py` gates on `requires_approval` (the grant is still
+  checked first and is never waived) and returns the risk on the decision;
+  `tasks/approvals.py` copies it onto the approval and into
+  `approval.requested`.
+- **Enable state** (`tools/registry.py`): a process-local set of disabled tool
+  names. A disabled tool is still registered and discoverable, but `execute`
+  fails with `tool_disabled` before the tool body runs, `AgentService` refuses
+  to grant it, and `ModelTaskRunner` does not advertise it.
+  `tools/governance.py` is the audited door to that state (`tool.enabled` /
+  `tool.disabled`).
+- **Output validation**: `ToolRegistry.execute` validates every successful
+  result against a declared `output_schema`; a mismatch becomes an
+  `invalid_output` failure whose details carry the path, not the output.
+- **Extensions** (`tools/extensions.py`): an `ExtensionManifest` (name,
+  version, description, capabilities) and a `ToolExtension` Protocol
+  (`manifest`, `tools()`). `ExtensionHost.activate` refuses an extension that
+  is not on the allowlist or declares a capability that is not allowed,
+  requires tool names to be namespaced under the extension name, wraps every
+  tool so it is forced `sensitive` with risk at least `high`, and emits
+  `extension.activated`. Activation is all-or-nothing. The host admits code,
+  it does not sandbox it; no extension ships with the repository.
+- **Audit**: `AUDIT_CATEGORIES` (`events/contracts.py`) maps a category to
+  event type names; the event repository filters on a type set and an
+  exclusive `after_id` cursor; `GET /v1/audit` pages over the result.
+
+Persistence additions (migration v5 `approval_risk_level`):
+`approvals.risk` (`NOT NULL DEFAULT 'high'`, so approvals created before risk
+levels existed backfill to the conservative level).
+
 ### Responsibility of each module
 
 | Module | Responsibility | Does **not** do |
@@ -233,9 +294,9 @@ Persistence additions (migration v4 `memory_and_session_expiry`): table
 | `memory/` | Memory records: explicit access rules, retrieval ranking, store protocol, validation, conflict policies, expiry, retention, events | Store bytes (that is the store); inject itself into prompts (that is `runtime/`) |
 | `tasks/` | Task creation (input plan validation, scheduling metadata), lifecycle transitions, append-only transition log, history, approval lifecycle, attempts and retries, step checkpoints (`steps.py`), queue view (`queue.py`) | Run tools |
 | `context/` | Build a read-only `ExecutionContext` (identity, grants, schemas, budget) | Store state, call models |
-| `tools/` | Tool contract (`Spec`, `Result`, `ToolError`), registry, JSON-schema-subset validation, bounded execution (timeouts), safe built-ins, memory tools (`memory.py`) | Decide permissions |
-| `permissions/` | Pure default-deny decision: grant required, approval required for sensitive tools | Persist approvals (that is `tasks/approvals.py`) |
-| `events/` | Typed event contracts, persisted append-only event log, subscriber fan-out | Business decisions |
+| `tools/` | Tool contract (`Spec`, `Result`, `ToolError`, `RiskLevel`), registry with enable state, JSON-schema-subset validation of inputs **and** outputs, bounded execution (timeouts), audited governance (`governance.py`), extension admission (`extensions.py`), safe built-ins, memory tools (`memory.py`) | Decide permissions; sandbox extension code |
+| `permissions/` | Pure default-deny decision: grant required, approval required for `sensitive` or risk >= `high` tools; reports the tool's risk | Persist approvals (that is `tasks/approvals.py`) |
+| `events/` | Typed event contracts, audit categories, persisted append-only event log (type-set filter, cursor), subscriber fan-out | Business decisions |
 | `persistence/` | SQLite handle, ordered idempotent migrations, repository interfaces and implementations, SQLite memory store (`memory_store.py`) | Business rules |
 | `runtime/` | Execute a queued task: tool plans via `SequentialRuntime` (step checkpoints, attempts, deadlines); model tasks via `ModelTaskRunner` (context → route → call → normalize → persist → gate proposals); background dispatch via `TaskWorker` | Define provider protocols; store credentials |
 | `providers/` | `ModelProvider` protocol, request/response models, `MockProvider`, `AnthropicProvider`, `GeminiProvider` (Google AI Studio; both stdlib HTTP + SSE), `ProviderRegistry` with health, `ModelRouter` (deterministic selection, capabilities, explicit fallback, bounded retries), retry policy, HTTP transport abstraction | Contain agent/task business rules; decide permissions |
@@ -404,6 +465,9 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   history stays. Writes are compare-and-set on `(version, status)`.
 - `sessions` gains `expires_at` and `last_activity_at` (migration v4; existing
   sessions are `NULL` and never expire).
+- `approvals` gains `risk` (migration v5; `NOT NULL DEFAULT 'high'`, so
+  approvals created before risk levels existed backfill to the conservative
+  level).
 
 ## Extensibility points
 
@@ -420,10 +484,14 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   environment variables (`docs/CONFIGURATION.md`), not hardcoded. See
   [`ROUTING.md`](ROUTING.md).
 - **Real tools**: implement `Tool` and register it; the permission, approval,
-  validation and persistence machinery applies unchanged, including for
-  model-proposed calls. A dev-environment adapter would call
-  `POST /v1/workspaces/{id}/exec` (argv only) from inside a tool
-  implementation, configured with explicit grants and sensitivity flags — it
+  validation (input and output) and persistence machinery applies unchanged,
+  including for model-proposed calls. Tools that need host capabilities go
+  through `ExtensionHost`: implement `ToolExtension` (a manifest plus
+  `tools()`), put the extension name on `AGENT_CORE_EXTENSION_ALLOWLIST` and
+  its capabilities on `AGENT_CORE_EXTENSION_CAPABILITIES`, and activate it
+  with `container.extensions.activate(extension)`. Every extension tool is
+  forced sensitive with risk at least `high`. A dev-environment adapter would
+  call `POST /v1/workspaces/{id}/exec` (argv only) from inside such a tool — it
   is **not** built in this repository. Only safe mock tools exist today.
 - **Storage**: implement the repository Protocols for another database.
 - **Memory backend**: implement the `MemoryStore` Protocol (`add`, `get`,
