@@ -90,7 +90,7 @@ Focused evidence:
 
 - Network is absent; API auth default-off is explicitly local-only. Strict tool permissions default on; persistence is explicit via `FileStore` construction.
 - Runtime dependency list is empty (`pyproject.toml`); `pip check` found no broken requirements. Packaging requires setuptools at build time. No `pip-audit`, SBOM, CVE database scan, dependency pin/lockfile, or supply-chain audit was run because there are no application runtime dependencies and this phase used offline validation.
-- The GitHub workflow uses maintained major action tags (`actions/checkout@v4`, `actions/setup-python@v5`); actions are not pinned to immutable commit hashes. This remains a CI supply-chain hardening opportunity.
+- The GitHub workflow uses current version tags (`actions/checkout@v7.0.1`, `actions/setup-python@v7.1.0`); these were refreshed after the first CI run warned that older Node.js 20 action runtimes were deprecated. Tags are still not pinned to immutable commit hashes, which remains a CI supply-chain hardening opportunity.
 
 ## Risk register / unresolved issues
 
@@ -102,7 +102,7 @@ Focused evidence:
 | SEC-04 | Medium | Memory persistence is plaintext and inter-process writers are last-writer-wins | Mode-0600 + atomic replacement; encryption/database/locking not implemented |
 | SEC-05 | Medium | An authorized tool handler can cause external side effects and cannot be sandboxed | Only trusted handlers may be registered; no destructive external tests were performed |
 | SEC-06 | Medium | Python cannot kill a blocked callable after timeout/cancel | Detached threads capped to `max_workers`; blocked calls can occupy all slots and later work may time out |
-| SEC-07 | Low | CI actions are referenced by major tag, not commit SHA | No runtime data impact; immutable pinning recommended for hardened supply chain |
+| SEC-07 | Low | CI actions use version tags, not immutable commit SHAs | Node runtime warning addressed with current action versions; immutable pinning recommended for hardened supply chain |
 
 ## Real provider / external validation status
 
