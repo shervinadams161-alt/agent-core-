@@ -13,3 +13,7 @@ results = HybridRetriever(store).search('agent-1', SearchQuery('timeout backoff'
 ```
 
 Run `python -m unittest discover -s tests -v`, `python -m examples.basic`, and `python benchmarks/benchmark.py 1000`. See [architecture, security, migration and benchmark notes](docs/memory-architecture.md).
+
+## Extensible tools
+
+`agent_tools` provides a declarative versioned registry, strict JSON contracts, host-owned governance, approvals, audit hooks, and pluggable runtime interfaces. The included local subprocess adapter is **not a sandbox** and requires an explicit unsafe opt-in; production execution requires a trusted isolated adapter and governance integration. Run `python -m examples.tools` for a local demonstration. See [tool architecture and security](docs/tool-ecosystem.md).
