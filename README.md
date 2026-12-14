@@ -21,3 +21,7 @@ Run `python -m unittest discover -s tests -v`, `python -m examples.basic`, and `
 ## Durable workflows
 
 `agent_workflow` adds declarative typed workflows, SQLite checkpoints, approvals, bounded local parallelism, recovery, fan-out, nested workflows, and governed tool-task routing. Run `python -m examples.workflows`. The coordinator is single-host, not distributed; external side effects require idempotent task adapters and careful recovery. See [workflow specification and API](docs/workflows.md).
+
+## Knowledge and research
+
+`agent_knowledge` provides scoped local ingestion, versioned chunk indexing, lexical/semantic retrieval, research plans, evidence tracking, and a structured RAG pipeline. Run `python -m examples.knowledge`. Sources are untrusted data; citation validation does not prove factual correctness. No live web research is included. See [knowledge and research documentation](docs/knowledge.md).

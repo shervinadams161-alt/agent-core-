@@ -19,3 +19,4 @@ jobs:
       - run: python -m examples.basic
       - run: python -m examples.tools
       - run: python -m examples.workflows
+      - run: python -m examples.knowledge
