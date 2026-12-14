@@ -10,7 +10,7 @@ served at `GET /v1/docs`.
 |---|---|
 | `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
-| `PUT /v1/agents/{id}/permissions`, `POST /v1/approvals/{id}/decision` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/approvals/{id}/decision` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
 If no token is configured the server refuses to bind any non-loopback address
 (`ConfigError`). Tokens are compared in constant time and never logged or
@@ -32,7 +32,7 @@ returned (config output exposes only `*_configured` booleans).
 | 403 | `permission_denied` | agent not granted the tool |
 | 404 | `not_found`, `tool_not_found`, `approval_not_found` | unknown entity or route |
 | 405 | `method_not_allowed` | wrong verb for an existing path |
-| 409 | `conflict`, `invalid_transition`, `duplicate_execution`, `approval_required`, `approval_rejected`, `approval_expired` | state conflicts; concurrent decision/transition races surface as `409 conflict` |
+| 409 | `conflict`, `invalid_transition`, `duplicate_execution`, `approval_required`, `approval_rejected`, `approval_expired`, `no_compatible_provider`, `unsupported_capability` | state conflicts; concurrent decision/transition races surface as `409 conflict`; routing errors |
 | 413 | `body_too_large` | body exceeds `AGENT_CORE_MAX_BODY_BYTES` (256 KiB default) |
 | 500 | `internal_error` | unexpected; details logged server-side only, never returned |
 | 502 | `tool_execution_failed` | reserved for tool runtime errors surfaced as exceptions |
@@ -51,12 +51,26 @@ any check is failing:
 ```json
 {"status": "ok", "version": "0.1.0", "api": "v1",
  "checks": [{"name": "database", "status": "ok", "detail": "0 agent(s)"},
-            {"name": "tool_registry", "status": "ok", "detail": "5 tool(s) registered"}]}
+            {"name": "tool_registry", "status": "ok", "detail": "5 tool(s) registered"},
+            {"name": "model_providers", "status": "ok", "detail": "1/1 provider(s) available"}]}
 ```
 
 `GET /v1/version` → `{"name": "self-agent-core", "version": "0.1.0", "api": "v1"}`.
 `GET /v1/docs` → endpoint inventory. `GET /v1/config` → effective config with
-secrets reduced to presence flags.
+secrets reduced to presence flags; includes `model` (defaults, fallbacks,
+timeout, retries, streaming, max output tokens) and `context` (max tokens,
+truncation strategy) blocks.
+
+### Error taxonomy additions (Phase 2)
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `no_compatible_provider` | 409 | no registered/available/capable provider/model for the request |
+| `unsupported_capability` | 409 | a model exists but lacks a required capability |
+| `provider_not_found` | 404 | provider name not registered |
+| `context_overflow` | 400 | prompt/history exceeded the context budget |
+| `provider_*` subclasses (authentication/rate limit/timeout/unavailable/invalid request/invalid response/stream interrupted) | 502 | normalized provider failures (`classification` in details) |
+| `validation_error` | 400 | bad request body/plan/model-task input |
 
 ## Agents
 
@@ -66,7 +80,10 @@ secrets reduced to presence flags.
 {"name": "research-agent", "description": "optional", "version": "0.1.0",
  "capabilities": ["echo", "arithmetic"],
  "allowed_tools": ["echo", "math.evaluate"],
- "max_tool_calls_per_task": 10, "metadata": {}, "activate": true}
+ "max_tool_calls_per_task": 10, "metadata": {}, "activate": true,
+ "system_prompt": "optional <= 16000 chars (kept separate from messages)",
+ "preferred_provider": "optional provider name or null",
+ "preferred_model": "optional model name or null"}
 ```
 
 - `name`: `^[a-z0-9][a-z0-9_-]{0,63}$`, unique. `version`: `^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$`.
@@ -92,7 +109,9 @@ Unknown id → `404 not_found`.
  "effective_permissions": {"allowed_tools": ["echo", "math.evaluate"],
                            "max_tool_calls_per_task": 10, "default_policy": "deny"},
  "tool_schemas": [{"name": "echo", "description": "...", "input_schema": {...},
-                   "output_schema": {...}, "sensitive": false, "version": "1.0", "tags": ["mock","safe"]}]}
+                   "output_schema": {...}, "sensitive": false, "version": "1.0", "tags": ["mock","safe"]}],
+ "model_configuration": {"system_prompt_configured": true,
+                         "preferred_provider": null, "preferred_model": null}}
 ```
 
 `tool_schemas` lists only granted tools.
@@ -110,6 +129,15 @@ optional). Replaces the allowlist wholesale; unknown tools → `404
 tool_not_registered`. Emits `agent.permissions_changed`. **There is no agent
 endpoint that calls this** — an agent cannot grant itself tools.
 
+### `PUT /v1/agents/{agent_id}/model-config` — operator only
+
+Header `X-Operator-Key` required. Body (at least one field):
+`{"system_prompt": "...", "preferred_provider": "mock", "preferred_model": "mock-fast"}`.
+Updates the agent's system prompt (<= 16000 chars) and model preference; emits
+`agent.model_config_changed`. Empty body or invalid values → `400`. There is no
+agent endpoint that calls this, and an agent cannot change its own prompt,
+grants or model preference.
+
 ## Sessions
 
 ### `POST /v1/sessions`
@@ -125,6 +153,14 @@ Unknown agent → 404. Suspended/archived agent → 409.
 Optional body `{"reason": "..."}` → `200 {"session": {...}}`. Invalid
 transition → `409 invalid_transition`. `close`/`fail` set `ended_at`.
 
+### `GET /v1/sessions/{session_id}/messages?limit=…`
+
+→ `200 {"messages": [...], "count": n}` oldest → newest from the persisted
+transcript (`user`/`assistant`/`tool`; no `system` role). `limit` clamps to
+1..2000 (default 500). Unknown session → `404 not_found`. Each message carries
+`id`, `session_id`, `task_id`, `role`, `content`, `tool_calls`, `metadata`,
+`dedupe_key`, `created_at`.
+
 ## Tasks
 
 ### `POST /v1/tasks`
@@ -135,11 +171,17 @@ transition → `409 invalid_transition`. `close`/`fail` set `ended_at`.
  "metadata": {}}
 ```
 
-**Task input plan contract** (validated at creation; malformed → 400):
+**Task input contract** (validated at creation; malformed → 400):
 
-- single step: `{"tool": "<name>", "arguments": {...}}` (`arguments` defaults to `{}`)
-- multi step: `{"steps": [{"tool": "...", "arguments": {...}}, ...]}` — 1..20 steps
-- unknown keys at either level → 400; `tool` must be a non-empty string.
+- **tool plan** (executed by the sequential executor):
+  - single step: `{"tool": "<name>", "arguments": {...}}` (`arguments` defaults to `{}`)
+  - multi step: `{"steps": [{"tool": "...", "arguments": {...}}, ...]}` — 1..20 steps
+  - unknown keys at either level → 400; `tool` must be a non-empty string.
+- **model task** (executed by the model runtime):
+  - `{"prompt": "non-empty <= 32000 chars", "provider"?: "name", "model"?: "name",
+    "max_output_tokens"?: 1..32000}` — unknown keys are ignored.
+  - The model is called once; any tool calls it returns become **proposals**
+    gated by the permission/approval system. See [`REQUEST_LIFECYCLE.md`](REQUEST_LIFECYCLE.md).
 
 The session must belong to the agent, be open (not `closed`/`failed`), and the
 agent must not be `suspended`/`archived` (→ 409). Task starts in `created`
@@ -161,8 +203,21 @@ and the creation transition is recorded.
  "tool_executions": [{"id": "exe_…", "tool_name": "echo", "arguments": {...}, "ok": true,
                       "output": {...}, "error": null, "duration_ms": 0.01,
                       "approval_id": null, "trace_id": "trc_…", "created_at": "…Z"}],
- "approvals": [{"id": "apr_…", "tool_name": "mock.publish_report", "status": "approved", ...}]}
+ "approvals": [{"id": "apr_…", "tool_name": "mock.publish_report", "status": "approved", ...}],
+ "model_invocations": [{"id": "minv_…", "request_id": "req_…", "provider": "mock",
+                        "model": "mock-fast", "status": "succeeded", "request_status": "sent",
+                        "response_status": "ok", "finish_reason": "stop", "usage": {...},
+                        "latency_ms": 0.02, "attempts": 1, "retry_count": 0,
+                        "error_code": null, "error_classification": null,
+                        "routing": {"provider": "mock", "model": "mock-fast",
+                                    "source": "requested", "explanation": "...",
+                                    "candidates": [...]}}],
+ "proposals": [{"id": "prp_…", "position": 0, "tool_name": "echo", "arguments": {...},
+                "status": "executed", "approval_id": null, "execution_id": "exe_…", ...}]}
 ```
+
+For tool-plan tasks `model_invocations` and `proposals` are empty lists.
+Invocation metadata never contains prompt or response text or credentials.
 
 ### `POST /v1/tasks/{task_id}/execute`
 
@@ -178,6 +233,14 @@ Enqueues the task if it is `created`, then executes it. Idempotent for
  "tool_executions": [...],
  "pending_approval_id": null}
 ```
+
+For a **model task**, `task.result` is the normalized model payload:
+`{"type": "model", "text": "...", "provider": "...", "model": "...",
+"request_id": "req_…", "model_invocation_id": "minv_…", "finish_reason": "stop",
+"usage": {...}, "proposals": [...], "tool_executions": n}`. A model task with
+no tool proposals completes `succeeded`; with a safe proposal it executes the
+proposal (still gated) and completes; with a sensitive proposal it returns
+`waiting_approval` with `pending_approval_id`.
 
 For a sensitive tool the response is `task.status = "waiting_approval"`,
 `completed = false`, `pending_approval_id = "apr_…"`.
@@ -227,6 +290,47 @@ Already decided → `409 conflict`; expired → `409 approval_expired`. The deci
 is an atomic compare-and-set from `pending`: of several concurrent decisions on
 one approval exactly one succeeds and the others receive `409 conflict`.
 `rejected`, `cancelled`, `expired` and `consumed` approvals are immutable.
+
+## Providers and models
+
+### `GET /v1/providers`
+
+→ `200 {"providers": [{"name": "mock", "config": {...public config...},
+"health": {"provider": "mock", "status": "unknown|healthy|degraded|unavailable|disabled|credentials_missing",
+"available": true, "unavailable_reason": null, "consecutive_failures": 0,
+"failure_threshold": 3, "cooldown_until": null, "last_success_at": null,
+"last_failure_at": null, "last_error": null, "last_latency_ms": null},
+"models": [{"name": "mock-fast", "description": "...", "capabilities": {...}}]}], "count": n}`.
+
+Public config includes `name`, `kind`, `base_url`, `timeout_seconds`,
+`max_output_tokens`, `default_model`, `enabled`, `max_retries`,
+`failure_threshold`, `cooldown_seconds`, `priority`, and
+`api_key_configured` — never the API key or auth headers.
+
+### `GET /v1/models`
+
+→ `200 {"models": [{"provider": "mock", "model": "mock-fast", "description": "...",
+"capabilities": {"max_context_tokens": 8192, "max_output_tokens": 1024,
+"streaming": true, "structured_output": true, "tool_calls": true,
+"input_cost_per_1k_tokens": 0.001, "output_cost_per_1k_tokens": 0.002},
+"provider_available": true, "provider_status": "unknown"}], "count": n}`.
+
+### `POST /v1/models/route` — dry-run routing explanation
+
+Body: `{"provider"?: "name", "model"?: "name", "streaming"?: bool,
+"structured_output"?: bool, "tool_calls"?: bool, "min_context_tokens"?: int,
+"min_output_tokens"?: int, "max_output_tokens"?: int (default 1024)}`.
+No provider is called.
+
+→ `200 {"routing": {"request_id": "route_probe", "provider": "mock",
+"model": "mock-fast", "source": "requested|default|fallback", "explanation": "...",
+"candidates": [{"provider": "...", "model": "...", "source": "...",
+"compatible": true, "reasons": []}]}}`.
+
+No compatible provider → `409 no_compatible_provider`; a model exists but lacks
+a required capability → `409 unsupported_capability`; both include
+`details.candidates[]` with explicit `reasons` (e.g.
+`missing_capability:streaming`). Invalid boolean/token fields → `400`.
 
 ## Tools, Events, Traces
 

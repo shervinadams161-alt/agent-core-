@@ -103,6 +103,61 @@ created ▶ queued ▶ running ▶ waiting_approval ──approved+resume──�
 In all terminal cases the agent is returned from `busy` to `ready` (unless it
 was suspended, in which case its state is left alone).
 
+### Model task sequence (Phase 2)
+
+A task whose input is `{"prompt": "..."}` uses the **same** task state machine;
+only the executor differs (`ModelTaskRunner` instead of the tool-plan loop).
+
+```
+null ▶ created ▶ queued ▶ running ──model response, no proposals──▶ succeeded
+                           │
+                           ├── safe proposed tool allowed ──▶ execute (gated) ──▶ succeeded
+                           │
+                           ├── sensitive proposal (no matching approval) ──▶ waiting_approval
+                           │        ├── approved + resume ──▶ running ▶ executed ▶ succeeded
+                           │        └── rejected + resume ──▶ running ▶ failed (permission_denied)
+                           │
+                           └── routing/provider/context failure ──▶ failed
+```
+
+- The model is claimed/executed exactly once; resuming after an approval does
+  **not** re-call the model. Approval decisions and resumes use the same
+  atomic CAS task/approval/proposal transitions as Phase 1.
+- A `waiting_approval` model task stores the approval id on the parked
+  proposal (`status = awaiting_approval`); the task has one pending approval
+  at a time.
+- Cancelling a `waiting_approval` model task cancels pending approvals **and**
+  non-terminal proposals (the task's proposals become `cancelled`); no
+  proposal executes after cancellation.
+- Model-task failure codes: `no_compatible_provider`, `unsupported_capability`
+  (routing failures, invocation `request_status = not_sent`);
+  `provider_*` normalized provider errors (`provider_authentication_failed`,
+  `provider_rate_limited`, `provider_timeout`, `provider_unavailable`,
+  `provider_invalid_response`, `provider_invalid_request`,
+  `provider_stream_interrupted`); `context_overflow`; `permission_denied` /
+  `tool_not_found` / `tool_budget_exceeded` / `agent_unavailable` for proposal
+  gating; `runtime_error` for unexpected exceptions. In every terminal case
+  the agent is released from `busy`.
+
+### Proposal states (Phase 2)
+
+Tool calls returned by a model are persisted as `tool_proposals` and move
+through a small state machine with atomic CAS writes
+(`UPDATE tool_proposals … WHERE id = ? AND status = ?`):
+
+| From | Allowed to | Notes |
+|---|---|---|
+| `pending` | `awaiting_approval`, `executed`, `denied`, `rejected`, `cancelled` | created from a model response |
+| `awaiting_approval` | `executed`, `rejected`, `denied`, `cancelled`, `awaiting_approval` | re-parked with a fresh approval id on argument mismatch/consumed approval |
+| `executed` | — | terminal; linked to `execution_id` and `approval_id` |
+| `denied` | — | terminal (missing grant / unknown tool / agent unavailable) |
+| `rejected` | — | terminal (operator rejected the approval) |
+| `cancelled` | — | terminal (task cancelled or budget exhausted before evaluation) |
+
+Terminal proposals are immutable: a storage-level transition from a terminal
+status never succeeds. Concurrent transitions: only one CAS wins; the loser
+observes the terminal state (task cancellation wins over execution).
+
 ## Cancellation
 
 Cancellation is **cooperative and checked at every step boundary**. The
@@ -119,9 +174,11 @@ supported behavior is deliberately narrow and fully tested
 | What if cancel races with the runtime's own terminal transition? | Both sides are compare-and-set (`UPDATE … WHERE status = <expected>`). Exactly one wins; the loser gets `409 conflict` (for an explicit cancel) or simply observes and reports the winner (for the runtime). |
 
 Cancelling a task from a terminal state → `409 conflict`. Cancelling a
-`waiting_approval` task cancels its pending approvals. Cancelling a task that is
+`waiting_approval` task cancels its pending approvals (and, for model tasks,
+its non-terminal proposals become `cancelled`). Cancelling a task that is
 already `running` behind an API request is allowed; the runtime stops at the
-next step boundary.
+next step boundary (for model tasks: after the current provider call/proposal,
+before any further proposal).
 
 ## Approvals
 

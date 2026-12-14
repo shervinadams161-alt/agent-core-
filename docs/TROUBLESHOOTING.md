@@ -1,0 +1,166 @@
+# Troubleshooting guide
+
+Common problems when configuring or running the model router and providers,
+how to diagnose them, and what the runtime is actually doing.
+
+## Quick diagnosis checklist
+
+1. `GET /v1/health` — is `model_providers` `ok` or `degraded`? The detail
+   shows how many providers are available.
+2. `GET /v1/providers` — per-provider public config, health (`status`,
+   `available`, `unavailable_reason`, failure counts, cooldown), and models.
+3. `POST /v1/models/route` with `{"provider": ..., "model": ...}` — dry-run the
+   routing decision; the response explains each candidate's compatibility and
+   reasons. No provider is called.
+4. `GET /v1/tasks/{id}/history` — inspect `model_invocations` (status, error
+   code/classification, attempts/retries, routing explanation) and `proposals`.
+5. Server logs — structured JSON: `router.decision`, `router.retry`,
+   `router.provider_failure`, `model.context_built`, `model.request_failed`,
+   `model.routing_failed`. Prompt content is not logged.
+
+## Task fails with `no_compatible_provider`
+
+The router found no usable candidate.
+
+- **No provider registered.** By default a `mock` provider is registered. If
+  you set `AGENT_CORE_MODEL_PROVIDER=anthropic` without
+  `AGENT_CORE_ANTHROPIC_API_KEY`, no anthropic provider exists, so routing
+  fails. Check `GET /v1/providers`.
+- **Unknown model/provider name.** The requested model must exist on a
+  registered provider with that exact name. See `GET /v1/models`.
+- **Provider unavailable.** Disabled, missing credentials, or in a failure
+  cooldown. `GET /v1/providers` shows `unavailable_reason`:
+  - `disabled_by_configuration` — `AGENT_CORE_ANTHROPIC_ENABLED=false`;
+  - `missing_credentials` — API key not set;
+  - `cooldown_after_failures` — repeated failures tripped the cooldown; fix
+    the underlying issue and wait for `cooldown_until`, or reset health.
+- **No fallback configured.** Without `AGENT_CORE_PROVIDER_FALLBACKS`, an
+  unavailable primary is an error by design (no silent substitution).
+
+Inspect `details.candidates` on the failed invocation (or the error body) for
+the exact per-candidate reasons.
+
+## Task fails with `unsupported_capability`
+
+A model exists for a candidate but lacks a required capability. The error
+details list `missing_capability:streaming`, `missing_capability:tool_calls`,
+`missing_capability:structured_output`, `missing_capability:max_context_tokens`,
+or `max_output_tokens_exceeds_model_limit`.
+
+- Streaming task on a non-streaming model: `AGENT_CORE_MODEL_STREAMING=true`
+  requests streaming; pick a streaming-capable model (e.g. `mock-fast`, not
+  `mock-basic`), or disable streaming.
+- Output cap too high: `AGENT_CORE_MODEL_MAX_OUTPUT_TOKENS` (or the task's
+  `max_output_tokens`) exceeds the model's limit (e.g. `mock-basic` allows
+  256; `mock-fast` 1024; `mock-large` 4096).
+- Tool calls required (the agent has granted tools) but the model doesn't
+  support them: use a tool-capable model.
+
+## Task fails with `context_overflow`
+
+The prompt/history did not fit the context budget.
+
+- Lower history or raise `AGENT_CORE_CONTEXT_MAX_TOKENS` (default 8000).
+- Choose a truncation strategy: `drop_oldest` (default), `drop_oldest_user`
+  (preserve newest user message), or `error` (never truncate; surface
+  overflow). `AGENT_CORE_CONTEXT_TRUNCATION=error` makes overflow explicit
+  rather than dropping history.
+- A single message larger than the remaining budget always overflows — the
+  runtime refuses to send an oversized prompt. Shorten the prompt or raise the
+  budget.
+- A large system prompt or many tool schemas count against the budget too
+  (`fixed_tokens > prompt_budget` in the error details).
+
+## Model task stays `waiting_approval`
+
+That is correct for a **sensitive** tool proposal: nothing executes until an
+operator decides. Check `GET /v1/tasks/{id}/history` (`proposals` shows
+`awaiting_approval` with an `approval_id`) and `GET /v1/approvals?task_id=…`.
+Decide with `POST /v1/approvals/{id}/decision` (`X-Operator-Key` required;
+`{"approve": true}`), then `POST /v1/tasks/{id}/resume`. If the operator key is
+not configured, decisions are disabled (401/403) — set
+`AGENT_CORE_OPERATOR_KEY`.
+
+Common mistakes:
+
+- Approving an approval created for **different arguments** does not authorize
+  a new call: approvals are bound to exact arguments. A mismatch triggers a
+  fresh approval request rather than execution.
+- A **consumed** approval is single-use; a second sensitive call needs a new
+  approval.
+
+## Task fails with `permission_denied`
+
+The model proposed a tool that is not granted to the agent, or an approval was
+rejected/expired/cancelled. The proposal history shows `denied` (or `rejected`)
+and a denial is recorded as a failed `ToolExecution`. Grants are operator-only
+(`PUT /v1/agents/{id}/permissions`); the model can never grant itself tool
+access. Note: models are only *advertised* the agent's granted tools, but this
+check is enforced again at execution time regardless.
+
+## Anthropic provider: auth / rate limit / unavailable
+
+Normalized error codes on the task and in `model_invocations.error_code`:
+
+- `provider_authentication_failed` — 401/403 or missing key. Check
+  `AGENT_CORE_ANTHROPIC_API_KEY`. Not retried (but fallback-eligible if
+  configured).
+- `provider_rate_limited` — 429. Retried with backoff honoring `Retry-After`
+  up to the retry limit; check quota.
+- `provider_timeout` — request exceeded `AGENT_CORE_MODEL_TIMEOUT_SECONDS`
+  (or upstream 408/504). Retried; raise the timeout or retry count if needed.
+- `provider_unavailable` — 5xx/529 or connection failure. Retried then fails;
+  check the Anthropic status page or base URL (`AGENT_CORE_ANTHROPIC_BASE_URL`).
+- `provider_invalid_request` — 400/404/422. Not retried, not fallback-eligible
+  (the request itself is wrong — e.g. unknown model name or over the model's
+  context window).
+- `provider_invalid_response` — the provider returned something unparseable;
+  fallback-eligible but not retried.
+- `provider_stream_interrupted` — failure after partial streamed output. Not
+  retried (partial output is never duplicated).
+
+## Streaming issues
+
+- Streaming with a non-streaming model fails with `unsupported_capability`.
+- A stream failure after partial output raises `provider_stream_interrupted`
+  and is not retried.
+- **Known limitation:** streaming does not fall back across candidates; if
+  the first compatible provider fails to stream, the task fails unless
+  streaming is disabled. Set `AGENT_CORE_MODEL_STREAMING=false` to use
+  `generate()` with full fallback.
+
+## Provider shows `unavailable` (cooldown)
+
+Repeated failures (default threshold 3) put a provider into a cooldown window
+(default 30s). Wait for `cooldown_until`, or reset health (operator action in
+code: `registry.reset_health(name)`). A single success clears consecutive
+failures and any cooldown.
+
+## Configuration errors at startup
+
+`ConfigError` names the offending environment variable, e.g.
+`AGENT_CORE_MODEL_TIMEOUT_SECONDS must be in (0, 600]`,
+`AGENT_CORE_PROVIDER_FALLBACKS entries must be 'provider:model'`,
+`AGENT_CORE_MODEL_STREAMING must be a boolean (true/false)`. See
+[`CONFIGURATION.md`](CONFIGURATION.md) for bounds. `build_container` validates
+configuration and provider env values; misconfiguration fails fast.
+
+## `/v1/providers` shows no `api_key` (or missing provider)
+
+Expected. Secrets are never returned — only `api_key_configured`.
+`GET /v1/providers` returning an empty list means no provider is registered
+(e.g. mock default disabled and no Anthropic key). `GET /v1/config` exposes
+non-secret routing/context settings only.
+
+## The model "wants" to call a tool but the task stops after one model call
+
+Phase 2 has **no autonomous loop**: the model is called once per task; tool
+results are recorded in the transcript and are available to a *subsequent*
+task in the same session, but not fed back within the same task. This is
+intentional scope, not a bug.
+
+## Logs contain routing decisions but no prompt text
+
+By design: prompt content is never logged by default, and invocation metadata
+never stores prompt/response text or credentials. Routing/context logs contain
+ids, counts, token estimates, provider/model names and explanations only.

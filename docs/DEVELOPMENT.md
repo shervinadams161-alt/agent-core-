@@ -4,7 +4,8 @@
 
 - Python **3.11+** (uses `StrEnum`, `tomllib`-era typing, `X | Y` unions).
 - No runtime dependencies — the runtime is stdlib-only (`sqlite3`,
-  `http.server`). Dev tooling is pinned in `requirements-dev.txt`.
+  `http.server`, and `urllib.request` for the real provider's HTTP client).
+  Dev tooling is pinned in `requirements-dev.txt`.
 
 ## Setup
 
@@ -23,10 +24,19 @@ python3 -m venv .venv
 .venv/bin/python -m agent_core serve --port 8430
 ```
 
-Environment variables (see `.env.example`): `AGENT_CORE_DB_PATH`,
-`AGENT_CORE_API_HOST`, `AGENT_CORE_API_PORT`, `AGENT_CORE_API_TOKEN`,
-`AGENT_CORE_OPERATOR_KEY`, `AGENT_CORE_LOG_LEVEL`, `AGENT_CORE_MAX_BODY_BYTES`,
-`AGENT_CORE_APPROVAL_TTL_SECONDS`. Tokens/keys are never stored in source.
+Environment variables (see `.env.example` and `docs/CONFIGURATION.md`):
+core settings (`AGENT_CORE_DB_PATH`, `AGENT_CORE_API_HOST`,
+`AGENT_CORE_API_PORT`, `AGENT_CORE_API_TOKEN`, `AGENT_CORE_OPERATOR_KEY`,
+`AGENT_CORE_LOG_LEVEL`, `AGENT_CORE_MAX_BODY_BYTES`,
+`AGENT_CORE_APPROVAL_TTL_SECONDS`) plus Phase 2 model settings
+(`AGENT_CORE_MODEL_PROVIDER`, `AGENT_CORE_MODEL`,
+`AGENT_CORE_PROVIDER_FALLBACKS`, `AGENT_CORE_MODEL_TIMEOUT_SECONDS`,
+`AGENT_CORE_MODEL_MAX_RETRIES`, `AGENT_CORE_MODEL_RETRY_BASE_DELAY_SECONDS`,
+`AGENT_CORE_MODEL_STREAMING`, `AGENT_CORE_MODEL_MAX_OUTPUT_TOKENS`,
+`AGENT_CORE_CONTEXT_MAX_TOKENS`, `AGENT_CORE_CONTEXT_TRUNCATION`,
+`AGENT_CORE_MOCK_PROVIDERS`, and `AGENT_CORE_ANTHROPIC_*`). Tokens/keys are
+never stored in source. With no provider configured a deterministic offline
+`mock` provider is registered, so the runtime works without any credentials.
 
 Quick smoke test with a token:
 
@@ -48,11 +58,28 @@ curl -s -X POST http://127.0.0.1:8430/v1/agents \
 ```
 
 - `tests/unit/` — state machines, agents, sessions, tools, permissions,
-  runtime, persistence units, API handlers via the router in-process.
-- `tests/integration/` — real HTTP over an ephemeral loopback port, and full
-  state recovery across a fresh container on the same SQLite file.
+  runtime, persistence units, API handlers via the router in-process, plus
+  Phase 2 suites: provider contracts/mock provider/retry
+  (`test_providers_base.py`), Anthropic with fake HTTP transport
+  (`test_anthropic_provider.py`), router selection/capability/fallback
+  (`test_router.py`), context budget/truncation/redaction (`test_context.py`),
+  model runtime lifecycle and proposal approval enforcement
+  (`test_model_runtime.py`), proposals CAS (`test_proposals.py`), model API
+  endpoints (`test_model_api.py`), configuration/env validation
+  (`test_configuration.py`).
+- `tests/integration/` — real HTTP over an ephemeral loopback port, full state
+  recovery across a fresh container on the same SQLite file, and approval
+  integrity. `test_live_provider_optional.py` is the only network-touching
+  test and is skipped unless `AGENT_CORE_ANTHROPIC_API_KEY` and
+  `AGENT_CORE_LIVE_PROVIDER_TESTS=1` are set.
 - Every test uses a temporary SQLite database (`tmp_path`) and `log_level=ERROR`.
-- `ManualClock` makes approval-expiry tests deterministic.
+  Provider tests use a deterministic fake `HttpTransport` (no network, no
+  real credentials).
+- `ManualClock` makes approval-expiry tests deterministic and provider health
+  cooldown tests deterministic.
+- `tests/conftest.py` sets `model_provider="mock"`, `model="mock-fast"` and
+  builds the container with an empty provider env (`env={}`) so ambient
+  environment variables never leak into tests.
 
 ## Lint and type check
 
@@ -91,5 +118,19 @@ E/F/I/UP/B/SIM/RUF, mypy strict-ish with `disallow_untyped_defs`).
 - New migrations are **append-only** (add a new `Migration`, never edit an
   existing one).
 - No secrets in code or committed state; no runtime dependencies without an
-  explicit decision (the CI security job enforces this).
-- Documentation lives in `docs/`; keep `docs/API.md` in sync with `routes.py`.
+  explicit decision (the CI security job enforces this). Provider credentials
+  come from env/secrets only; tests use fake HTTP transports and never real
+  keys.
+- Provider code lives in `agent_core/providers/`: implement the `ModelProvider`
+  protocol, normalize every error into a `ProviderError` subclass, never log
+  or persist credentials or prompt content. New providers need no router
+  changes (see `docs/PROVIDERS.md`).
+- Model-generated tool calls are **proposals**: persist them and gate them
+  through `check_tool_permission` + approvals; never execute provider output
+  directly. Do not weaken approval argument binding, single-use approvals, or
+  terminal-state immutability when extending the model runtime.
+- Do not log prompt content by default and never persist prompt/response text
+  in `model_invocations`; keep routing explanations and metadata secret-free.
+- Documentation lives in `docs/`; keep `docs/API.md` in sync with `routes.py`,
+  and keep PROVIDERS/ROUTING/CONFIGURATION/REQUEST_LIFECYCLE/TROUBLESHOOTING
+  accurate as the model layer evolves. Clearly mark implemented vs planned.

@@ -1,7 +1,7 @@
 # Security model
 
-This document states what Phase 1 **guarantees**, what it **does not**, and
-where trust boundaries run.
+This document states what the runtime (Phase 1 + Phase 2 model router/providers)
+**guarantees**, what it **does not**, and where trust boundaries run.
 
 ## Trust boundaries
 
@@ -9,7 +9,9 @@ where trust boundaries run.
 |---|---|---|
 | Operator / control plane | HTTP API caller holding the bearer token; caller holding the operator key for grants/approvals | anyone on the network |
 | Agent | an agent definition (`allowed_tools`, budget) executing a task plan | other agents' grants; operator endpoints; host |
-| Tool | pure in-process functions from the registry | shell, filesystem, network (none available in Phase 1) |
+| Tool | pure in-process functions from the registry | shell, filesystem, network (none available) |
+| Model | context built by the runtime (system prompt, redacted transcript, granted tool schemas) | prompt/response content is **untrusted model output**; it may propose tool calls but never executes them |
+| Provider | HTTP client holding the API key (in-process) | external model API over TLS; credentials never leave the provider object |
 | Persistence | SQLite file `var/agent_core.db` | — |
 
 The API is a **trusted-operator** surface by default: it binds `127.0.0.1`
@@ -124,6 +126,108 @@ bearer token can create agents, sessions and tasks; only a caller with the
   winning state (runtime). A cancellation is observed at the next step
   boundary; an already-running tool step is not interrupted (see below).
 
+### Model proposals and the security boundary (Phase 2)
+
+- **A model-generated tool call is only a proposal, never an execution.**
+  The model runtime persists every tool call returned by a provider as a
+  `tool_proposal` and evaluates each one through the **same** Phase 1 gate:
+  registry lookup → default-deny `check_tool_permission(agent, spec, task_id,
+  arguments, approval)` → execute/deny/park. There is no code path that
+  executes a provider's `tool_call_proposals` directly.
+- **All Phase 1.1 guarantees apply unchanged** to proposals: an approval is
+  only considered when its stored arguments structurally equal the proposal's
+  arguments (`arguments_equal`, exact binding); approvals are single-use and
+  consumed on execution; proposal status transitions are atomic CAS updates
+  (terminal `executed`/`denied`/`rejected`/`cancelled` rows can never change
+  again); task transitions remain CAS; a rejected/expired/cancelled approval
+  is a hard denial that marks the proposal `rejected` and fails the task.
+- **The model can never grant itself tools.** Tool definitions are advertised
+  only for tools already granted to the agent, and even if the model names an
+  ungranted or unknown tool, the proposal is denied (`permission_denied` /
+  `tool_not_found`) and recorded as a failed `ToolExecution`. Only safe mock
+  tools exist in this phase; no real side-effect tools.
+- **No autonomous loop.** A model task calls the model once; proposals are
+  processed sequentially in order under the permission/approval gate. A
+  resumed task after approval does **not** re-call the model, so an approval
+  decision cannot be used to elicit a second, different model action.
+- **Sensitive proposals park, then execute exactly once.** A sensitive
+  proposal without a matching approved approval transitions the task to
+  `waiting_approval` and the proposal to `awaiting_approval` with the
+  approval id; nothing executes until an operator approves and the task is
+  resumed. Approving for one argument set never authorizes a different one; a
+  changed argument set triggers a fresh approval request rather than
+  execution.
+- **Prompt content is untrusted and confined as data.** It is stored as a
+  transcript message and passed to the provider as content; it is never
+  interpreted as instructions by the runtime, and it is never logged by
+  default or persisted into invocation metadata.
+
+### Provider credentials and prompt secrecy (Phase 2)
+
+- **Credentials only via environment/secrets.** Provider API keys are read
+  from environment variables (or injected `ProviderConfig` objects) and live
+  only inside the provider instance. `ProviderConfig.to_public_dict()` exposes
+  only `api_key_configured`; `GET /v1/providers` returns public config +
+  health only. Keys and authorization headers are never persisted, never
+  logged, and never included in error payloads (`errors.py` normalizes
+  provider errors without echoing headers/keys).
+- **Invocation metadata is metadata only.** `model_invocations` stores
+  provider/model ids, request id, request/response status, finish reason,
+  usage, latency, attempts/retries, error classification, and the routing
+  decision — **not** prompt text, response text, API keys or auth headers.
+- **Prompt content is not logged by default.** `model.context_built`
+  logs counts/token estimates only; routing logs carry provider/model/source/
+  explanation and candidate reasons; no prompt text. Error messages are
+  normalized and never include the credential or full upstream body with
+  secrets.
+- **Secret redaction before the model sees text.** `SecretRedactor` replaces
+  known environment secret values (names matching
+  `API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|OPERATOR_KEY`,
+  length ≥ 6) and the configured API token/operator key, plus credential-
+  shaped patterns (`sk-…`, `sk-ant-…`, `gh[pousr]_…`, `xox[baprs]-…`, `AKIA…`,
+  `Bearer …`) with `[redacted]` in message content, tool-call arguments and
+  the system prompt. This is a best-effort safety net, **not** a guarantee:
+  secrets should never be placed in prompts; configuration is the supported
+  channel for credentials.
+- **System instructions stay separate from user messages.** The agent's
+  `system_prompt` is attached as the provider's system field, never stored as
+  a transcript message (`ConversationService` rejects the `system` role), so
+  user/model messages cannot impersonate system instructions in the stored
+  transcript.
+- **Context limits fail closed.** Oversized context is truncated per a
+  configured strategy or raises `ContextOverflowError` (task fails
+  `context_overflow`); the runtime never sends a prompt larger than the
+  budget and never silently widens it.
+- **No silent model substitution.** Fallback occurs only for explicitly
+  configured candidates and only on fallback-eligible errors; the served
+  provider/model and fallback source are recorded in the invocation routing
+  metadata and explanation. Invalid-request and stream-interruption errors
+  are never silently retried or rerouted.
+- **Bounded retries; no duplicated side effects.** Model generation is
+  side-effect free/idempotent and may be retried with exponential backoff
+  (`run_with_retries(..., idempotent=True)`); non-idempotent operations are
+  never retried (`idempotent=False` runs exactly once). Streaming failures
+  after partial output raise `provider_stream_interrupted` and are not
+  retried, so partial output cannot be duplicated.
+- **Provider outages / bad credentials fail safely.** Authentication,
+  rate-limit, timeout, unavailable, invalid-response and invalid-request
+  errors are normalized into the provider error taxonomy with classification
+  and retry/fallback eligibility; a failing provider is recorded in health
+  tracking and (after its failure threshold) put into cooldown so routing
+  excludes it with an explicit reason.
+
+### Configuration validation and secrets hygiene (Phase 2)
+
+- `Settings.from_env` and `build_container` validate configuration and fail
+  fast with `ConfigError` naming the offending variable; provider configs are
+  validated (`ProviderConfig.validate` / `provider_configs_from_env`).
+- No real credentials, example secrets, or local env files are committed;
+  `.env.example` documents variable names and non-secret defaults only
+  (credentials commented out as placeholders like `replace-with-...`). CI
+  scans for committed secrets/env/db files and enforces an empty
+  `requirements.txt` (stdlib-only runtime; the Anthropic provider uses
+  `urllib` rather than an SDK dependency).
+
 ## Explicit non-goals and known gaps (honest list)
 
 - **Single shared bearer token** — there is no per-agent identity or token
@@ -149,6 +253,26 @@ bearer token can create agents, sessions and tasks; only a caller with the
   timeout is enforced in Phase 1.
 - **In-memory traces** — spans are bounded in memory and lost on restart.
 - **No multi-tenancy / no authz per route beyond bearer + operator key.**
+- **Model output is untrusted and not audited for content** — there is no
+  content moderation/safety filter in this repository; prompts are confined
+  only in the sense that they cannot trigger execution without the
+  permission/approval gate.
+- **Secret redaction is best-effort** — it matches known env values by name
+  and credential-shaped patterns; a secret with an unusual name/format placed
+  in prompt text could still be sent to a provider. Do not put secrets in
+  prompts.
+- **External model APIs receive your prompt/transcript** — sending context to
+  Anthropic (or any configured provider) is a data-egress boundary you opt
+  into by configuring that provider. The mock provider stays in-process.
+- **API keys are passed by the provider to the external API over TLS** — no
+  additional secrets manager or key rotation is built in; inject via
+  environment/secrets as usual.
+- **Streaming does not fall back across providers** — a stream failure after
+  the first candidate fails is surfaced to the task (never silently retried
+  or duplicated); use non-streaming `generate()` for full fallback.
+- **No pricing-based cost optimization** — cost metadata (when a model
+  declares it) is reported per invocation but the router does not select
+  models by cost and makes no cost-optimization claim.
 - **Tools are synchronous** — no concurrency limit or queue; `execute` runs
   the plan inline in the request thread.
 - See [`LIMITATIONS.md`](LIMITATIONS.md) for the full list of missing

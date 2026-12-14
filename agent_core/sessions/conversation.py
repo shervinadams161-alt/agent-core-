@@ -19,6 +19,8 @@ from typing import Any
 
 from ..clock import Clock, SystemClock, format_iso
 from ..errors import ValidationError
+from ..events.bus import EventBus
+from ..events.contracts import Event, EventType
 from ..ids import message_id as new_message_id
 from ..models import Message
 from ..persistence.repositories import UnitOfWork
@@ -30,8 +32,15 @@ DEFAULT_HISTORY_LIMIT = 500
 
 
 class ConversationService:
-    def __init__(self, uow: UnitOfWork, *, clock: Clock | None = None) -> None:
+    def __init__(
+        self,
+        uow: UnitOfWork,
+        *,
+        events: EventBus | None = None,
+        clock: Clock | None = None,
+    ) -> None:
         self._uow = uow
+        self._events = events
         self._clock = clock or SystemClock()
 
     def append(
@@ -84,7 +93,24 @@ class ConversationService:
             created_at=self._clock.now(),
             dedupe_key=dedupe_key,
         )
-        return self._uow.messages.add(message)
+        added = self._uow.messages.add(message)
+        if self._events is not None:
+            self._events.emit(
+                Event(
+                    event_type=EventType.MESSAGE_APPENDED,
+                    aggregate_type="session",
+                    aggregate_id=session_id,
+                    payload={
+                        "message_id": added.id,
+                        "role": added.role,
+                        "task_id": task_id,
+                        "tool_call_count": len(added.tool_calls),
+                        "deduped": added.id != message.id,
+                    },
+                    occurred_at=self._clock.now(),
+                )
+            )
+        return added
 
     def history(self, session_id: str, *, limit: int = DEFAULT_HISTORY_LIMIT) -> list[Message]:
         """Return the session transcript oldest → newest."""

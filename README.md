@@ -1,16 +1,45 @@
 # SELF Agent Core
 
-Runtime foundation for registerable, permissioned agents: agents, sessions,
-tasks, explicit lifecycle state machines, default-deny tool permissions,
-operator approvals for sensitive operations, SQLite persistence, structured
-events/tracing, and a versioned HTTP API.
+Runtime foundation for registerable, permissioned agents with an AI model
+router: agents, sessions, tasks, explicit lifecycle state machines,
+default-deny tool permissions, operator approvals for sensitive operations,
+SQLite persistence, structured events/tracing, a versioned HTTP API, and a
+provider-agnostic model layer where **every model-generated tool call is only a
+proposal** that must pass the existing permission and approval gate.
 
-**Phase 1 scope.** This repository implements the agent *control plane*
-foundation. It deliberately contains **no AI model provider integration, no
-model router and no multi-agent orchestrator** — those are later phases. The
-built-in tools are safe, deterministic mock tools (`echo`, `time.now`,
-`math.evaluate`, `text.summarize`, plus the sensitive `mock.publish_report`);
-there is no shell execution and no host access.
+**Status: Phase 2 implemented.** Phase 1 built the agent control plane
+(lifecycle, permissions, approvals, runtime, API). Phase 2 adds the model
+router and AI provider integration on top of it:
+
+- **Providers**: a `ModelProvider` interface, a deterministic offline `mock`
+  provider, and a real **Anthropic** provider (Messages API over stdlib HTTP,
+  no SDK dependency). Providers are replaceable and registered by name.
+- **Routing**: deterministic `ModelRouter` selecting provider/model by explicit
+  request, agent preference, default, availability/health, capabilities,
+  context-window requirements, output limits, streaming/structured/tool support
+  and explicit fallback — with routing explanations in logs and persisted
+  invocation metadata. No silent model substitution; explicit error when no
+  compatible provider exists.
+- **Request handling**: normalized `ModelRequest`/`ModelResponse`, token usage,
+  request IDs, timeouts, normalized provider errors, bounded retries with
+  backoff, SSE streaming, structured tool-call proposals.
+- **Context**: conversation transcript persisted per session, message ordering
+  and dedupe, configurable truncation strategies, system prompt kept separate,
+  and secret redaction so internal secrets/env values never reach a model.
+- **Runtime**: a task whose input is `{"prompt": "..."}` is executed by the
+  model runtime: build context → route → call model → normalize → persist
+  metadata → gate any proposed tool calls → finish through the existing task
+  lifecycle.
+- **Persistence/observability**: invocation metadata persisted without prompt
+  text or credentials; structured events for routing, requests, failures,
+  retries, context construction and proposals.
+
+Out of scope (deliberately not implemented): autonomous multi-agent
+orchestration, autonomous planning loops, browsers, shell/terminal access,
+arbitrary code execution, real external side-effect tools, long-term memory,
+multi-process workers, production deployment automation. The built-in tools
+remain safe mock tools (`echo`, `time.now`, `math.evaluate`,
+`text.summarize`, plus the sensitive `mock.publish_report`).
 
 ## Quick start
 
@@ -18,13 +47,14 @@ there is no shell execution and no host access.
 python3 -m venv .venv
 .venv/bin/pip install --quiet -r requirements-dev.txt
 
-# 1. Run the vertical slice in-process and print a JSON report
+# 1. Run the Phase 1 vertical slice in-process and print a JSON report
 .venv/bin/python -m agent_core demo --db var/demo.db
 
-# 2. Run the HTTP API (binds 127.0.0.1:8430 by default)
+# 2. Run the HTTP API (binds 127.0.0.1:8430 by default; mock provider registered)
 .venv/bin/python -m agent_core serve --port 8430
 # in another shell:
 curl -s http://127.0.0.1:8430/v1/health
+curl -s -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" http://127.0.0.1:8430/v1/providers
 
 # 3. Run the test suite
 .venv/bin/python -m pytest tests/unit -q
@@ -34,8 +64,27 @@ curl -s http://127.0.0.1:8430/v1/health
 With `AGENT_CORE_API_TOKEN` set, every non-public route requires
 `Authorization: Bearer <token>`. Without a token the server refuses to bind
 any non-loopback address. `AGENT_CORE_OPERATOR_KEY` (sent as `X-Operator-Key`)
-is required for permission changes and approval decisions — setting it is
-optional; it is **disabled** when unset.
+is required for permission changes, model-config changes and approval
+decisions — setting it is optional; it is **disabled** when unset.
+
+Try a model task against the offline mock provider:
+
+```sh
+# 1. register an agent with a granted tool and a model preference
+curl -s -X POST http://127.0.0.1:8430/v1/agents \
+  -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"assistant","allowed_tools":["echo"],"system_prompt":"Be concise."}'
+# 2. create and activate a session, then create a task with {"prompt": "..."}
+# 3. POST /v1/tasks/{id}/execute  -> task succeeded with the model result
+```
+
+Configure a real provider (credentials only via environment; never committed):
+
+```sh
+export AGENT_CORE_ANTHROPIC_API_KEY=...       # NOT stored in this repo
+export AGENT_CORE_MODEL_PROVIDER=anthropic
+export AGENT_CORE_MODEL=claude-sonnet-5-5
+```
 
 Copy `.env.example` for the full set of environment variables.
 
@@ -44,40 +93,44 @@ Copy `.env.example` for the full set of environment variables.
 ```
 agent_core/
   agents/          agent definitions and lifecycle (register, get, configure, transition, grant)
-  tasks/           task creation, plan validation, transitions, history, approvals
-  sessions/        session lifecycle bound to an agent
-  context/         execution context construction (structural; no prompts/memory)
+  tasks/           task creation, plan/model-task validation, transitions, history, approvals, proposals
+  sessions/        session lifecycle bound to an agent + persisted conversation transcript
+  context/         structural context AND model context (budget, truncation, secret redaction)
+  providers/       ModelProvider interface, mock + Anthropic providers, registry+health, router, retries, HTTP
   tools/           tool contracts, registry, schema validation, safe built-in tools
   permissions/     default-deny policy, sensitive-tool approval decisions
   events/          internal event contracts, persisted append-only event bus
   persistence/     SQLite database, migrations, repository interfaces + implementations
-  runtime/         provider-independent executor (sequential plan runtime)
+  runtime/         executor (tool plans) + model task runner (proposal-gated model execution)
   observability/   structured JSON logging, trace contexts and spans
   api/             versioned /v1 HTTP API (stdlib ThreadingHTTPServer) + CLI
   lifecycle/       explicit state machines for agents, sessions, tasks
   bootstrap.py     composition root (dependency injection)
-  config.py        typed env configuration with safe defaults
+  config.py        typed env configuration with safe defaults and validation
   errors.py        error taxonomy mapped to HTTP status codes
 tests/
-  unit/            fast tests (no sockets, no network)
-  integration/     real-socket HTTP tests + restart recovery
-docs/              ARCHITECTURE, API, LIFECYCLE, SECURITY, DEVELOPMENT, LIMITATIONS
+  unit/            fast tests (no sockets, no network; mocked HTTP for providers)
+  integration/     real-socket HTTP tests, restart recovery, optional live-provider test
+docs/              ARCHITECTURE, API, LIFECYCLE, SECURITY, DEVELOPMENT, LIMITATIONS,
+                   PROVIDERS, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE, TROUBLESHOOTING
 .github/workflows/ ci.yml (lint, typecheck, unit, integration, vertical slice, security)
 ```
 
-## The Phase 1 vertical slice
+## How the two runtimes work
 
-`python -m agent_core demo` (and the API tests) exercise the full workflow:
+A task's input determines which runtime path executes it:
 
-1. Register an agent with explicit tool grants.
-2. Retrieve its configuration (effective permissions + tool schemas).
-3. Create and activate a session.
-4. Create a task for that agent in that session.
-5. Validate the requested operation (plan contract) and permissions (default-deny).
-6. Execute a safe mock tool through the tool registry (schema-validated).
-7. Update task and agent states through the state machines.
-8. Persist the task, its transitions, the tool execution and events.
-9. Retrieve the execution history.
+- **Tool-plan task** — `{"tool": "...", "arguments": {...}}` or `{"steps": [...]}`:
+  the Phase 1 sequential executor (`SequentialRuntime`) runs the plan with
+  permission checks and approval gating.
+- **Model task** — `{"prompt": "...", "provider"?: ..., "model"?: ...,
+  "max_output_tokens"?: ...}`: the Phase 2 model runner (`ModelTaskRunner`)
+  loads session context, builds a budgeted request, routes to a provider/model,
+  calls the model (bounded retries + explicit fallback), normalizes the
+  response, persists metadata, and evaluates **each** proposed tool call
+  through the existing permission/approval system. Nothing is ever executed
+  without passing that gate; sensitive proposals park the task in
+  `waiting_approval` until an operator decides.
 
 Restart the process against the same SQLite file and the state is still there
 (`tests/integration/test_restart_recovery.py`).
@@ -86,19 +139,28 @@ Restart the process against the same SQLite file and the state is still there
 
 | Document | Contents |
 |---|---|
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | module boundaries, dependency injection, data flow |
-| [`docs/API.md`](docs/API.md) | HTTP API reference and interface contracts |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | module boundaries, dependency injection, data flow, provider layer |
+| [`docs/API.md`](docs/API.md) | HTTP API reference (including `/v1/providers`, `/v1/models`, `/v1/models/route`, messages) |
 | [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md) | state machines and transition rules |
-| [`docs/SECURITY.md`](docs/SECURITY.md) | security model, trust boundaries, non-goals |
-| [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | known limitations and missing functionality |
+| [`docs/SECURITY.md`](docs/SECURITY.md) | security model, trust boundaries, proposal gating, secret handling |
+| [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | known limitations and missing functionality (implemented vs planned) |
 | [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | local setup, tests, CI, conventions |
+| [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | provider integration guide (mock + Anthropic, adding a provider) |
+| [`docs/ROUTING.md`](docs/ROUTING.md) | model routing guide (selection, capabilities, fallback, explanations) |
+| [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | configuration reference (all environment variables) |
+| [`docs/REQUEST_LIFECYCLE.md`](docs/REQUEST_LIFECYCLE.md) | end-to-end request lifecycle for model tasks |
+| [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | common problems and how to diagnose them |
 
-## Constraints honored in Phase 1
+## Constraints honored
 
 - Runtime is **stdlib-only** (Python 3.11+): SQLite via `sqlite3`, HTTP via
-  `http.server`. Dev tooling (pytest, ruff, mypy) is pinned in
-  `requirements-dev.txt`; CI fails if `requirements.txt` gains a dependency.
-- No secrets in source: tokens/operator keys come from environment variables
-  only and are never logged or returned by the API.
+  `http.server`, provider HTTP via `urllib.request`. Dev tooling (pytest, ruff,
+  mypy) is pinned in `requirements-dev.txt`; CI fails if `requirements.txt`
+  gains a dependency.
+- No secrets in source: tokens/operator keys/API keys come from environment
+  variables only and are never logged or returned by the API. Model invocation
+  metadata never stores prompt text or credentials.
+- No silent model substitution: fallback happens only when explicitly
+  configured; otherwise routing fails with a clear error.
 - No shell execution, no host filesystem/network access from tools.
 - No modifications to the `dev-environment` repository.

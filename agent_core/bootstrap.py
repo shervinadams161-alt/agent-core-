@@ -221,7 +221,7 @@ def build_container(
 
     agents = AgentService(uow, tool_registry, events=events, clock=clock)
     sessions = SessionService(uow, events=events, clock=clock)
-    conversation = ConversationService(uow, clock=clock)
+    conversation = ConversationService(uow, events=events, clock=clock)
     approvals = ApprovalService(
         uow,
         events=events,

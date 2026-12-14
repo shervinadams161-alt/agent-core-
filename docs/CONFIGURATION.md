@@ -1,0 +1,137 @@
+# Configuration reference
+
+All configuration comes from environment variables (or programmatic `Settings`
+/ `ProviderConfig` objects in tests). Every value has a safe default; invalid
+values fail fast with `ConfigError` naming the offending variable
+(`Settings.from_env` and `build_container` validate; `ProviderConfig.validate`
+validates provider settings).
+
+Secrets (API token, operator key, provider API keys) are read from the
+environment only. They are never logged, never returned by the API (reduced to
+`*_configured` booleans), and never persisted. `.env.example` contains names
+and non-secret defaults only — never commit a real key.
+
+## Core runtime (`agent_core/config.py`)
+
+| Variable | Default | Bounds / notes |
+|---|---|---|
+| `AGENT_CORE_DB_PATH` | `var/agent_core.db` | SQLite file path; parent directory created on startup |
+| `AGENT_CORE_API_HOST` | `127.0.0.1` | Non-loopback binds require `AGENT_CORE_API_TOKEN` |
+| `AGENT_CORE_API_PORT` | `8430` | `0..65535` (`0` = ephemeral) |
+| `AGENT_CORE_API_TOKEN` | unset | Bearer token for all non-public routes |
+| `AGENT_CORE_OPERATOR_KEY` | unset | `X-Operator-Key` for permission/model-config changes and approval decisions; **disabled when unset** |
+| `AGENT_CORE_LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
+| `AGENT_CORE_MAX_BODY_BYTES` | `262144` | `>= 1024` |
+| `AGENT_CORE_APPROVAL_TTL_SECONDS` | `900` | `1..86400` |
+
+## Model routing and provider selection (`Settings` + `providers/config.py`)
+
+| Variable | Default | Bounds / notes |
+|---|---|---|
+| `AGENT_CORE_MODEL_PROVIDER` | unset | Default provider name (must match a registered provider to route successfully) |
+| `AGENT_CORE_MODEL` | unset | Default model name |
+| `AGENT_CORE_PROVIDER_FALLBACKS` | empty | Explicit `provider:model,provider:model` list; empty = **no substitution**; malformed entries raise `ConfigError` |
+| `AGENT_CORE_MODEL_TIMEOUT_SECONDS` | `30` | `(0, 600]`; per-request provider timeout |
+| `AGENT_CORE_MODEL_MAX_RETRIES` | `2` | `0..10`; retries per retryable provider error (attempts = retries + 1) |
+| `AGENT_CORE_MODEL_RETRY_BASE_DELAY_SECONDS` | `0.25` | `0..60`; exponential backoff base (cap `retry_max_delay_seconds`, default 4s per provider) |
+| `AGENT_CORE_MODEL_STREAMING` | `false` | Boolean (`1/true/yes/on` or `0/false/no/off`); requests streaming from capable models |
+| `AGENT_CORE_MODEL_MAX_OUTPUT_TOKENS` | `1024` | `1..32000`; default output cap and a routing requirement |
+| `AGENT_CORE_CONTEXT_MAX_TOKENS` | `8000` | `>= 64`; total prompt+reserve budget |
+| `AGENT_CORE_CONTEXT_TRUNCATION` | `drop_oldest` | `drop_oldest` \| `drop_oldest_user` \| `error` |
+
+## Providers
+
+### Mock provider
+
+| Variable | Default | Notes |
+|---|---|---|
+| `AGENT_CORE_MOCK_PROVIDERS` | `mock` (when no other provider is configured) | Comma-separated provider names to register as deterministic mocks |
+
+### Anthropic provider (real)
+
+Registered only when `AGENT_CORE_ANTHROPIC_API_KEY` is set.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `AGENT_CORE_ANTHROPIC_API_KEY` | unset | Secret. Supplied via environment/secrets only |
+| `AGENT_CORE_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Must be `http(s)://…` |
+| `AGENT_CORE_ANTHROPIC_MODELS` | built-in defaults | Comma-separated model names; unknown names get conservative 200k/64k capabilities |
+| `AGENT_CORE_ANTHROPIC_ENABLED` | `true` | Boolean; `false` registers the provider disabled (unavailable) |
+
+Per-provider programmatic `ProviderConfig` fields (not all exposed as env
+vars in Phase 2): `timeout_seconds`, `max_output_tokens`, `max_retries`,
+`retry_base_delay_seconds`, `retry_max_delay_seconds`, `failure_threshold`
+(1..100, default 3), `cooldown_seconds` (0..3600, default 30), `priority`,
+`enabled`. Validation rejects unknown kinds, missing base URL for real
+providers, bad schemes, out-of-range numbers.
+
+## Per-agent model configuration
+
+Agents have `system_prompt` (default `""`, max 16000 chars),
+`preferred_provider` and `preferred_model` (non-empty string or null). Set at
+registration (`POST /v1/agents`) or updated by an operator via
+`PUT /v1/agents/{agent_id}/model-config`. A task's own `provider`/`model`
+overrides the agent preference; the agent preference overrides global
+defaults.
+
+## Per-task model input
+
+A model task's `input` is:
+
+```json
+{"prompt": "required, non-empty, <= 32000 chars",
+ "provider": "optional non-empty string",
+ "model": "optional non-empty string",
+ "max_output_tokens": "optional integer 1..32000"}
+```
+
+Invalid input is rejected at task creation (`400 validation_error`). Unknown
+extra keys are ignored by the parser; see `tasks/plan.py`.
+
+## Context budget details
+
+`ContextBudget(max_context_tokens, reserve_output_tokens, strategy)`:
+`prompt_budget = max_context_tokens - reserve_output_tokens` (reserve defaults
+to the configured max output tokens, capped below the context size). A request
+with an explicit `max_output_tokens` narrows the prompt budget to
+`max_context_tokens - max_output_tokens`.
+
+Truncation strategies when history exceeds the budget:
+
+- `drop_oldest` — drop oldest messages until it fits (newest kept);
+- `drop_oldest_user` — drop older messages from the front but never drop the
+  newest user message;
+- `error` — raise `ContextOverflowError` instead of truncating.
+
+If the fixed part (system prompt + tool definitions) alone exceeds the budget,
+or a single remaining message is too large, `ContextOverflowError` is raised
+and the model task fails with `context_overflow`.
+
+## Secret redaction
+
+Before any text/arguments from the transcript or system prompt are sent to a
+model, `SecretRedactor` replaces known secret values with `[redacted]`:
+
+- values of environment variables whose names match
+  `API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|OPERATOR_KEY`
+  (length ≥ 6), plus the configured API token / operator key;
+- credential-shaped strings: `sk-…`, `sk-ant-…`, `gh[pousr]_…`, `xox[baprs]-…`,
+  `AKIA…`, `Bearer <token>`.
+
+The redactor is applied to message content, tool-call arguments and the system
+prompt. It is a best-effort safety net, not a guarantee: do not put secrets in
+prompts, and rely on environment-based configuration for credentials.
+
+## Configuration validation
+
+- `Settings.from_env(env)` parses and calls `Settings.validate()`, raising
+  `ConfigError` on malformed integers/floats, unknown truncation strategy,
+  malformed fallback pairs, or out-of-range values.
+- `Settings.validate_for_bind()` additionally enforces the non-loopback token
+  rule; `create_server` and the CLI call it.
+- `build_container` calls `settings.validate()` and builds providers with
+  `provider_configs_from_env`, which raises `ConfigError` on invalid provider
+  env values.
+- Missing credentials for a real provider are not a crash: the provider is
+  registered but reports `status=credentials_missing`, `available=false`, and
+  routing excludes it (with an explicit reason).
