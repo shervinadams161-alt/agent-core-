@@ -1,0 +1,615 @@
+"""Deterministic model router: selection, explanation, retries and fallback.
+
+Routing is a pure function of the request plus registry state:
+
+1. Build an ordered list of candidate ``(provider, model)`` pairs:
+   - the **requested** model (from the request, the agent's preference, or the
+     configured default) on the requested provider, or on every provider that
+     exposes it;
+   - then each configured **fallback** candidate in configuration order.
+2. A candidate is *compatible* when its provider is registered and available
+   (enabled, credentials present, not in cooldown) AND the model declares the
+   required capabilities and enough context/output capacity.
+3. The first compatible candidate is selected.  The decision — including every
+   rejected candidate with per-reason explanations — is returned as
+   :class:`RoutingDecision` and logged.
+
+Guarantees
+----------
+* **No silent model substitution**: the router never invents a model that was
+  not requested, agent-preferred, defaulted, or explicitly configured as a
+  fallback.
+* **Explicit failure**: when nothing is compatible, ``NoCompatibleProviderError``
+  is raised with the full candidate list and explanations.
+* **Bounded retries**: retryable failures (rate limit, timeout, unavailable)
+  are retried up to ``max_retries`` with exponential backoff; non-retryable
+  failures (auth, invalid request, invalid response) move to the next fallback
+  immediately.  Streaming failures after partial output are never retried.
+* **No credential leakage**: provider configs are exposed only via
+  ``to_public_dict`` (``api_key_configured`` boolean).
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..errors import (
+    NoCompatibleProviderError,
+    ProviderError,
+    ProviderInvalidResponseError,
+    ProviderStreamError,
+    UnsupportedCapabilityError,
+)
+from ..observability.logging import JsonLogger, get_logger
+from ..observability.tracing import TraceContext
+from .base import (
+    ModelCapabilities,
+    ModelProvider,
+    ModelRequest,
+    ModelResponse,
+    ModelUsage,
+    StreamChunk,
+)
+from .config import ProviderConfig, RetryPolicy
+from .registry import ProviderRegistry
+from .retry import run_with_retries
+
+
+@dataclass(frozen=True, slots=True)
+class FallbackPolicy:
+    """Explicit fallback configuration.  Empty by default — no silent substitution."""
+
+    candidates: tuple[tuple[str, str], ...] = ()
+
+    @classmethod
+    def from_pairs(
+        cls, pairs: list[tuple[str, str]] | tuple[tuple[str, str], ...]
+    ) -> FallbackPolicy:
+        seen: list[tuple[str, str]] = []
+        for provider, model in pairs:
+            if provider and model and (provider, model) not in seen:
+                seen.append((provider, model))
+        return cls(candidates=tuple(seen))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"candidates": [{"provider": p, "model": m} for p, m in self.candidates]}
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateEvaluation:
+    provider: str
+    model: str
+    source: str  # "requested" | "agent_preference" | "default" | "fallback"
+    compatible: bool
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "source": self.source,
+            "compatible": self.compatible,
+            "reasons": list(self.reasons),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RoutingDecision:
+    request_id: str
+    provider: str
+    model: str
+    source: str
+    explanation: str
+    candidates: tuple[CandidateEvaluation, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "provider": self.provider,
+            "model": self.model,
+            "source": self.source,
+            "explanation": self.explanation,
+            "candidates": [c.to_dict() for c in self.candidates],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedResult:
+    response: ModelResponse
+    decision: RoutingDecision
+    attempts: int
+    retries: int
+    cost_estimate_usd: float | None
+    # Candidate providers actually attempted, in order (primary first).  When a
+    # fallback served the request, ``decision`` names the fallback and
+    # ``attempted`` shows which candidates failed before it.
+    attempted: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedStream:
+    decision: RoutingDecision
+    attempts: int
+    retries: int
+
+
+class ModelRouter:
+    def __init__(
+        self,
+        registry: ProviderRegistry,
+        *,
+        default_provider: str | None = None,
+        default_model: str | None = None,
+        fallback: FallbackPolicy | None = None,
+        retry_policy: RetryPolicy | None = None,
+        logger: JsonLogger | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        allow_stream_fallback: bool = False,
+    ) -> None:
+        self._registry = registry
+        self._default_provider = default_provider
+        self._default_model = default_model
+        self._fallback = fallback or FallbackPolicy()
+        self._retry_policy = retry_policy or RetryPolicy()
+        self._log = logger or get_logger("agent_core.router")
+        self._sleep = sleep
+        self._allow_stream_fallback = allow_stream_fallback
+
+    # -- configuration accessors ---------------------------------------------
+    @property
+    def fallback(self) -> FallbackPolicy:
+        return self._fallback
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        return self._retry_policy
+
+    @property
+    def defaults(self) -> tuple[str | None, str | None]:
+        return self._default_provider, self._default_model
+
+    # -- routing (pure) --------------------------------------------------------
+    def _requested_identity(self, request: ModelRequest) -> tuple[str | None, str | None, str]:
+        """Determine the (provider, model, source) the request asks for."""
+        if request.provider and request.model:
+            return request.provider, request.model, "requested"
+        if request.model:
+            return None, request.model, "requested"
+        if request.provider and self._default_model:
+            return request.provider, self._default_model, "default"
+        if request.provider:
+            # provider pinned, model unspecified: use that provider's default model
+            try:
+                config = self._registry.config(request.provider)
+            except Exception:
+                config = None
+            if config is not None and config.default_model:
+                return request.provider, config.default_model, "default"
+            try:
+                models = self._registry.models(request.provider)
+            except Exception:
+                models = ()
+            if models:
+                return request.provider, models[0].name, "default"
+            return None, None, "default"
+        if self._default_provider and self._default_model:
+            return self._default_provider, self._default_model, "default"
+        return None, None, "default"
+
+    def _candidate_list(self, request: ModelRequest) -> list[tuple[str, str, str]]:
+        provider, model, source = self._requested_identity(request)
+        candidates: list[tuple[str, str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def add(p: str | None, m: str | None, src: str) -> None:
+            if not p or not m:
+                return
+            key = (p, m)
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append((p, m, src))
+
+        if provider is not None and model is not None:
+            add(provider, model, source)
+        elif model is not None:
+            # Model requested without a provider: consider every provider that
+            # exposes that exact model name (never a different model).
+            for name in self._registry.names():
+                try:
+                    models = self._registry.models(name)
+                except Exception:
+                    continue
+                if any(spec.name == model for spec in models):
+                    add(name, model, source)
+        for fb_provider, fb_model in self._fallback.candidates:
+            add(fb_provider, fb_model, "fallback")
+        return candidates
+
+    def _evaluate(self, provider: str, model: str, request: ModelRequest) -> list[str]:
+        """Return the list of reasons this candidate cannot serve the request."""
+        reasons: list[str] = []
+        try:
+            config = self._registry.config(provider)
+        except Exception:
+            return ["provider_not_registered"]
+        if not self._registry.has(provider):
+            return ["provider_not_registered"]
+        health = self._registry.health(provider)
+        if not health.available:
+            reasons.append(f"provider_unavailable:{health.unavailable_reason or health.status}")
+        caps: ModelCapabilities | None = None
+        try:
+            caps = self._registry.capabilities(provider, model)
+        except Exception:
+            caps = None
+        if caps is None:
+            reasons.append("model_not_found")
+            return reasons
+        missing = caps.missing(request.requirements)
+        reasons.extend(f"missing_capability:{m}" for m in missing)
+        if request.max_output_tokens > caps.max_output_tokens:
+            reasons.append(
+                f"max_output_tokens_exceeds_model_limit:{request.max_output_tokens}>{caps.max_output_tokens}"
+            )
+        _ = config
+        return reasons
+
+    def plan(self, request: ModelRequest) -> RoutingDecision:
+        """Compute the routing decision without calling any provider."""
+        evaluations: list[CandidateEvaluation] = []
+        for provider, model, source in self._candidate_list(request):
+            reasons = self._evaluate(provider, model, request)
+            evaluations.append(
+                CandidateEvaluation(
+                    provider=provider,
+                    model=model,
+                    source=source,
+                    compatible=not reasons,
+                    reasons=tuple(reasons),
+                )
+            )
+        for evaluation in evaluations:
+            if evaluation.compatible:
+                skipped = [e for e in evaluations if not e.compatible]
+                explanation = (
+                    f"selected {evaluation.provider}/{evaluation.model} ({evaluation.source})"
+                )
+                if skipped:
+                    explanation += "; skipped " + ", ".join(
+                        f"{e.provider}/{e.model} ({'; '.join(e.reasons)})" for e in skipped
+                    )
+                return RoutingDecision(
+                    request_id=request.request_id,
+                    provider=evaluation.provider,
+                    model=evaluation.model,
+                    source=evaluation.source,
+                    explanation=explanation,
+                    candidates=tuple(evaluations),
+                )
+        # Nothing compatible: decide which explicit error best explains why.
+        if not evaluations:
+            if (
+                self._default_provider is None
+                and self._default_model is None
+                and not (request.provider or request.model)
+            ):
+                message = "no provider or model was requested and no default is configured"
+                details: dict[str, Any] = {"configured_providers": self._registry.names()}
+                # If a model was requested without provider and no provider exposes it,
+                # that is effectively "no compatible provider".
+                raise NoCompatibleProviderError(message, details=details)
+            message = "no compatible provider for the requested model"
+            raise NoCompatibleProviderError(
+                message,
+                details={
+                    "requested_provider": request.provider,
+                    "requested_model": request.model,
+                    "candidates": [e.to_dict() for e in evaluations],
+                },
+            )
+        # If there is at least one candidate with a real model but capabilities
+        # are the only problem, report UnsupportedCapabilityError (explicit).
+        model_found = [e for e in evaluations if "model_not_found" not in e.reasons]
+        capability_only = model_found and all(
+            any(
+                r.startswith("missing_capability:") or r.startswith("max_output_tokens")
+                for r in e.reasons
+            )
+            and not any(
+                r.startswith("provider_unavailable") or r == "provider_not_registered"
+                for r in e.reasons
+            )
+            for e in model_found
+        )
+        details = {
+            "requested_provider": request.provider,
+            "requested_model": request.model,
+            "candidates": [e.to_dict() for e in evaluations],
+            "requirements": request.requirements.to_dict(),
+        }
+        if capability_only:
+            raise UnsupportedCapabilityError(
+                "no compatible model supports the required capabilities", details=details
+            )
+        raise NoCompatibleProviderError(
+            "no compatible provider/model is currently available", details=details
+        )
+
+    # -- execution -----------------------------------------------------------
+    def _log_decision(self, decision: RoutingDecision) -> None:
+        self._log.info(
+            "router.decision",
+            request_id=decision.request_id,
+            provider=decision.provider,
+            model=decision.model,
+            source=decision.source,
+            explanation=decision.explanation,
+            candidates=[c.to_dict() for c in decision.candidates],
+        )
+
+    def _policy_for(self, provider: str) -> RetryPolicy:
+        try:
+            config: ProviderConfig = self._registry.config(provider)
+            return config.retry_policy()
+        except Exception:
+            return self._retry_policy
+
+    def generate(self, request: ModelRequest, *, trace: TraceContext | None = None) -> RoutedResult:
+        """Route, call the provider with bounded retries, and fall back explicitly."""
+        decision = self.plan(request)
+        self._log_decision(decision)
+        compatible = [c for c in decision.candidates if c.compatible]
+        # compatible order is preserved; the selected one is first.
+        ordered = [
+            c for c in compatible if (c.provider, c.model) == (decision.provider, decision.model)
+        ] + [c for c in compatible if (c.provider, c.model) != (decision.provider, decision.model)]
+        last_error: ProviderError | None = None
+        total_attempts = 0
+        total_retries = 0
+        for index, candidate in enumerate(ordered):
+            provider = self._registry.get(candidate.provider)
+            pinned = request.with_route(candidate.provider, candidate.model)
+            policy = self._policy_for(candidate.provider)
+
+            attempts_used = {"n": 0}
+
+            def counted(
+                p: ModelProvider = provider,
+                r: ModelRequest = pinned,
+                counter: dict[str, int] = attempts_used,
+            ) -> ModelResponse:
+                counter["n"] += 1
+                return p.generate(r)
+
+            def on_retry(
+                attempt: int, delay: float, exc: BaseException, c: CandidateEvaluation = candidate
+            ) -> None:
+                self._log.warning(
+                    "router.retry",
+                    request_id=request.request_id,
+                    provider=c.provider,
+                    model=c.model,
+                    attempt=attempt,
+                    delay_seconds=delay,
+                    error_code=getattr(exc, "code", None),
+                    classification=getattr(exc, "classification", None),
+                )
+
+            span_cm = (
+                trace.span(
+                    "model.generate",
+                    provider=candidate.provider,
+                    model=candidate.model,
+                    request_id=request.request_id,
+                )
+                if trace is not None
+                else _NullSpan()
+            )
+            try:
+                with span_cm:
+                    response, outcome = run_with_retries(
+                        counted,
+                        policy=policy,
+                        idempotent=True,  # model generation is side-effect free / idempotent
+                        sleep=self._sleep,
+                        on_retry=on_retry,
+                    )
+            except ProviderError as exc:
+                used = max(1, attempts_used["n"])
+                total_attempts += used
+                total_retries += max(0, used - 1)
+                # Attach attempt metadata so callers (runtime/persistence) can
+                # record retry counts without re-deriving them.
+                exc.details.setdefault("attempts", used)
+                exc.details.setdefault("retries", max(0, used - 1))
+                exc.details.setdefault(
+                    "attempted_candidates",
+                    [[c.provider, c.model] for c in ordered[: index + 1]],
+                )
+                self._registry.record_failure(
+                    candidate.provider,
+                    error=f"{exc.code}: {exc.message}",
+                    cooldown=bool(exc.retryable or exc.fallback_eligible),
+                )
+                self._log.warning(
+                    "router.provider_failure",
+                    request_id=request.request_id,
+                    provider=candidate.provider,
+                    model=candidate.model,
+                    error_code=exc.code,
+                    classification=exc.classification,
+                    attempts=used,
+                    fallback_eligible=exc.fallback_eligible,
+                )
+                last_error = exc
+                has_next = index < len(ordered) - 1
+                if has_next and exc.fallback_eligible:
+                    continue
+                raise
+            self._registry.record_success(candidate.provider, latency_ms=response.latency_ms)
+            self._log.info(
+                "router.provider_success",
+                request_id=request.request_id,
+                provider=candidate.provider,
+                model=candidate.model,
+                finish_reason=response.finish_reason,
+                latency_ms=round(response.latency_ms, 3),
+                usage=response.usage.to_dict(),
+                attempts=outcome.attempts,
+                retries=outcome.retries,
+            )
+            total_attempts += outcome.attempts
+            total_retries += outcome.retries
+            serving = decision
+            if (candidate.provider, candidate.model) != (decision.provider, decision.model):
+                # Explicit fallback served the request: the reported decision
+                # names the provider that actually handled it, and the
+                # explanation records the substitution (never silent).
+                skipped = [
+                    f"{e.provider}/{e.model}"
+                    for e in decision.candidates
+                    if e.compatible
+                    and (e.provider, e.model) != (candidate.provider, candidate.model)
+                ]
+                explanation = (
+                    f"selected {candidate.provider}/{candidate.model} (fallback; earlier "
+                    f"candidate(s) failed: " + "; ".join(skipped) + ")"
+                )
+                serving = RoutingDecision(
+                    request_id=decision.request_id,
+                    provider=candidate.provider,
+                    model=candidate.model,
+                    source="fallback",
+                    explanation=explanation,
+                    candidates=decision.candidates,
+                )
+            return RoutedResult(
+                response=response,
+                decision=serving,
+                attempts=total_attempts,
+                retries=total_retries,
+                cost_estimate_usd=response.usage.estimated_cost_usd,
+                attempted=tuple((c.provider, c.model) for c in ordered[: index + 1]),
+            )
+        assert last_error is not None  # pragma: no cover - loop always returns or raises
+        raise last_error
+
+    def stream(
+        self, request: ModelRequest, *, trace: TraceContext | None = None
+    ) -> tuple[Iterator[StreamChunk], RoutedStream]:
+        """Route and stream.  Returns the chunk iterator plus routing metadata.
+
+        A fallback is only attempted when the *first* attempt fails before any
+        chunk has been delivered, and never after partial output.
+        """
+        decision = self.plan(request)
+        self._log_decision(decision)
+        compatible = [c for c in decision.candidates if c.compatible]
+        ordered = [
+            c for c in compatible if (c.provider, c.model) == (decision.provider, decision.model)
+        ] + [c for c in compatible if (c.provider, c.model) != (decision.provider, decision.model)]
+        if not ordered:
+            raise NoCompatibleProviderError(
+                "no compatible provider/model is currently available",
+                details={"candidates": [c.to_dict() for c in decision.candidates]},
+            )
+        candidate = ordered[0]
+        provider = self._registry.get(candidate.provider)
+        pinned = request.with_route(candidate.provider, candidate.model)
+        started = time.perf_counter()
+
+        def chunk_iter() -> Iterator[StreamChunk]:
+            emitted = False
+            collected: list[str] = []
+            final: ModelResponse | None = None
+            try:
+                for chunk in provider.stream(pinned):
+                    if chunk.done:
+                        final = chunk.response
+                        break
+                    if chunk.delta:
+                        emitted = True
+                        collected.append(chunk.delta)
+                    yield chunk
+            except ProviderStreamError as exc:
+                self._registry.record_failure(
+                    candidate.provider, error=f"{exc.code}: {exc.message}", cooldown=False
+                )
+                self._log.warning(
+                    "router.stream_failure",
+                    request_id=request.request_id,
+                    provider=candidate.provider,
+                    model=candidate.model,
+                    error_code=exc.code,
+                    partial_output=emitted,
+                )
+                raise
+            except ProviderError as exc:
+                self._registry.record_failure(
+                    candidate.provider, error=f"{exc.code}: {exc.message}", cooldown=False
+                )
+                if emitted:
+                    raise ProviderStreamError(
+                        "provider stream was interrupted after partial output",
+                        provider=candidate.provider,
+                        upstream_code=exc.details.get("upstream_code"),
+                        cause=exc.message,
+                        details={"partial_output": True},
+                    ) from exc
+                raise
+            if final is None:
+                final = ModelResponse(
+                    request_id=request.request_id,
+                    provider=candidate.provider,
+                    model=candidate.model,
+                    content="".join(collected),
+                    finish_reason="stop",
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    streamed=True,
+                )
+            self._registry.record_success(candidate.provider, latency_ms=final.latency_ms)
+            self._log.info(
+                "router.provider_success",
+                request_id=request.request_id,
+                provider=candidate.provider,
+                model=candidate.model,
+                finish_reason=final.finish_reason,
+                latency_ms=round(final.latency_ms, 3),
+                usage=final.usage.to_dict(),
+                attempts=1,
+                retries=0,
+                streamed=True,
+            )
+            yield StreamChunk(delta="", index=0, done=True, response=final)
+
+        meta = RoutedStream(decision=decision, attempts=1, retries=0)
+        return chunk_iter(), meta
+
+
+class _NullSpan:
+    def __enter__(self) -> _NullSpan:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def set(self, **_: Any) -> _NullSpan:
+        return self
+
+
+__all__ = [
+    "CandidateEvaluation",
+    "FallbackPolicy",
+    "ModelRouter",
+    "RoutedResult",
+    "RoutedStream",
+    "RoutingDecision",
+]
+
+
+# Re-exported for convenience; keeps provider modules free of routing imports.
+__all__ += ["ModelUsage", "ProviderInvalidResponseError"]

@@ -8,5 +8,15 @@ tool calls and full persistence of the execution history.
 
 from .base import AgentRuntime, ExecutionReport
 from .executor import SequentialRuntime
+from .model_executor import ModelTaskOptions, ModelTaskRunner
+from .support import TERMINAL_TASK_STATUSES, RuntimeSupport
 
-__all__ = ["AgentRuntime", "ExecutionReport", "SequentialRuntime"]
+__all__ = [
+    "TERMINAL_TASK_STATUSES",
+    "AgentRuntime",
+    "ExecutionReport",
+    "ModelTaskOptions",
+    "ModelTaskRunner",
+    "RuntimeSupport",
+    "SequentialRuntime",
+]

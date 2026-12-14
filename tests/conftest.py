@@ -21,12 +21,14 @@ def settings(tmp_path: Path) -> Settings:
         api_token="test-token",
         operator_key="test-operator-key",
         log_level="ERROR",
+        model_provider="mock",
+        model="mock-fast",
     )
 
 
 @pytest.fixture()
 def container(settings: Settings) -> Iterator[Container]:
-    c = build_container(settings)
+    c = build_container(settings, env={})
     try:
         yield c
     finally:
@@ -41,7 +43,7 @@ def manual_clock() -> ManualClock:
 @pytest.fixture()
 def clock_container(settings: Settings, manual_clock: ManualClock) -> Iterator[Container]:
     """Container whose clock can be advanced (approval expiry tests)."""
-    c = build_container(settings, clock=manual_clock)
+    c = build_container(settings, clock=manual_clock, env={})
     try:
         yield c
     finally:

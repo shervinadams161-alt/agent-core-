@@ -55,6 +55,11 @@ _ENDPOINT_INVENTORY: list[tuple[str, str, str]] = [
     ("GET", "/v1/agents/{agent_id}/configuration", "agent config + tool schemas"),
     ("POST", "/v1/agents/{agent_id}/status", "transition agent lifecycle"),
     ("PUT", "/v1/agents/{agent_id}/permissions", "operator only: change tool grants"),
+    (
+        "PUT",
+        "/v1/agents/{agent_id}/model-config",
+        "operator only: set system prompt and model preference",
+    ),
     ("POST", "/v1/sessions", "create a session"),
     ("GET", "/v1/sessions", "list sessions"),
     ("GET", "/v1/sessions/{session_id}", "get a session"),
@@ -74,6 +79,10 @@ _ENDPOINT_INVENTORY: list[tuple[str, str, str]] = [
     ("POST", "/v1/approvals/{approval_id}/decision", "operator only: approve/reject"),
     ("GET", "/v1/tools", "list registered tools and schemas"),
     ("GET", "/v1/tools/{name}", "get a tool schema"),
+    ("GET", "/v1/providers", "list model providers with health and public config"),
+    ("GET", "/v1/models", "list models exposed by registered providers"),
+    ("POST", "/v1/models/route", "explain the routing decision for a request"),
+    ("GET", "/v1/sessions/{session_id}/messages", "session conversation transcript"),
     ("GET", "/v1/events", "internal event log"),
     ("GET", "/v1/traces", "recent execution spans"),
 ]
@@ -143,6 +152,16 @@ def build_router(container: Container) -> Router:
                 "detail": f"{len(ctx.registry.list_specs())} tool(s) registered",
             }
         )
+        if ctx.providers is not None:
+            names = ctx.providers.names()
+            available = [n for n in names if ctx.providers.is_available(n)]
+            checks.append(
+                {
+                    "name": "model_providers",
+                    "status": "ok" if available else "degraded",
+                    "detail": f"{len(available)}/{len(names)} provider(s) available",
+                }
+            )
         failing = any(c["status"] == "failing" for c in checks)
         return Response(
             status=503 if failing else 200,
@@ -198,6 +217,9 @@ def build_router(container: Container) -> Router:
                 max_tool_calls_per_task=max_calls if max_calls is not None else 10,
                 metadata=_body_dict(body, "metadata"),
                 activate=activate,
+                system_prompt=_body_str(body, "system_prompt", default="") or "",
+                preferred_provider=_body_str(body, "preferred_provider"),
+                preferred_model=_body_str(body, "preferred_model"),
             ),
             trace_id=request.header("x-trace-id"),
         )
@@ -230,6 +252,19 @@ def build_router(container: Container) -> Router:
             request.params["agent_id"],
             target,
             reason=_body_str(body, "reason"),
+            actor="operator",
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=200, body={"agent": agent.to_dict()})
+
+    def update_model_config(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        agent = ctx.agents.update_model_config(
+            request.params["agent_id"],
+            system_prompt=_body_str(body, "system_prompt"),
+            preferred_provider=_body_str(body, "preferred_provider"),
+            preferred_model=_body_str(body, "preferred_model"),
             actor="operator",
             trace_id=request.header("x-trace-id"),
         )
@@ -295,7 +330,7 @@ def build_router(container: Container) -> Router:
 
     # -- tasks --------------------------------------------------------------
     def create_task(request: Request) -> Response:
-        from ..tasks.plan import MAX_TITLE_LENGTH, parse_task_input
+        from ..tasks.plan import MAX_TITLE_LENGTH, validate_task_input
 
         body = request.json()
         agent_id = _body_str(body, "agent_id")
@@ -309,7 +344,7 @@ def build_router(container: Container) -> Router:
         if len(title) > MAX_TITLE_LENGTH:
             raise ValidationError("title too long", details={"field": "title"})
         task_input = _body_dict(body, "input")
-        parse_task_input(task_input)  # validate the plan at creation time
+        validate_task_input(task_input)  # validate the plan at creation time
         task = ctx.tasks.create(
             agent_id=agent_id,
             session_id=session_id,
@@ -403,6 +438,110 @@ def build_router(container: Container) -> Router:
         )
         return Response(status=200, body={"approval": approval.to_dict()})
 
+    # -- sessions transcript ---------------------------------------------------
+    def list_session_messages(request: Request) -> Response:
+        session_id = request.params["session_id"]
+        ctx.sessions.get(session_id)  # 404 for unknown session
+        conversation = ctx.conversation
+        if conversation is None:
+            raise NotFoundError("conversation service is not configured")
+        limit_raw = request.query_one("limit")
+        limit = 500
+        if limit_raw is not None:
+            try:
+                limit = max(1, min(2000, int(limit_raw)))
+            except ValueError as exc:
+                raise ValidationError(
+                    "limit must be an integer", details={"field": "limit"}
+                ) from exc
+        messages = [m.to_dict() for m in conversation.history(session_id, limit=limit)]
+        return Response(status=200, body={"messages": messages, "count": len(messages)})
+
+    # -- providers / models ------------------------------------------------------
+    def list_providers(_: Request) -> Response:
+        if ctx.providers is None:
+            return Response(status=200, body={"providers": [], "count": 0})
+        items: list[dict[str, Any]] = []
+        for name in ctx.providers.names():
+            config = ctx.providers.config(name)
+            health = ctx.providers.health(name)
+            items.append(
+                {
+                    "name": name,
+                    "config": config.to_public_dict(),
+                    "health": health.to_dict(),
+                    "models": [m.to_dict() for m in ctx.providers.models(name)],
+                }
+            )
+        return Response(status=200, body={"providers": items, "count": len(items)})
+
+    def list_models(_: Request) -> Response:
+        if ctx.providers is None:
+            return Response(status=200, body={"models": [], "count": 0})
+        models: list[dict[str, Any]] = []
+        for name in ctx.providers.names():
+            health = ctx.providers.health(name)
+            for spec in ctx.providers.models(name):
+                models.append(
+                    {
+                        "provider": name,
+                        "model": spec.name,
+                        "description": spec.description,
+                        "capabilities": spec.capabilities.to_dict(),
+                        "provider_available": health.available,
+                        "provider_status": health.status,
+                    }
+                )
+        return Response(status=200, body={"models": models, "count": len(models)})
+
+    def route_model(request: Request) -> Response:
+        from ..providers.base import ModelRequest, ModelRequirements
+
+        if ctx.providers is None or ctx.router is None:
+            raise NotFoundError("model router is not configured")
+        body = request.json()
+        provider = _body_str(body, "provider")
+        model = _body_str(body, "model")
+        streaming = body.get("streaming", False)
+        structured = body.get("structured_output", False)
+        tool_calls = body.get("tool_calls", False)
+        for field_name, value in (
+            ("streaming", streaming),
+            ("structured_output", structured),
+            ("tool_calls", tool_calls),
+        ):
+            if not isinstance(value, bool):
+                raise ValidationError(
+                    f"{field_name} must be a boolean", details={"field": field_name}
+                )
+        min_context = _body_int(body, "min_context_tokens", default=0) or 0
+        min_output = _body_int(body, "min_output_tokens", default=0) or 0
+        max_output = _body_int(body, "max_output_tokens", default=1024) or 1024
+        if min_context < 0 or min_output < 0 or max_output < 1:
+            raise ValidationError(
+                "token requirement fields must be non-negative",
+                details={
+                    "fields": ["min_context_tokens", "min_output_tokens", "max_output_tokens"]
+                },
+            )
+        probe = ModelRequest(
+            request_id="route_probe",
+            messages=(),
+            provider=provider,
+            model=model,
+            max_output_tokens=max_output,
+            requirements=ModelRequirements(
+                streaming=streaming,
+                structured_output=structured,
+                tool_calls=tool_calls,
+                min_context_tokens=min_context,
+                min_output_tokens=min_output,
+            ),
+        )
+        # plan() raises NoCompatibleProviderError / UnsupportedCapabilityError
+        decision = ctx.router.plan(probe)
+        return Response(status=200, body={"routing": decision.to_dict()})
+
     # -- tools / events / traces ---------------------------------------------
     def list_tools(_: Request) -> Response:
         tools = [spec.to_dict() for spec in ctx.registry.list_specs()]
@@ -457,6 +596,7 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/agents/{agent_id}/configuration", agent_configuration)
     router.add("POST", "/v1/agents/{agent_id}/status", transition_agent)
     router.add("PUT", "/v1/agents/{agent_id}/permissions", update_permissions)
+    router.add("PUT", "/v1/agents/{agent_id}/model-config", update_model_config)
 
     router.add("POST", "/v1/sessions", create_session)
     router.add("GET", "/v1/sessions", list_sessions)
@@ -465,6 +605,7 @@ def build_router(container: Container) -> Router:
     router.add("POST", "/v1/sessions/{session_id}/idle", _session_transition("idle"))
     router.add("POST", "/v1/sessions/{session_id}/close", _session_transition("close"))
     router.add("POST", "/v1/sessions/{session_id}/fail", _session_transition("fail"))
+    router.add("GET", "/v1/sessions/{session_id}/messages", list_session_messages)
 
     router.add("POST", "/v1/tasks", create_task)
     router.add("GET", "/v1/tasks", list_tasks)
@@ -480,6 +621,10 @@ def build_router(container: Container) -> Router:
 
     router.add("GET", "/v1/tools", list_tools)
     router.add("GET", "/v1/tools/{name}", get_tool)
+
+    router.add("GET", "/v1/providers", list_providers)
+    router.add("GET", "/v1/models", list_models)
+    router.add("POST", "/v1/models/route", route_model)
 
     router.add("GET", "/v1/events", list_events)
     router.add("GET", "/v1/traces", list_traces)

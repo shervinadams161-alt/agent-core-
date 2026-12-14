@@ -123,3 +123,147 @@ class ConfigError(AgentCoreError):
 class AuthenticationError(AgentCoreError):
     code = "unauthorized"
     http_status = 401
+
+
+# --- Model provider / routing errors ------------------------------------------
+
+
+class ProviderError(AgentCoreError):
+    """Base class for normalized provider failures.
+
+    The normalized error keeps the underlying cause visible: ``details`` carries
+    the provider name, upstream error code, upstream HTTP status and a sanitized
+    cause message.  Never include credentials or request headers in any field.
+    """
+
+    code = "provider_error"
+    http_status = 502
+    classification = "provider_error"
+    retryable = False
+    fallback_eligible = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str | None = None,
+        upstream_code: str | None = None,
+        upstream_status: int | None = None,
+        retry_after_seconds: float | None = None,
+        cause: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        merged: dict[str, Any] = dict(details or {})
+        if provider is not None:
+            merged["provider"] = provider
+        if upstream_code is not None:
+            merged["upstream_code"] = upstream_code
+        if upstream_status is not None:
+            merged["upstream_status"] = upstream_status
+        if retry_after_seconds is not None:
+            merged["retry_after_seconds"] = retry_after_seconds
+        if cause is not None:
+            merged["cause"] = cause
+        merged["classification"] = self.classification
+        merged["retryable"] = self.retryable
+        super().__init__(message, details=merged)
+        self.provider = provider
+        self.upstream_status = upstream_status
+        self.retry_after_seconds = retry_after_seconds
+
+
+class ProviderAuthenticationError(ProviderError):
+    """The provider rejected the credentials (bad/missing/revoked API key)."""
+
+    code = "provider_authentication_failed"
+    classification = "authentication"
+    retryable = False
+    fallback_eligible = True
+
+
+class ProviderRateLimitError(ProviderError):
+    """The provider rate-limited the request; retry after a delay."""
+
+    code = "provider_rate_limited"
+    classification = "rate_limit"
+    retryable = True
+    fallback_eligible = True
+
+
+class ProviderTimeoutError(ProviderError):
+    """The provider did not answer within the configured timeout."""
+
+    code = "provider_timeout"
+    classification = "timeout"
+    retryable = True
+    fallback_eligible = True
+
+
+class ProviderUnavailableError(ProviderError):
+    """The provider is unreachable or reported an internal/overloaded error."""
+
+    code = "provider_unavailable"
+    classification = "unavailable"
+    retryable = True
+    fallback_eligible = True
+
+
+class ProviderInvalidResponseError(ProviderError):
+    """The provider answered with a payload that does not match the contract."""
+
+    code = "provider_invalid_response"
+    classification = "invalid_response"
+    retryable = False
+    fallback_eligible = True
+
+
+class ProviderInvalidRequestError(ProviderError):
+    """The provider rejected the request itself (e.g. unknown model, bad shape)."""
+
+    code = "provider_invalid_request"
+    classification = "invalid_request"
+    retryable = False
+    fallback_eligible = False
+
+
+class ProviderStreamError(ProviderError):
+    """A streaming response failed after partial output was already produced.
+
+    Streaming failures are never retried automatically once a chunk was
+    delivered, so partial output cannot be silently duplicated.
+    """
+
+    code = "provider_stream_interrupted"
+    classification = "stream_interrupted"
+    retryable = False
+    fallback_eligible = False
+
+
+class ContextOverflowError(AgentCoreError):
+    """The conversation cannot fit in the model context window."""
+
+    code = "context_overflow"
+    http_status = 400
+
+
+class UnsupportedCapabilityError(AgentCoreError):
+    """The request needs a capability the selected model/provider lacks."""
+
+    code = "unsupported_capability"
+    http_status = 409
+
+
+class NoCompatibleProviderError(AgentCoreError):
+    """No registered, available, capable provider/model can serve the request."""
+
+    code = "no_compatible_provider"
+    http_status = 409
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message, details=details)
+
+
+class ProviderNotFoundError(NotFoundError):
+    """A provider name was not registered in the registry."""
+
+    code = "provider_not_found"

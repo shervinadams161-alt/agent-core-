@@ -40,6 +40,9 @@ class RegisterAgentRequest:
     max_tool_calls_per_task: int = DEFAULT_MAX_TOOL_CALLS
     metadata: dict[str, Any] = field(default_factory=dict)
     activate: bool = True
+    system_prompt: str = ""
+    preferred_provider: str | None = None
+    preferred_model: str | None = None
 
 
 class AgentService:
@@ -74,6 +77,17 @@ class AgentService:
                 "max_tool_calls_per_task must be between 0 and 1000",
                 details={"field": "max_tool_calls_per_task"},
             )
+        if len(request.system_prompt) > 16_000:
+            raise ValidationError(
+                "system_prompt too long (max 16000)", details={"field": "system_prompt"}
+            )
+        for field_name in ("preferred_provider", "preferred_model"):
+            value = getattr(request, field_name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValidationError(
+                    f"{field_name} must be a non-empty string or null",
+                    details={"field": field_name},
+                )
         for capability in request.capabilities:
             if not isinstance(capability, str) or not capability.strip():
                 raise ValidationError(
@@ -111,6 +125,9 @@ class AgentService:
             metadata=dict(request.metadata),
             created_at=now,
             updated_at=now,
+            system_prompt=request.system_prompt,
+            preferred_provider=request.preferred_provider,
+            preferred_model=request.preferred_model,
         )
         self._uow.agents.add(agent)
         self._events.emit(
@@ -215,6 +232,62 @@ class AgentService:
         )
         return updated
 
+    def update_model_config(
+        self,
+        agent_id: str,
+        *,
+        system_prompt: str | None = None,
+        preferred_provider: str | None = None,
+        preferred_model: str | None = None,
+        actor: str = "operator",
+        trace_id: str | None = None,
+    ) -> Agent:
+        """Operator-only: update the agent's system prompt and model preference."""
+        agent = self.get(agent_id)
+        if agent.status is AgentStatus.ARCHIVED:
+            raise ConflictError("cannot change model configuration of an archived agent")
+        changes: dict[str, Any] = {}
+        if system_prompt is not None:
+            if len(system_prompt) > 16_000:
+                raise ValidationError(
+                    "system_prompt too long (max 16000)", details={"field": "system_prompt"}
+                )
+            changes["system_prompt"] = system_prompt
+        for field_name, value in (
+            ("preferred_provider", preferred_provider),
+            ("preferred_model", preferred_model),
+        ):
+            if value is not None:
+                if not isinstance(value, str) or not value.strip():
+                    raise ValidationError(
+                        f"{field_name} must be a non-empty string", details={"field": field_name}
+                    )
+                changes[field_name] = value.strip()
+        if not changes:
+            raise ValidationError(
+                "at least one of system_prompt, preferred_provider, preferred_model is required",
+                details={"fields": ["system_prompt", "preferred_provider", "preferred_model"]},
+            )
+        now = self._clock.now()
+        updated = replace(agent, updated_at=now, **changes)
+        self._uow.agents.update(updated)
+        self._events.emit(
+            Event(
+                event_type=EventType.AGENT_MODEL_CONFIG_CHANGED,
+                aggregate_type="agent",
+                aggregate_id=updated.id,
+                payload={
+                    "system_prompt_changed": "system_prompt" in changes,
+                    "preferred_provider": updated.preferred_provider,
+                    "preferred_model": updated.preferred_model,
+                    "actor": actor,
+                },
+                trace_id=trace_id,
+                occurred_at=now,
+            )
+        )
+        return updated
+
     # -- queries ------------------------------------------------------------
     def get(self, agent_id: str) -> Agent:
         agent = self._uow.agents.get(agent_id)
@@ -241,4 +314,9 @@ class AgentService:
                 "default_policy": "deny",
             },
             "tool_schemas": tools,
+            "model_configuration": {
+                "system_prompt_configured": bool(agent.system_prompt),
+                "preferred_provider": agent.preferred_provider,
+                "preferred_model": agent.preferred_model,
+            },
         }

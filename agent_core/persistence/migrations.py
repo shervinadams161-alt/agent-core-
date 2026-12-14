@@ -155,6 +155,92 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=2,
+        name="model_router_and_providers",
+        sql=(
+            # Agent-level model configuration: system instructions are kept
+            # separate from conversation messages, plus optional model prefs.
+            "ALTER TABLE agents ADD COLUMN system_prompt TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agents ADD COLUMN preferred_provider TEXT",
+            "ALTER TABLE agents ADD COLUMN preferred_model TEXT",
+            # Conversation transcript. System instructions are NOT stored here.
+            """
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                task_id TEXT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tool_calls TEXT NOT NULL,
+                metadata TEXT NOT NULL,
+                dedupe_key TEXT,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_messages_session ON messages(session_id)
+            """,
+            """
+            CREATE UNIQUE INDEX idx_messages_dedupe
+                ON messages(session_id, dedupe_key) WHERE dedupe_key IS NOT NULL
+            """,
+            # Model invocation metadata only: no prompt/response text, no secrets.
+            """
+            CREATE TABLE model_invocations (
+                id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                status TEXT NOT NULL,
+                request_status TEXT NOT NULL,
+                response_status TEXT NOT NULL,
+                finish_reason TEXT,
+                provider_request_id TEXT,
+                usage TEXT,
+                latency_ms REAL NOT NULL,
+                attempts INTEGER NOT NULL,
+                retry_count INTEGER NOT NULL,
+                error_code TEXT,
+                error_classification TEXT,
+                error_message TEXT,
+                routing TEXT NOT NULL,
+                streamed INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_model_invocations_task ON model_invocations(task_id)
+            """,
+            """
+            CREATE INDEX idx_model_invocations_session ON model_invocations(session_id)
+            """,
+            # Model-generated tool-call proposals, gated by permissions/approvals.
+            """
+            CREATE TABLE tool_proposals (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                model_invocation_id TEXT,
+                position INTEGER NOT NULL,
+                tool_name TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                status TEXT NOT NULL,
+                approval_id TEXT,
+                execution_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_tool_proposals_task ON tool_proposals(task_id)
+            """,
+        ),
+    ),
 )
 
 

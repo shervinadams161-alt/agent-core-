@@ -14,22 +14,30 @@ from typing import Any, Protocol
 from ..clock import format_iso, parse_iso
 from ..errors import ConflictError
 from ..models import (
+    TERMINAL_PROPOSAL_STATUSES,
     Agent,
     AgentStatus,
     Approval,
     ApprovalStatus,
     EventRecord,
+    Message,
+    ModelInvocation,
+    ProposalStatus,
     Session,
     SessionStatus,
     Task,
     TaskStatus,
     TaskTransition,
     ToolExecution,
+    ToolProposal,
 )
 from .database import SqliteDatabase
 
 TaskTransitionList = list[TaskTransition]
 TaskList = list[Task]
+MessageList = list[Message]
+ToolProposalList = list[ToolProposal]
+ModelInvocationList = list[ModelInvocation]
 
 # --- Repository interfaces ---------------------------------------------------
 
@@ -133,6 +141,45 @@ class EventRepository(Protocol):
     ) -> list[EventRecord]: ...
 
 
+class MessageRepository(Protocol):
+    def add(self, message: Message) -> Message: ...
+
+    def get_by_dedupe(self, *, session_id: str, dedupe_key: str) -> Message | None: ...
+
+    def list(self, *, session_id: str, limit: int = 500) -> MessageList: ...
+
+    def count(self, *, session_id: str) -> int: ...
+
+
+class ModelInvocationRepository(Protocol):
+    def add(self, invocation: ModelInvocation) -> None: ...
+
+    def get(self, invocation_id: str) -> ModelInvocation | None: ...
+
+    def list(
+        self, *, task_id: str | None = None, session_id: str | None = None
+    ) -> ModelInvocationList: ...
+
+
+class ToolProposalRepository(Protocol):
+    def add(self, proposal: ToolProposal) -> None: ...
+
+    def get(self, proposal_id: str) -> ToolProposal | None: ...
+
+    def list(self, *, task_id: str | None = None) -> ToolProposalList: ...
+
+    def transition_status(
+        self,
+        proposal_id: str,
+        *,
+        from_status: ProposalStatus,
+        to_status: ProposalStatus,
+        approval_id: str | None = None,
+        execution_id: str | None = None,
+        updated_at: str,
+    ) -> bool: ...
+
+
 # --- Row helpers --------------------------------------------------------------
 
 
@@ -154,6 +201,9 @@ def _row_to_agent(row: sqlite3.Row) -> Agent:
         metadata=json.loads(row["metadata"]),
         created_at=parse_iso(row["created_at"]),
         updated_at=parse_iso(row["updated_at"]),
+        system_prompt=row["system_prompt"] or "",
+        preferred_provider=row["preferred_provider"],
+        preferred_model=row["preferred_model"],
     )
 
 
@@ -251,6 +301,65 @@ def _row_to_event(row: sqlite3.Row) -> EventRecord:
     )
 
 
+def _row_to_message(row: sqlite3.Row) -> Message:
+    return Message(
+        id=row["id"],
+        session_id=row["session_id"],
+        task_id=row["task_id"],
+        role=row["role"],
+        content=row["content"],
+        tool_calls=json.loads(row["tool_calls"]),
+        metadata=json.loads(row["metadata"]),
+        created_at=parse_iso(row["created_at"]),
+        dedupe_key=row["dedupe_key"],
+    )
+
+
+def _row_to_model_invocation(row: sqlite3.Row) -> ModelInvocation:
+    return ModelInvocation(
+        id=row["id"],
+        request_id=row["request_id"],
+        task_id=row["task_id"],
+        session_id=row["session_id"],
+        agent_id=row["agent_id"],
+        provider=row["provider"],
+        model=row["model"],
+        status=row["status"],
+        request_status=row["request_status"],
+        response_status=row["response_status"],
+        finish_reason=row["finish_reason"],
+        provider_request_id=row["provider_request_id"],
+        usage=_json(row["usage"]),
+        latency_ms=float(row["latency_ms"]),
+        attempts=int(row["attempts"]),
+        retry_count=int(row["retry_count"]),
+        error_code=row["error_code"],
+        error_classification=row["error_classification"],
+        error_message=row["error_message"],
+        routing=json.loads(row["routing"]),
+        streamed=bool(row["streamed"]),
+        created_at=parse_iso(row["created_at"]),
+    )
+
+
+def _row_to_tool_proposal(row: sqlite3.Row) -> ToolProposal:
+    return ToolProposal(
+        id=row["id"],
+        task_id=row["task_id"],
+        session_id=row["session_id"],
+        agent_id=row["agent_id"],
+        model_invocation_id=row["model_invocation_id"],
+        position=int(row["position"]),
+        tool_name=row["tool_name"],
+        arguments=json.loads(row["arguments"]),
+        status=ProposalStatus(row["status"]),
+        approval_id=row["approval_id"],
+        execution_id=row["execution_id"],
+        created_at=parse_iso(row["created_at"]),
+        updated_at=parse_iso(row["updated_at"]),
+    )
+
+
 # --- SQLite implementations ---------------------------------------------------
 
 
@@ -264,8 +373,9 @@ class SqliteAgentRepository:
                 """
                 INSERT INTO agents (id, name, description, version, status, status_reason,
                                     capabilities, allowed_tools, max_tool_calls_per_task,
-                                    metadata, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    metadata, created_at, updated_at, system_prompt,
+                                    preferred_provider, preferred_model)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     agent.id,
@@ -280,6 +390,9 @@ class SqliteAgentRepository:
                     json.dumps(agent.metadata),
                     format_iso(agent.created_at),
                     format_iso(agent.updated_at),
+                    agent.system_prompt,
+                    agent.preferred_provider,
+                    agent.preferred_model,
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -300,7 +413,8 @@ class SqliteAgentRepository:
             """
             UPDATE agents SET name = ?, description = ?, version = ?, status = ?,
                    status_reason = ?, capabilities = ?, allowed_tools = ?,
-                   max_tool_calls_per_task = ?, metadata = ?, updated_at = ?
+                   max_tool_calls_per_task = ?, metadata = ?, updated_at = ?,
+                   system_prompt = ?, preferred_provider = ?, preferred_model = ?
             WHERE id = ?
             """,
             (
@@ -314,6 +428,9 @@ class SqliteAgentRepository:
                 agent.max_tool_calls_per_task,
                 json.dumps(agent.metadata),
                 format_iso(agent.updated_at),
+                agent.system_prompt,
+                agent.preferred_provider,
+                agent.preferred_model,
                 agent.id,
             ),
         )
@@ -724,6 +841,210 @@ class SqliteEventRepository:
         return [_row_to_event(r) for r in rows]
 
 
+class SqliteMessageRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, message: Message) -> Message:
+        try:
+            self._db.execute(
+                """
+                INSERT INTO messages (id, session_id, task_id, role, content, tool_calls,
+                                      metadata, dedupe_key, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message.id,
+                    message.session_id,
+                    message.task_id,
+                    message.role,
+                    message.content,
+                    json.dumps(message.tool_calls),
+                    json.dumps(message.metadata),
+                    message.dedupe_key,
+                    format_iso(message.created_at),
+                ),
+            )
+        except sqlite3.IntegrityError:
+            existing = None
+            if message.dedupe_key is not None:
+                row = self._db.query_one(
+                    "SELECT * FROM messages WHERE session_id = ? AND dedupe_key = ?",
+                    (message.session_id, message.dedupe_key),
+                )
+                existing = _row_to_message(row) if row else None
+            if existing is not None:
+                return existing
+            raise
+        return message
+
+    def get_by_dedupe(self, *, session_id: str, dedupe_key: str) -> Message | None:
+        row = self._db.query_one(
+            "SELECT * FROM messages WHERE session_id = ? AND dedupe_key = ?",
+            (session_id, dedupe_key),
+        )
+        return _row_to_message(row) if row else None
+
+    def list(self, *, session_id: str, limit: int = 500) -> MessageList:
+        rows = self._db.query_all(
+            "SELECT * FROM messages WHERE session_id = ? ORDER BY rowid DESC LIMIT ?",
+            (session_id, limit),
+        )
+        # newest-first fetch, returned oldest-first (conversation order)
+        return [_row_to_message(r) for r in reversed(rows)]
+
+    def count(self, *, session_id: str) -> int:
+        row = self._db.query_one(
+            "SELECT COUNT(*) AS n FROM messages WHERE session_id = ?", (session_id,)
+        )
+        return int(row["n"]) if row else 0
+
+
+class SqliteModelInvocationRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, invocation: ModelInvocation) -> None:
+        self._db.execute(
+            """
+            INSERT INTO model_invocations (id, request_id, task_id, session_id, agent_id,
+                                           provider, model, status, request_status,
+                                           response_status, finish_reason,
+                                           provider_request_id, usage, latency_ms, attempts,
+                                           retry_count, error_code, error_classification,
+                                           error_message, routing, streamed, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                invocation.id,
+                invocation.request_id,
+                invocation.task_id,
+                invocation.session_id,
+                invocation.agent_id,
+                invocation.provider,
+                invocation.model,
+                invocation.status,
+                invocation.request_status,
+                invocation.response_status,
+                invocation.finish_reason,
+                invocation.provider_request_id,
+                json.dumps(invocation.usage) if invocation.usage is not None else None,
+                invocation.latency_ms,
+                invocation.attempts,
+                invocation.retry_count,
+                invocation.error_code,
+                invocation.error_classification,
+                invocation.error_message,
+                json.dumps(invocation.routing),
+                1 if invocation.streamed else 0,
+                format_iso(invocation.created_at),
+            ),
+        )
+
+    def get(self, invocation_id: str) -> ModelInvocation | None:
+        row = self._db.query_one("SELECT * FROM model_invocations WHERE id = ?", (invocation_id,))
+        return _row_to_model_invocation(row) if row else None
+
+    def list(
+        self, *, task_id: str | None = None, session_id: str | None = None
+    ) -> ModelInvocationList:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._db.query_all(
+            f"SELECT * FROM model_invocations{where} ORDER BY rowid", tuple(params)
+        )
+        return [_row_to_model_invocation(r) for r in rows]
+
+
+class SqliteToolProposalRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, proposal: ToolProposal) -> None:
+        self._db.execute(
+            """
+            INSERT INTO tool_proposals (id, task_id, session_id, agent_id, model_invocation_id,
+                                        position, tool_name, arguments, status, approval_id,
+                                        execution_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                proposal.id,
+                proposal.task_id,
+                proposal.session_id,
+                proposal.agent_id,
+                proposal.model_invocation_id,
+                proposal.position,
+                proposal.tool_name,
+                json.dumps(proposal.arguments),
+                proposal.status.value,
+                proposal.approval_id,
+                proposal.execution_id,
+                format_iso(proposal.created_at),
+                format_iso(proposal.updated_at),
+            ),
+        )
+
+    def get(self, proposal_id: str) -> ToolProposal | None:
+        row = self._db.query_one("SELECT * FROM tool_proposals WHERE id = ?", (proposal_id,))
+        return _row_to_tool_proposal(row) if row else None
+
+    def list(self, *, task_id: str | None = None) -> ToolProposalList:
+        if task_id is None:
+            rows = self._db.query_all("SELECT * FROM tool_proposals ORDER BY rowid")
+        else:
+            rows = self._db.query_all(
+                "SELECT * FROM tool_proposals WHERE task_id = ? ORDER BY position, rowid",
+                (task_id,),
+            )
+        return [_row_to_tool_proposal(r) for r in rows]
+
+    def transition_status(
+        self,
+        proposal_id: str,
+        *,
+        from_status: ProposalStatus,
+        to_status: ProposalStatus,
+        approval_id: str | None = None,
+        execution_id: str | None = None,
+        updated_at: str,
+    ) -> bool:
+        """Atomic compare-and-set on proposal status; terminal states are immutable."""
+        if from_status in TERMINAL_PROPOSAL_STATUSES:
+            return False
+        if to_status in TERMINAL_PROPOSAL_STATUSES and from_status not in (
+            ProposalStatus.PENDING,
+            ProposalStatus.AWAITING_APPROVAL,
+        ):
+            return False
+        cursor = self._db.execute(
+            """
+            UPDATE tool_proposals
+               SET status = ?,
+                   approval_id = COALESCE(?, approval_id),
+                   execution_id = COALESCE(?, execution_id),
+                   updated_at = ?
+             WHERE id = ? AND status = ?
+            """,
+            (
+                to_status.value,
+                approval_id,
+                execution_id,
+                updated_at,
+                proposal_id,
+                from_status.value,
+            ),
+        )
+        return cursor.rowcount == 1
+
+
 class SqliteUnitOfWork:
     """Groups the repositories; offers a transaction context for multi-write operations."""
 
@@ -735,6 +1056,11 @@ class SqliteUnitOfWork:
         self.approvals: SqliteApprovalRepository = SqliteApprovalRepository(db)
         self.executions: SqliteToolExecutionRepository = SqliteToolExecutionRepository(db)
         self.events: SqliteEventRepository = SqliteEventRepository(db)
+        self.messages: SqliteMessageRepository = SqliteMessageRepository(db)
+        self.model_invocations: SqliteModelInvocationRepository = SqliteModelInvocationRepository(
+            db
+        )
+        self.proposals: SqliteToolProposalRepository = SqliteToolProposalRepository(db)
 
     def transaction(self) -> Any:
         return self.db.transaction()
@@ -761,5 +1087,14 @@ class UnitOfWork(Protocol):
 
     @property
     def events(self) -> EventRepository: ...
+
+    @property
+    def messages(self) -> MessageRepository: ...
+
+    @property
+    def model_invocations(self) -> ModelInvocationRepository: ...
+
+    @property
+    def proposals(self) -> ToolProposalRepository: ...
 
     def close(self) -> None: ...

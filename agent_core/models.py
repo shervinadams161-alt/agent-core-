@@ -49,6 +49,32 @@ class ApprovalStatus(StrEnum):
     CONSUMED = "consumed"
 
 
+class ProposalStatus(StrEnum):
+    """Lifecycle of a model-generated tool-call proposal.
+
+    A proposal is never executed automatically: ``pending`` -> ``awaiting_approval``
+    (parked for an operator) -> ``executed`` | ``rejected`` | ``denied``.
+    ``cancelled`` means the proposal was never evaluated (task failed/cancelled).
+    """
+
+    PENDING = "pending"
+    AWAITING_APPROVAL = "awaiting_approval"
+    EXECUTED = "executed"
+    REJECTED = "rejected"
+    DENIED = "denied"
+    CANCELLED = "cancelled"
+
+
+TERMINAL_PROPOSAL_STATUSES: frozenset[ProposalStatus] = frozenset(
+    {
+        ProposalStatus.EXECUTED,
+        ProposalStatus.REJECTED,
+        ProposalStatus.DENIED,
+        ProposalStatus.CANCELLED,
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class Agent:
     id: str
@@ -63,6 +89,9 @@ class Agent:
     updated_at: datetime
     status_reason: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    system_prompt: str = ""
+    preferred_provider: str | None = None
+    preferred_model: str | None = None
 
     def with_status(self, status: AgentStatus, *, at: datetime, reason: str | None = None) -> Agent:
         return replace(self, status=status, updated_at=at, status_reason=reason)
@@ -86,6 +115,9 @@ class Agent:
             "created_at": format_iso(self.created_at),
             "updated_at": format_iso(self.updated_at),
             "metadata": self.metadata,
+            "system_prompt": self.system_prompt,
+            "preferred_provider": self.preferred_provider,
+            "preferred_model": self.preferred_model,
         }
 
 
@@ -310,4 +342,138 @@ class EventRecord:
             "payload": self.payload,
             "trace_id": self.trace_id,
             "occurred_at": format_iso(self.occurred_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Message:
+    """One conversation message persisted for a session transcript.
+
+    System instructions are **not** stored here: they live on the agent
+    (``Agent.system_prompt``) and are attached separately when a model request
+    is built, so system text is never mixed into user/assistant message lists.
+    """
+
+    id: str
+    session_id: str
+    task_id: str | None
+    role: str
+    content: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
+    dedupe_key: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        from .clock import format_iso
+
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "task_id": self.task_id,
+            "role": self.role,
+            "content": self.content,
+            "tool_calls": self.tool_calls,
+            "metadata": self.metadata,
+            "dedupe_key": self.dedupe_key,
+            "created_at": format_iso(self.created_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ModelInvocation:
+    """Persisted metadata for a single model request/response exchange.
+
+    Deliberately excludes prompt/response text and any credential material:
+    only identifiers, routing decision, statuses, usage, latency and the
+    normalized error classification are stored.
+    """
+
+    id: str
+    request_id: str
+    task_id: str
+    session_id: str
+    agent_id: str
+    provider: str
+    model: str
+    status: str  # "succeeded" | "failed"
+    request_status: str  # "sent" | "not_sent"
+    response_status: str  # "ok" | "error" | "timeout" | "invalid" | "not_received"
+    finish_reason: str | None
+    provider_request_id: str | None
+    usage: dict[str, Any] | None
+    latency_ms: float
+    attempts: int
+    retry_count: int
+    error_code: str | None
+    error_classification: str | None
+    error_message: str | None
+    routing: dict[str, Any]
+    streamed: bool
+    created_at: datetime
+
+    def to_dict(self) -> dict[str, Any]:
+        from .clock import format_iso
+
+        return {
+            "id": self.id,
+            "request_id": self.request_id,
+            "task_id": self.task_id,
+            "session_id": self.session_id,
+            "agent_id": self.agent_id,
+            "provider": self.provider,
+            "model": self.model,
+            "status": self.status,
+            "request_status": self.request_status,
+            "response_status": self.response_status,
+            "finish_reason": self.finish_reason,
+            "provider_request_id": self.provider_request_id,
+            "usage": self.usage,
+            "latency_ms": round(self.latency_ms, 3),
+            "attempts": self.attempts,
+            "retry_count": self.retry_count,
+            "error_code": self.error_code,
+            "error_classification": self.error_classification,
+            "error_message": self.error_message,
+            "routing": self.routing,
+            "streamed": self.streamed,
+            "created_at": format_iso(self.created_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ToolProposal:
+    """A model-generated tool-call proposal awaiting the permission/approval gate."""
+
+    id: str
+    task_id: str
+    session_id: str
+    agent_id: str
+    model_invocation_id: str | None
+    position: int
+    tool_name: str
+    arguments: dict[str, Any]
+    status: ProposalStatus
+    approval_id: str | None
+    execution_id: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    def to_dict(self) -> dict[str, Any]:
+        from .clock import format_iso
+
+        return {
+            "id": self.id,
+            "task_id": self.task_id,
+            "session_id": self.session_id,
+            "agent_id": self.agent_id,
+            "model_invocation_id": self.model_invocation_id,
+            "position": self.position,
+            "tool_name": self.tool_name,
+            "arguments": self.arguments,
+            "status": self.status.value,
+            "approval_id": self.approval_id,
+            "execution_id": self.execution_id,
+            "created_at": format_iso(self.created_at),
+            "updated_at": format_iso(self.updated_at),
         }

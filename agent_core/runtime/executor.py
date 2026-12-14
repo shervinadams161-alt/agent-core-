@@ -1,4 +1,4 @@
-"""Sequential task executor (Phase 1 runtime).
+"""Sequential task executor (Phase 1 runtime, extended in Phase 2).
 
 Execution semantics
 -------------------
@@ -24,12 +24,17 @@ Execution semantics
    steps do not start; the task stays ``cancelled`` and the agent is released
    from ``busy``.  Running tool code is **not** interrupted (there is no
    preemption in Phase 1).
+8. **Phase 2:** a task whose input is ``{"prompt": "..."}`` is a *model task*.
+   It is dispatched to :class:`~agent_core.runtime.model_executor.ModelTaskRunner`
+   (build context -> route -> call model -> persist metadata -> gate any
+   model-proposed tool calls through the same permission/approval system).
+   Tool-plan tasks are unaffected.
 """
 
 from __future__ import annotations
 
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..clock import Clock, SystemClock
 from ..context.builder import ContextBuilder
@@ -37,12 +42,9 @@ from ..errors import ConflictError, DuplicateExecutionError, NotFoundError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..ids import execution_id as new_execution_id
-from ..lifecycle.machines import agent_machine
 from ..models import (
-    Agent,
     AgentStatus,
     ApprovalStatus,
-    Session,
     Task,
     TaskStatus,
     ToolExecution,
@@ -52,24 +54,21 @@ from ..observability.tracing import TraceContext, Tracer
 from ..permissions.policy import check_tool_permission
 from ..persistence.repositories import UnitOfWork
 from ..tasks.approvals import ApprovalService
-from ..tasks.plan import parse_task_input
+from ..tasks.plan import is_model_task_input, parse_task_input
 from ..tasks.service import TaskService
 from ..tools.base import ToolContext
 from ..tools.registry import ToolRegistry
 from .base import ExecutionReport
+from .support import APPROVAL_REQUEST_REASONS, TERMINAL_TASK_STATUSES, RuntimeSupport
 
-TERMINAL_TASK_STATUSES = frozenset(
-    {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.TIMED_OUT}
-)
-# Policy reasons that mean "a (fresh) operator approval may unblock this step".
-# Rejected / expired / cancelled approvals are deliberately NOT here: they are
-# hard denials for the current invocation.
-_APPROVAL_REQUEST_REASONS = frozenset(
-    {"approval_required", "approval_consumed", "approval_arguments_mismatch"}
-)
+if TYPE_CHECKING:
+    from .model_executor import ModelTaskRunner
+
+# Kept as a module-level alias for backward compatibility with Phase 1 imports.
+_APPROVAL_REQUEST_REASONS = APPROVAL_REQUEST_REASONS
 
 
-class SequentialRuntime:
+class SequentialRuntime(RuntimeSupport):
     def __init__(
         self,
         uow: UnitOfWork,
@@ -81,18 +80,22 @@ class SequentialRuntime:
         tracer: Tracer,
         logger: JsonLogger | None = None,
         clock: Clock | None = None,
+        model_runner: ModelTaskRunner | None = None,
     ) -> None:
-        self._uow = uow
+        self._init_support(
+            uow=uow,
+            tasks=tasks,
+            approvals=approvals,
+            events=events,
+            logger=logger or get_logger("agent_core.runtime"),
+            clock=clock or SystemClock(),
+        )
         self._registry = registry
-        self._tasks = tasks
-        self._approvals = approvals
-        self._events = events
         self._tracer = tracer
-        self._log = logger or get_logger("agent_core.runtime")
-        self._clock = clock or SystemClock()
         self._task_locks: dict[str, threading.Lock] = {}
         self._task_locks_guard = threading.Lock()
         self._context_builder = ContextBuilder(registry)
+        self._model_runner = model_runner
 
     # -- locking ------------------------------------------------------------
     def _lock_for(self, task_id: str) -> threading.Lock:
@@ -147,7 +150,7 @@ class SequentialRuntime:
             reason=f"executing task {claimed.id}",
         )
         try:
-            return self._run_plan(claimed.id, trace)
+            return self._run_task(claimed.id, trace)
         except Exception as exc:
             return self._fail_unexpected(claimed.id, exc, trace)
 
@@ -161,6 +164,8 @@ class SequentialRuntime:
         pending = self._approvals.pending_for_task(task_id)
         if pending is not None:
             return ExecutionReport(task=task, completed=False, pending_approval_id=pending.id)
+        if is_model_task_input(task.input):
+            return self._resume_model_task(task, trace)
         # Refuse to resume when the task has nothing left to execute: for
         # example after an approval rejection on the final step.  Allowing it
         # would only produce a second, misleading failure.
@@ -190,6 +195,41 @@ class SequentialRuntime:
         except Exception as exc:
             return self._fail_unexpected(task_id, exc, trace)
 
+    def _resume_model_task(self, task: Task, trace: TraceContext) -> ExecutionReport:
+        if self._model_runner is None:
+            raise DuplicateExecutionError(
+                f"task {task.id} is a model task but no model runtime is configured",
+                details={"task_id": task.id},
+            )
+        with trace.span("task.resume", task_id=task.id):
+            self._tasks.resume_from_approval(task.id, trace_id=trace.trace_id)
+        self._set_agent_status(
+            task.agent_id,
+            AgentStatus.BUSY,
+            trace_id=trace.trace_id,
+            reason=f"resuming model task {task.id}",
+        )
+        try:
+            return self._model_runner.continue_task(task.id, trace)
+        except Exception as exc:
+            return self._fail_unexpected(task.id, exc, trace)
+
+    def _run_task(self, task_id: str, trace: TraceContext) -> ExecutionReport:
+        """Dispatch to the model runner for model tasks, else the tool-plan runner."""
+        task = self._tasks.get(task_id)
+        if is_model_task_input(task.input):
+            if self._model_runner is None:
+                return self._finish_failure(
+                    task,
+                    [],
+                    code="model_runtime_unavailable",
+                    message="task requires a model runtime but none is configured",
+                    reason="no model runtime configured",
+                    trace_id=trace.trace_id,
+                )
+            return self._model_runner.run_task(task_id, trace)
+        return self._run_plan(task_id, trace)
+
     def _fail_unexpected(
         self, task_id: str, exc: Exception, trace: TraceContext
     ) -> ExecutionReport:
@@ -217,6 +257,7 @@ class SequentialRuntime:
         self._release_agent_after_task(failed, trace_id=trace.trace_id)
         return ExecutionReport(task=failed, completed=False)
 
+    # -- tool-plan execution ---------------------------------------------------
     def _run_plan(self, task_id: str, trace: TraceContext) -> ExecutionReport:
         trace_id = trace.trace_id
         task = self._tasks.get(task_id)
@@ -280,7 +321,7 @@ class SequentialRuntime:
             )
 
             if not decision.allowed:
-                if decision.reason in _APPROVAL_REQUEST_REASONS:
+                if decision.reason in APPROVAL_REQUEST_REASONS:
                     # Sensitive + granted, but no usable approval yet:
                     #  * approval_required        - none exists
                     #  * approval_consumed        - a previous invocation used it;
@@ -290,7 +331,8 @@ class SequentialRuntime:
                         task,
                         agent,
                         session,
-                        step,
+                        step.tool,
+                        step.arguments,
                         trace_id=trace_id,
                         executed=executed,
                     )
@@ -412,192 +454,4 @@ class SequentialRuntime:
             },
             error=None,
             trace_id=trace_id,
-        )
-
-    def _park_for_approval(
-        self,
-        task: Task,
-        agent: Agent,
-        session: Session,
-        step: Any,
-        *,
-        trace_id: str,
-        executed: list[dict[str, Any]],
-    ) -> ExecutionReport:
-        # Reuse an existing pending approval only when it is for this exact
-        # tool AND this exact argument set; otherwise request a new one.
-        pending = self._approvals.pending_for_task(
-            task.id, tool_name=step.tool, arguments=step.arguments
-        )
-        if pending is None:
-            pending = self._approvals.request(
-                agent_id=agent.id,
-                session_id=session.id,
-                task_id=task.id,
-                tool_name=step.tool,
-                arguments=step.arguments,
-                reason=f"tool {step.tool} is marked sensitive and requires operator approval",
-                trace_id=trace_id,
-            )
-        try:
-            waiting = self._tasks.transition(
-                task.id,
-                TaskStatus.WAITING_APPROVAL,
-                reason=f"approval required for tool {step.tool}",
-                actor="runtime",
-                trace_id=trace_id,
-            )
-        except ConflictError:
-            # The task was cancelled (or otherwise changed) concurrently while
-            # the approval request was being recorded.  The concurrent state
-            # wins: cancel the approval we just requested and report it.
-            current = self._tasks.get(task.id)
-            if current.status is TaskStatus.CANCELLED:
-                self._approvals.cancel_pending_for_task(task.id, actor="runtime")
-            self._release_agent_after_task(current, trace_id=trace_id)
-            return ExecutionReport(task=current, completed=False, tool_executions=executed)
-        self._release_busy_agent(agent.id, trace_id=trace_id, reason="waiting for approval")
-        return ExecutionReport(
-            task=waiting,
-            completed=False,
-            tool_executions=executed,
-            pending_approval_id=pending.id,
-        )
-
-    def _record_denied(
-        self,
-        task: Task,
-        agent: Agent,
-        session: Session,
-        tool: str,
-        arguments: dict[str, Any],
-        reason: str,
-        trace_id: str,
-    ) -> None:
-        now = self._clock.now()
-        execution = ToolExecution(
-            id=new_execution_id(),
-            task_id=task.id,
-            agent_id=agent.id,
-            tool_name=tool,
-            arguments=arguments,
-            ok=False,
-            output=None,
-            error={"code": "permission_denied", "message": f"permission denied: {reason}"},
-            duration_ms=0.0,
-            approval_id=None,
-            trace_id=trace_id,
-            created_at=now,
-        )
-        self._uow.executions.add(execution)
-        self._events.emit(
-            Event(
-                event_type=EventType.TOOL_DENIED,
-                aggregate_type="task",
-                aggregate_id=task.id,
-                payload={"tool": tool, "reason": reason, "agent_id": agent.id},
-                trace_id=trace_id,
-                occurred_at=now,
-            )
-        )
-        _ = session
-
-    def _finish_failure(
-        self,
-        task: Task,
-        executed: list[dict[str, Any]],
-        *,
-        code: str,
-        message: str,
-        reason: str,
-        trace_id: str,
-    ) -> ExecutionReport:
-        return self._finalize(
-            task.id,
-            TaskStatus.FAILED,
-            executed=executed,
-            reason=reason,
-            result=None,
-            error={"code": code, "message": message},
-            trace_id=trace_id,
-        )
-
-    def _finalize(
-        self,
-        task_id: str,
-        target: TaskStatus,
-        *,
-        executed: list[dict[str, Any]],
-        reason: str,
-        result: dict[str, Any] | None,
-        error: dict[str, Any] | None,
-        trace_id: str,
-    ) -> ExecutionReport:
-        """Move a running task to its terminal state, tolerating a concurrent cancel.
-
-        If another actor (a cancel) already finalized the task, that state
-        wins: the runtime reports it instead of overwriting it, never claims
-        success for it, and still releases the agent.
-        """
-        try:
-            current = self._tasks.get(task_id)
-            if current.status is TaskStatus.RUNNING:
-                done = self._tasks.transition(
-                    task_id,
-                    target,
-                    reason=reason,
-                    actor="runtime",
-                    result=result,
-                    error=error,
-                    trace_id=trace_id,
-                )
-            else:
-                done = current
-        except ConflictError:
-            done = self._tasks.get(task_id)
-        self._release_agent_after_task(done, trace_id=trace_id)
-        return ExecutionReport(
-            task=done,
-            completed=done.status is TaskStatus.SUCCEEDED,
-            tool_executions=executed,
-        )
-
-    def _release_agent_after_task(self, task: Task, *, trace_id: str) -> None:
-        if task.status not in TERMINAL_TASK_STATUSES:
-            return
-        self._release_busy_agent(
-            task.agent_id, trace_id=trace_id, reason=f"task {task.id} {task.status.value}"
-        )
-
-    def _release_busy_agent(self, agent_id: str, *, trace_id: str, reason: str) -> None:
-        """Restore an agent from ``busy`` to ``ready`` — never overriding other states.
-
-        An operator may have suspended the agent while the task ran; that
-        state is left untouched.  A missing or non-busy agent is a no-op.
-        """
-        agent = self._uow.agents.get(agent_id)
-        if agent is None or agent.status is not AgentStatus.BUSY:
-            return
-        self._set_agent_status(agent.id, AgentStatus.READY, trace_id=trace_id, reason=reason)
-
-    def _set_agent_status(
-        self, agent_id: str, target: AgentStatus, *, trace_id: str, reason: str
-    ) -> None:
-        agent = self._uow.agents.get(agent_id)
-        if agent is None or agent.status is target:
-            return
-        if not agent_machine().can_transition(agent.status, target):
-            return
-        now = self._clock.now()
-        updated = agent.with_status(target, at=now, reason=reason)
-        self._uow.agents.update(updated)
-        self._events.emit(
-            Event(
-                event_type=EventType.AGENT_STATUS_CHANGED,
-                aggregate_type="agent",
-                aggregate_id=updated.id,
-                payload={"from": agent.status.value, "to": target.value, "reason": reason},
-                trace_id=trace_id,
-                occurred_at=now,
-            )
         )

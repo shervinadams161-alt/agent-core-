@@ -25,6 +25,7 @@ from ..lifecycle.machines import task_machine
 from ..models import AgentStatus, SessionStatus, Task, TaskStatus, TaskTransition
 from ..persistence.repositories import UnitOfWork
 from .approvals import ApprovalService
+from .plan import validate_task_input
 
 TERMINAL_TASK_STATUSES = frozenset(
     {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.TIMED_OUT}
@@ -38,6 +39,8 @@ class TaskHistory:
     transitions: list[TaskTransition] = field(default_factory=list)
     tool_executions: list[dict[str, Any]] = field(default_factory=list)
     approvals: list[dict[str, Any]] = field(default_factory=list)
+    model_invocations: list[dict[str, Any]] = field(default_factory=list)
+    proposals: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -45,6 +48,8 @@ class TaskHistory:
             "transitions": [t.to_dict() for t in self.transitions],
             "tool_executions": self.tool_executions,
             "approvals": self.approvals,
+            "model_invocations": self.model_invocations,
+            "proposals": self.proposals,
         }
 
 
@@ -55,11 +60,13 @@ class TaskService:
         *,
         events: EventBus,
         approvals: ApprovalService,
+        proposals: Any | None = None,
         clock: Clock | None = None,
     ) -> None:
         self._uow = uow
         self._events = events
         self._approvals = approvals
+        self._proposals = proposals
         self._clock = clock or SystemClock()
 
     # -- creation -----------------------------------------------------------
@@ -102,6 +109,9 @@ class TaskService:
             )
         if input is not None and not isinstance(input, dict):
             raise ValidationError("input must be an object", details={"field": "input"})
+        # Validate the plan/model-task contract at creation time so a malformed
+        # task is never persisted (tool plans and model tasks alike).
+        validate_task_input(input)
         now = self._clock.now()
         task = Task(
             id=new_task_id(),
@@ -329,6 +339,8 @@ class TaskService:
             trace_id=trace_id,
         )
         self._approvals.cancel_pending_for_task(task_id, actor=actor)
+        if self._proposals is not None:
+            self._proposals.cancel_pending_for_task(task_id, actor=actor, trace_id=trace_id)
         return updated
 
     # -- queries ------------------------------------------------------------
@@ -350,9 +362,13 @@ class TaskService:
         transitions = self._uow.tasks.list_transitions(task_id)
         executions = [e.to_dict() for e in self._uow.executions.list(task_id=task_id)]
         approvals = [a.to_dict() for a in self._uow.approvals.list(task_id=task_id)]
+        invocations = [i.to_dict() for i in self._uow.model_invocations.list(task_id=task_id)]
+        proposals = [p.to_dict() for p in self._uow.proposals.list(task_id=task_id)]
         return TaskHistory(
             task=task,
             transitions=transitions,
             tool_executions=executions,
             approvals=approvals,
+            model_invocations=invocations,
+            proposals=proposals,
         )

@@ -23,20 +23,69 @@ class Settings:
     log_level: str = "INFO"
     max_body_bytes: int = 262144
     approval_ttl_seconds: int = 900
+    # ---- Phase 2: model router / providers / context ----
+    model_provider: str | None = None
+    model: str | None = None
+    model_fallbacks: str = ""  # "provider:model,provider2:model2" (explicit, empty = none)
+    model_timeout_seconds: float = 30.0
+    model_max_retries: int = 2
+    model_retry_base_delay_seconds: float = 0.25
+    model_streaming: bool = False
+    model_max_output_tokens: int = 1024
+    context_max_tokens: int = 8000
+    context_truncation: str = "drop_oldest"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        """Parse and validate configuration from environment variables.
+
+        Invalid or malformed values raise :class:`ConfigError` naming the
+        offending variable, so misconfiguration fails fast at startup.
+        """
+        from .errors import ConfigError
+
         source = os.environ if env is None else env
-        return cls(
+
+        def _int(name: str, default: str) -> int:
+            try:
+                return int(source.get(name, default))
+            except ValueError as exc:
+                raise ConfigError(f"{name} must be an integer", details={"field": name}) from exc
+
+        def _float(name: str, default: str) -> float:
+            try:
+                return float(source.get(name, default))
+            except ValueError as exc:
+                raise ConfigError(f"{name} must be a number", details={"field": name}) from exc
+
+        settings = cls(
             db_path=source.get("AGENT_CORE_DB_PATH", "var/agent_core.db"),
             api_host=source.get("AGENT_CORE_API_HOST", "127.0.0.1"),
-            api_port=int(source.get("AGENT_CORE_API_PORT", "8430")),
+            api_port=_int("AGENT_CORE_API_PORT", "8430"),
             api_token=(source.get("AGENT_CORE_API_TOKEN") or None),
             operator_key=(source.get("AGENT_CORE_OPERATOR_KEY") or None),
             log_level=source.get("AGENT_CORE_LOG_LEVEL", "INFO").upper(),
-            max_body_bytes=int(source.get("AGENT_CORE_MAX_BODY_BYTES", "262144")),
-            approval_ttl_seconds=int(source.get("AGENT_CORE_APPROVAL_TTL_SECONDS", "900")),
+            max_body_bytes=_int("AGENT_CORE_MAX_BODY_BYTES", "262144"),
+            approval_ttl_seconds=_int("AGENT_CORE_APPROVAL_TTL_SECONDS", "900"),
+            model_provider=(source.get("AGENT_CORE_MODEL_PROVIDER") or None),
+            model=(source.get("AGENT_CORE_MODEL") or None),
+            model_fallbacks=source.get("AGENT_CORE_PROVIDER_FALLBACKS", ""),
+            model_timeout_seconds=_float("AGENT_CORE_MODEL_TIMEOUT_SECONDS", "30"),
+            model_max_retries=_int("AGENT_CORE_MODEL_MAX_RETRIES", "2"),
+            model_retry_base_delay_seconds=_float(
+                "AGENT_CORE_MODEL_RETRY_BASE_DELAY_SECONDS", "0.25"
+            ),
+            model_streaming=_parse_bool(
+                source.get("AGENT_CORE_MODEL_STREAMING"),
+                default=False,
+                name="AGENT_CORE_MODEL_STREAMING",
+            ),
+            model_max_output_tokens=_int("AGENT_CORE_MODEL_MAX_OUTPUT_TOKENS", "1024"),
+            context_max_tokens=_int("AGENT_CORE_CONTEXT_MAX_TOKENS", "8000"),
+            context_truncation=source.get("AGENT_CORE_CONTEXT_TRUNCATION", "drop_oldest"),
         )
+        settings.validate()
+        return settings
 
     def with_overrides(self, **changes: object) -> Settings:
         return replace(self, **changes)  # type: ignore[arg-type]
@@ -49,18 +98,40 @@ class Settings:
             return self.api_host in ("localhost",)
 
     def validate_for_bind(self) -> None:
+        """Validate every setting plus the non-loopback bind token rule."""
         from .errors import ConfigError
 
+        self.validate()
         if not self.is_loopback and not self.api_token:
             raise ConfigError(
                 "refusing to bind a non-loopback address without AGENT_CORE_API_TOKEN configured"
             )
+
+    def validate(self) -> None:
+        """Validate all configuration values (does not check bind locality)."""
+        from .errors import ConfigError
+
         if self.max_body_bytes < 1024:
             raise ConfigError("AGENT_CORE_MAX_BODY_BYTES must be >= 1024")
         if not (0 <= self.api_port < 65536):
             raise ConfigError("AGENT_CORE_API_PORT must be 0..65535 (0 = ephemeral port)")
         if not (1 <= self.approval_ttl_seconds <= 86400):
             raise ConfigError("AGENT_CORE_APPROVAL_TTL_SECONDS must be 1..86400")
+        from .context.tokens import TruncationStrategy
+        from .providers.config import parse_fallback_pairs
+
+        if self.model_timeout_seconds <= 0 or self.model_timeout_seconds > 600:
+            raise ConfigError("AGENT_CORE_MODEL_TIMEOUT_SECONDS must be in (0, 600]")
+        if not (0 <= self.model_max_retries <= 10):
+            raise ConfigError("AGENT_CORE_MODEL_MAX_RETRIES must be 0..10")
+        if self.model_retry_base_delay_seconds < 0 or self.model_retry_base_delay_seconds > 60:
+            raise ConfigError("AGENT_CORE_MODEL_RETRY_BASE_DELAY_SECONDS must be 0..60")
+        if not (1 <= self.model_max_output_tokens <= 32000):
+            raise ConfigError("AGENT_CORE_MODEL_MAX_OUTPUT_TOKENS must be 1..32000")
+        if self.context_max_tokens < 64:
+            raise ConfigError("AGENT_CORE_CONTEXT_MAX_TOKENS must be >= 64")
+        TruncationStrategy.parse(self.context_truncation)
+        parse_fallback_pairs(self.model_fallbacks)
 
     def to_public_dict(self) -> dict[str, object]:
         """Config snapshot safe to return over HTTP: secrets reduced to presence flags."""
@@ -73,4 +144,30 @@ class Settings:
             "log_level": self.log_level,
             "max_body_bytes": self.max_body_bytes,
             "approval_ttl_seconds": self.approval_ttl_seconds,
+            "model": {
+                "default_provider": self.model_provider,
+                "default_model": self.model,
+                "fallbacks": self.model_fallbacks,
+                "timeout_seconds": self.model_timeout_seconds,
+                "max_retries": self.model_max_retries,
+                "streaming": self.model_streaming,
+                "max_output_tokens": self.model_max_output_tokens,
+            },
+            "context": {
+                "max_tokens": self.context_max_tokens,
+                "truncation": self.context_truncation,
+            },
         }
+
+
+def _parse_bool(raw: str | None, *, default: bool, name: str) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    from .errors import ConfigError
+
+    raise ConfigError(f"{name} must be a boolean (true/false)", details={"field": name})

@@ -39,3 +39,19 @@ def event_id() -> str:
 
 def trace_id() -> str:
     return new_id("trc", length=16)
+
+
+def message_id() -> str:
+    return new_id("msg")
+
+
+def model_request_id() -> str:
+    return new_id("req", length=16)
+
+
+def model_invocation_id() -> str:
+    return new_id("minv")
+
+
+def proposal_id() -> str:
+    return new_id("prp")

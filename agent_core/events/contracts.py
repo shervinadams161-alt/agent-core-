@@ -15,6 +15,7 @@ class EventType:
     AGENT_REGISTERED = "agent.registered"
     AGENT_STATUS_CHANGED = "agent.status_changed"
     AGENT_PERMISSIONS_CHANGED = "agent.permissions_changed"
+    AGENT_MODEL_CONFIG_CHANGED = "agent.model_config_changed"
     SESSION_CREATED = "session.created"
     SESSION_STATUS_CHANGED = "session.status_changed"
     TASK_CREATED = "task.created"
@@ -23,6 +24,32 @@ class EventType:
     APPROVAL_DECIDED = "approval.decided"
     TOOL_EXECUTED = "tool.executed"
     TOOL_DENIED = "tool.denied"
+    # ---- Phase 2: model router / providers / proposals ----
+    PROVIDER_REGISTERED = "provider.registered"
+    MODEL_REQUEST_STARTED = "model.request_started"
+    MODEL_ROUTED = "model.routed"
+    MODEL_RESPONSE_RECEIVED = "model.response_received"
+    MODEL_REQUEST_FAILED = "model.request_failed"
+    MESSAGE_APPENDED = "message.appended"
+    PROPOSAL_CREATED = "proposal.created"
+    PROPOSAL_AWAITING_APPROVAL = "proposal.awaiting_approval"
+    PROPOSAL_EXECUTED = "proposal.executed"
+    PROPOSAL_REJECTED = "proposal.rejected"
+    PROPOSAL_DENIED = "proposal.denied"
+    PROPOSAL_CANCELLED = "proposal.cancelled"
+
+
+def proposal_event(status: Any) -> str:
+    """Map a terminal/awaiting proposal status to its event type name."""
+    table = {
+        "awaiting_approval": EventType.PROPOSAL_AWAITING_APPROVAL,
+        "executed": EventType.PROPOSAL_EXECUTED,
+        "rejected": EventType.PROPOSAL_REJECTED,
+        "denied": EventType.PROPOSAL_DENIED,
+        "cancelled": EventType.PROPOSAL_CANCELLED,
+    }
+    value = getattr(status, "value", status)
+    return table.get(str(value), EventType.PROPOSAL_CREATED)
 
 
 @dataclass(frozen=True, slots=True)
