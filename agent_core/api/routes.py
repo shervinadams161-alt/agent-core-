@@ -27,7 +27,22 @@ from ..errors import AuthenticationError, NotFoundError, ValidationError
 from ..events.contracts import AUDIT_CATEGORIES
 from ..memory.permissions import MemoryActor
 from ..models import AgentStatus, ApprovalStatus, TaskStatus
+from ..observability.context import (
+    TRACE_ID_HEADER,
+    current_request_id,
+    validate_request_id,
+)
+from ..observability.metrics import PROMETHEUS_CONTENT_TYPE
 from ..tasks.service import TaskHistory
+from .openapi import build_openapi_document, endpoint_inventory
+from .pagination import (
+    DEFAULT_PAGE_LIMIT,
+    MAX_PAGE_LIMIT,
+    Page,
+    page_envelope,
+    paginate,
+    parse_page,
+)
 from .router import Request, Response, Router
 
 if TYPE_CHECKING:
@@ -49,73 +64,6 @@ _LANDING_HTML = """<!doctype html>
 </body>
 </html>
 """
-
-_ENDPOINT_INVENTORY: list[tuple[str, str, str]] = [
-    ("GET", "/v1/health", "public liveness check"),
-    ("GET", "/v1/version", "public version info"),
-    ("GET", "/v1/config", "effective config (secrets reduced to presence flags)"),
-    ("POST", "/v1/agents", "register an agent"),
-    ("GET", "/v1/agents", "list agents"),
-    ("GET", "/v1/agents/{agent_id}", "get an agent"),
-    ("GET", "/v1/agents/{agent_id}/configuration", "agent config + tool schemas"),
-    ("POST", "/v1/agents/{agent_id}/status", "transition agent lifecycle"),
-    ("PUT", "/v1/agents/{agent_id}/permissions", "operator only: change tool grants"),
-    (
-        "PUT",
-        "/v1/agents/{agent_id}/model-config",
-        "operator only: set system prompt and model preference",
-    ),
-    ("POST", "/v1/sessions", "create a session"),
-    ("GET", "/v1/sessions", "list sessions"),
-    ("GET", "/v1/sessions/{session_id}", "get a session"),
-    ("POST", "/v1/sessions/{session_id}/activate", "session -> active"),
-    ("POST", "/v1/sessions/{session_id}/idle", "session -> idle"),
-    ("POST", "/v1/sessions/{session_id}/close", "session -> closed"),
-    ("POST", "/v1/sessions/{session_id}/fail", "session -> failed"),
-    ("POST", "/v1/tasks", "create a task"),
-    ("GET", "/v1/tasks", "list tasks"),
-    ("GET", "/v1/tasks/{task_id}", "get a task"),
-    (
-        "GET",
-        "/v1/tasks/{task_id}/history",
-        "task, transitions, executions, approvals, attempts, steps",
-    ),
-    ("GET", "/v1/tasks/{task_id}/steps", "persisted plan-step checkpoints"),
-    ("GET", "/v1/tasks/{task_id}/attempts", "execution attempt history"),
-    ("POST", "/v1/tasks/{task_id}/execute", "enqueue and execute a task"),
-    ("POST", "/v1/tasks/{task_id}/resume", "resume a task after approval"),
-    ("POST", "/v1/tasks/{task_id}/cancel", "cancel a task"),
-    ("POST", "/v1/tasks/{task_id}/retry", "release a scheduled retry now"),
-    (
-        "POST",
-        "/v1/tasks/recover",
-        "operator only: recover tasks orphaned by a terminated executor",
-    ),
-    ("GET", "/v1/queue", "queue statistics, runnable and blocked tasks"),
-    ("GET", "/v1/worker", "background worker status"),
-    ("POST", "/v1/worker/start", "operator only: start the background worker"),
-    ("POST", "/v1/worker/stop", "operator only: stop the background worker"),
-    ("GET", "/v1/approvals", "list approvals"),
-    ("GET", "/v1/approvals/{approval_id}", "get an approval"),
-    ("POST", "/v1/approvals/{approval_id}/decision", "operator only: approve/reject"),
-    ("GET", "/v1/tools", "list registered tools, schemas, risk and enable state"),
-    ("GET", "/v1/tools/{name}", "get a tool schema, risk and enable state"),
-    ("PATCH", "/v1/tools/{name}", "operator only: enable or disable a tool"),
-    ("GET", "/v1/providers", "list model providers with health and public config"),
-    ("GET", "/v1/models", "list models exposed by registered providers"),
-    ("POST", "/v1/models/route", "explain the routing decision for a request"),
-    ("GET", "/v1/sessions/{session_id}/messages", "session conversation transcript"),
-    ("POST", "/v1/sessions/expire", "operator only: close sessions past their expiry"),
-    ("POST", "/v1/memories", "create a memory record (acting agent or operator)"),
-    ("GET", "/v1/memories", "search memory records readable by the acting agent"),
-    ("GET", "/v1/memories/{memory_id}", "read a memory record"),
-    ("PATCH", "/v1/memories/{memory_id}", "update a memory record (expected_version)"),
-    ("DELETE", "/v1/memories/{memory_id}", "delete a memory record"),
-    ("GET", "/v1/agents/{agent_id}/memories", "memories visible to an agent (own + shared)"),
-    ("GET", "/v1/events", "internal event log"),
-    ("GET", "/v1/audit", "operator only: audit trail by category with cursor"),
-    ("GET", "/v1/traces", "recent execution spans"),
-]
 
 
 def _body_str(body: dict[str, Any], key: str, *, default: str | None = None) -> str | None:
@@ -177,14 +125,65 @@ def _body_timestamp(body: dict[str, Any], key: str) -> Any:
         ) from exc
 
 
-def _query_limit(request: Request, *, default: int, maximum: int) -> int:
-    raw = request.query_one("limit")
+def _page(
+    request: Request, *, default: int = DEFAULT_PAGE_LIMIT, maximum: int = MAX_PAGE_LIMIT
+) -> Page:
+    """The validated ``limit`` / ``offset`` window of a list request."""
+    return parse_page(request, default=default, maximum=maximum)
+
+
+def _paged(
+    items: list[Any], key: str, page: Page, *, extra: dict[str, Any] | None = None
+) -> Response:
+    """List response for an in-memory sequence."""
+    window, has_more = paginate(items, page)
+    return Response(
+        status=200, body=page_envelope(window, key, page, has_more=has_more, extra=extra)
+    )
+
+
+def _paged_rows(
+    rows: list[Any],
+    key: str,
+    page: Page,
+    *,
+    extra: dict[str, Any] | None = None,
+    keep: str = "first",
+) -> Response:
+    """List response for rows fetched with ``limit=page.fetch, offset=page.offset``.
+
+    ``keep="last"`` is for windows that end at the newest row (a transcript,
+    recent spans): the extra row that reveals ``has_more`` is then the oldest
+    of the fetched rows, so the page keeps the newest ``limit`` rows.
+    """
+    has_more = len(rows) > page.limit
+    items = rows[-page.limit :] if keep == "last" else rows[: page.limit]
+    return Response(
+        status=200,
+        body=page_envelope(items, key, page, has_more=has_more, extra=extra),
+    )
+
+
+def _trace_id(request: Request) -> str | None:
+    """The trace id of this request: ``X-Trace-Id`` when given, else the request id.
+
+    Using the request id when no trace is supplied ties every event, span and
+    log record of a request to the ``X-Request-Id`` the caller got back.
+    """
+    supplied = request.header(TRACE_ID_HEADER.lower())
+    if supplied is None:
+        return current_request_id()
+    return validate_request_id(supplied, field=TRACE_ID_HEADER)
+
+
+def _query_int(request: Request, name: str) -> int | None:
+    raw = request.query_one(name)
     if raw is None:
-        return default
+        return None
     try:
-        return max(1, min(maximum, int(raw)))
+        return int(raw)
     except ValueError as exc:
-        raise ValidationError("limit must be an integer", details={"field": "limit"}) from exc
+        raise ValidationError(f"{name} must be an integer", details={"field": name}) from exc
 
 
 def build_router(container: Container) -> Router:
@@ -248,9 +247,43 @@ def build_router(container: Container) -> Router:
             body={
                 "api": "v1",
                 "endpoints": [
-                    {"method": m, "path": p, "description": d} for m, p, d in _ENDPOINT_INVENTORY
+                    {"method": m, "path": p, "description": d} for m, p, d in endpoint_inventory()
                 ],
+                "openapi": "/v1/openapi.json",
             },
+        )
+
+    def openapi_document(_: Request) -> Response:
+        return Response(status=200, body=build_openapi_document(version=__version__))
+
+    # -- observability ------------------------------------------------------
+    def metrics_json(_: Request) -> Response:
+        return Response(
+            status=200,
+            body={
+                "process": ctx.metrics.snapshot() if ctx.metrics is not None else {},
+                "persisted": ctx.statistics.snapshot() if ctx.statistics is not None else {},
+            },
+        )
+
+    def metrics_prometheus(_: Request) -> Response:
+        if ctx.metrics is None:
+            raise NotFoundError("metrics registry is not configured")
+        extra = ctx.statistics.prometheus_samples() if ctx.statistics is not None else ()
+        return Response(
+            status=200,
+            body=ctx.metrics.render_prometheus(extra),
+            headers={"Content-Type": PROMETHEUS_CONTENT_TYPE},
+        )
+
+    def diagnostics(request: Request) -> Response:
+        if ctx.diagnostics is None:
+            raise NotFoundError("diagnostics are not configured")
+        return Response(
+            status=200,
+            body=ctx.diagnostics.snapshot(
+                stuck_after_seconds=_query_int(request, "stuck_after_seconds")
+            ),
         )
 
     # -- config -------------------------------------------------------------
@@ -284,13 +317,14 @@ def build_router(container: Container) -> Router:
                 preferred_provider=_body_str(body, "preferred_provider"),
                 preferred_model=_body_str(body, "preferred_model"),
             ),
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
         )
         return Response(status=201, body={"agent": agent.to_dict()})
 
-    def list_agents(_: Request) -> Response:
-        agents = [a.to_dict() for a in ctx.agents.list()]
-        return Response(status=200, body={"agents": agents, "count": len(agents)})
+    def list_agents(request: Request) -> Response:
+        page = _page(request)
+        agents = [a.to_dict() for a in ctx.agents.list(limit=page.fetch, offset=page.offset)]
+        return _paged_rows(agents, "agents", page)
 
     def get_agent(request: Request) -> Response:
         agent = ctx.agents.get(request.params["agent_id"])
@@ -316,9 +350,48 @@ def build_router(container: Container) -> Router:
             target,
             reason=_body_str(body, "reason"),
             actor="operator",
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
         )
         return Response(status=200, body={"agent": agent.to_dict()})
+
+    def _lifecycle() -> Any:
+        if ctx.agent_lifecycle is None:
+            raise NotFoundError("agent lifecycle service is not configured")
+        return ctx.agent_lifecycle
+
+    def initialize_agent(request: Request) -> Response:
+        result = _lifecycle().initialize(
+            request.params["agent_id"], actor="operator", trace_id=_trace_id(request)
+        )
+        return Response(status=200, body=result.to_dict())
+
+    def shutdown_agent(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        result = _lifecycle().shutdown(
+            request.params["agent_id"],
+            mode=_body_str(body, "mode", default="suspend") or "suspend",
+            reason=_body_str(body, "reason"),
+            actor="operator",
+            trace_id=_trace_id(request),
+        )
+        return Response(status=200, body=result.to_dict())
+
+    def agent_health(request: Request) -> Response:
+        return Response(
+            status=200,
+            body=_lifecycle().health(
+                request.params["agent_id"],
+                stuck_after_seconds=_query_int(request, "stuck_after_seconds"),
+            ),
+        )
+
+    def agent_lifecycle(request: Request) -> Response:
+        page = _page(request)
+        items, has_more = _lifecycle().lifecycle(
+            request.params["agent_id"], limit=page.limit, offset=page.offset
+        )
+        return Response(status=200, body=page_envelope(items, "events", page, has_more=has_more))
 
     def update_model_config(request: Request) -> Response:
         require_operator(ctx, request)
@@ -329,7 +402,7 @@ def build_router(container: Container) -> Router:
             preferred_provider=_body_str(body, "preferred_provider"),
             preferred_model=_body_str(body, "preferred_model"),
             actor="operator",
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
         )
         return Response(status=200, body={"agent": agent.to_dict()})
 
@@ -345,7 +418,7 @@ def build_router(container: Container) -> Router:
             allowed_tools=allowed,
             max_tool_calls_per_task=max_calls,
             actor="operator",
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
         )
         return Response(status=200, body={"agent": agent.to_dict()})
 
@@ -359,7 +432,7 @@ def build_router(container: Container) -> Router:
             agent_id=agent_id,
             title=_body_str(body, "title", default="") or "",
             metadata=_body_dict(body, "metadata"),
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
             ttl_seconds=_body_int(body, "ttl_seconds"),
             expires_at=_body_timestamp(body, "expires_at"),
         )
@@ -371,9 +444,14 @@ def build_router(container: Container) -> Router:
         return Response(status=200, body={"expired": expired, "count": len(expired)})
 
     def list_sessions(request: Request) -> Response:
-        agent_id = request.query_one("agent_id")
-        sessions = [s.to_dict() for s in ctx.sessions.list(agent_id=agent_id)]
-        return Response(status=200, body={"sessions": sessions, "count": len(sessions)})
+        page = _page(request)
+        sessions = [
+            s.to_dict()
+            for s in ctx.sessions.list(
+                agent_id=request.query_one("agent_id"), limit=page.fetch, offset=page.offset
+            )
+        ]
+        return _paged_rows(sessions, "sessions", page)
 
     def get_session(request: Request) -> Response:
         return Response(
@@ -384,7 +462,7 @@ def build_router(container: Container) -> Router:
         def handler(request: Request) -> Response:
             body = request.json()
             reason = _body_str(body, "reason")
-            trace_id = request.header("x-trace-id")
+            trace_id = _trace_id(request)
             session_id = request.params["session_id"]
             if action == "activate":
                 session = ctx.sessions.activate(session_id, trace_id=trace_id)
@@ -421,7 +499,7 @@ def build_router(container: Container) -> Router:
             title=title,
             input=task_input,
             metadata=_body_dict(body, "metadata"),
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
             priority=_body_str(body, "priority", default="normal") or "normal",
             depends_on=_body_str_list(body, "depends_on"),
             timeout_seconds=_body_number(body, "timeout_seconds"),
@@ -441,16 +519,18 @@ def build_router(container: Container) -> Router:
                     f"unknown task status: {status_raw}",
                     details={"field": "status", "allowed": [s.value for s in TaskStatus]},
                 ) from exc
+        page = _page(request)
         tasks = [
             t.to_dict()
             for t in ctx.tasks.list(
                 agent_id=request.query_one("agent_id"),
                 session_id=request.query_one("session_id"),
                 status=status,
-                limit=_query_limit(request, default=500, maximum=5000),
+                limit=page.fetch,
+                offset=page.offset,
             )
         ]
-        return Response(status=200, body={"tasks": tasks, "count": len(tasks)})
+        return _paged_rows(tasks, "tasks", page)
 
     def get_task(request: Request) -> Response:
         return Response(
@@ -465,22 +545,17 @@ def build_router(container: Container) -> Router:
         task_id = request.params["task_id"]
         ctx.tasks.get(task_id)  # 404 for unknown task
         steps = ctx.steps.list(task_id) if ctx.steps is not None else []
-        return Response(
-            status=200, body={"steps": [step.to_dict() for step in steps], "count": len(steps)}
-        )
+        return _paged([step.to_dict() for step in steps], "steps", _page(request))
 
     def task_attempts(request: Request) -> Response:
         attempts = ctx.tasks.attempts(request.params["task_id"])
-        return Response(
-            status=200,
-            body={"attempts": [a.to_dict() for a in attempts], "count": len(attempts)},
-        )
+        return _paged([a.to_dict() for a in attempts], "attempts", _page(request))
 
     def retry_task(request: Request) -> Response:
         task = ctx.tasks.retry(
             request.params["task_id"],
             actor="operator",
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
         )
         return Response(status=200, body={"task": task.to_dict()})
 
@@ -493,7 +568,7 @@ def build_router(container: Container) -> Router:
                 "only do this when no executor is running against the database",
                 details={"field": "confirm"},
             )
-        recovered = ctx.tasks.recover_interrupted_tasks(trace_id=request.header("x-trace-id"))
+        recovered = ctx.tasks.recover_interrupted_tasks(trace_id=_trace_id(request))
         return Response(
             status=200,
             body={"recovered": [t.to_dict() for t in recovered], "count": len(recovered)},
@@ -502,16 +577,24 @@ def build_router(container: Container) -> Router:
     def queue_view(request: Request) -> Response:
         if ctx.queue is None:
             raise NotFoundError("task queue is not configured")
-        limit = _query_limit(request, default=100, maximum=500)
-        runnable = [t.to_dict() for t in ctx.queue.runnable(limit=limit)]
+        from ..tasks.queue import MAX_QUEUE_LIMIT
+
+        # the queue scans at most MAX_QUEUE_LIMIT queued tasks, so the page
+        # limit is capped there too: the echoed ``limit`` is what was applied
+        page = _page(request, maximum=MAX_QUEUE_LIMIT)
+        view = ctx.queue.view(limit=page.limit, offset=page.offset)
+        more = view.pop("has_more")
+        view.pop("limit")
+        view.pop("offset")
         return Response(
             status=200,
-            body={
-                "stats": ctx.queue.stats(),
-                "runnable": runnable,
-                "blocked": ctx.queue.blocked(limit=limit),
-                "due_retries": [t.to_dict() for t in ctx.queue.due_retries(limit=limit)],
-            },
+            body=page_envelope(
+                view.pop("runnable"),
+                "runnable",
+                page,
+                has_more=any(more.values()),
+                extra={**view, "has_more_by_list": more},
+            ),
         )
 
     def worker_status(_: Request) -> Response:
@@ -534,7 +617,7 @@ def build_router(container: Container) -> Router:
         return Response(status=200, body={"worker": ctx.worker.status()})
 
     def execute_task(request: Request) -> Response:
-        trace_id = request.header("x-trace-id")
+        trace_id = _trace_id(request)
         task_id = request.params["task_id"]
         task = ctx.tasks.get(task_id)
         if task.status is TaskStatus.CREATED:
@@ -544,7 +627,7 @@ def build_router(container: Container) -> Router:
 
     def resume_task(request: Request) -> Response:
         report = ctx.runtime.resume_after_approval(
-            request.params["task_id"], trace_id=request.header("x-trace-id")
+            request.params["task_id"], trace_id=_trace_id(request)
         )
         return Response(status=200, body=report.to_dict())
 
@@ -554,7 +637,7 @@ def build_router(container: Container) -> Router:
             request.params["task_id"],
             reason=_body_str(body, "reason"),
             actor="operator",
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
         )
         return Response(status=200, body={"task": task.to_dict()})
 
@@ -570,11 +653,17 @@ def build_router(container: Container) -> Router:
                     f"unknown approval status: {status_raw}",
                     details={"field": "status"},
                 ) from exc
+        page = _page(request)
         approvals = [
             a.to_dict()
-            for a in ctx.approvals.list(task_id=request.query_one("task_id"), status=status)
+            for a in ctx.approvals.list(
+                task_id=request.query_one("task_id"),
+                status=status,
+                limit=page.fetch,
+                offset=page.offset,
+            )
         ]
-        return Response(status=200, body={"approvals": approvals, "count": len(approvals)})
+        return _paged_rows(approvals, "approvals", page)
 
     def get_approval(request: Request) -> Response:
         approval = ctx.approvals.get(request.params["approval_id"])
@@ -591,7 +680,7 @@ def build_router(container: Container) -> Router:
             approve=approve,
             actor="operator",
             decision_reason=_body_str(body, "reason"),
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
         )
         return Response(status=200, body={"approval": approval.to_dict()})
 
@@ -602,22 +691,17 @@ def build_router(container: Container) -> Router:
         conversation = ctx.conversation
         if conversation is None:
             raise NotFoundError("conversation service is not configured")
-        limit_raw = request.query_one("limit")
-        limit = 500
-        if limit_raw is not None:
-            try:
-                limit = max(1, min(2000, int(limit_raw)))
-            except ValueError as exc:
-                raise ValidationError(
-                    "limit must be an integer", details={"field": "limit"}
-                ) from exc
-        messages = [m.to_dict() for m in conversation.history(session_id, limit=limit)]
-        return Response(status=200, body={"messages": messages, "count": len(messages)})
+        page = _page(request)
+        messages = [
+            m.to_dict()
+            for m in conversation.history(session_id, limit=page.fetch, offset=page.offset)
+        ]
+        return _paged_rows(messages, "messages", page, keep="last")
 
     # -- providers / models ------------------------------------------------------
-    def list_providers(_: Request) -> Response:
+    def list_providers(request: Request) -> Response:
         if ctx.providers is None:
-            return Response(status=200, body={"providers": [], "count": 0})
+            return _paged([], "providers", _page(request))
         items: list[dict[str, Any]] = []
         for name in ctx.providers.names():
             config = ctx.providers.config(name)
@@ -630,11 +714,11 @@ def build_router(container: Container) -> Router:
                     "models": [m.to_dict() for m in ctx.providers.models(name)],
                 }
             )
-        return Response(status=200, body={"providers": items, "count": len(items)})
+        return _paged(items, "providers", _page(request))
 
-    def list_models(_: Request) -> Response:
+    def list_models(request: Request) -> Response:
         if ctx.providers is None:
-            return Response(status=200, body={"models": [], "count": 0})
+            return _paged([], "models", _page(request))
         models: list[dict[str, Any]] = []
         for name in ctx.providers.names():
             health = ctx.providers.health(name)
@@ -649,7 +733,7 @@ def build_router(container: Container) -> Router:
                         "provider_status": health.status,
                     }
                 )
-        return Response(status=200, body={"models": models, "count": len(models)})
+        return _paged(models, "models", _page(request))
 
     def route_model(request: Request) -> Response:
         from ..providers.base import ModelRequest, ModelRequirements
@@ -700,9 +784,8 @@ def build_router(container: Container) -> Router:
         return Response(status=200, body={"routing": decision.to_dict()})
 
     # -- tools / events / traces ---------------------------------------------
-    def list_tools(_: Request) -> Response:
-        tools = ctx.tool_governance.list_tools()
-        return Response(status=200, body={"tools": tools, "count": len(tools)})
+    def list_tools(request: Request) -> Response:
+        return _paged(ctx.tool_governance.list_tools(), "tools", _page(request))
 
     def get_tool(request: Request) -> Response:
         name = request.params["name"]
@@ -723,26 +806,19 @@ def build_router(container: Container) -> Router:
             name,
             enabled=enabled,
             actor="operator",
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
         )
         return Response(status=200, body={"tool": tool})
 
     def list_events(request: Request) -> Response:
-        limit_raw = request.query_one("limit")
-        limit = 1000
-        if limit_raw is not None:
-            try:
-                limit = max(1, min(5000, int(limit_raw)))
-            except ValueError as exc:
-                raise ValidationError(
-                    "limit must be an integer", details={"field": "limit"}
-                ) from exc
+        page = _page(request)
         events = ctx.events.list(
             aggregate_id=request.query_one("aggregate_id"),
             event_type=request.query_one("type"),
-            limit=limit,
+            limit=page.fetch,
+            offset=page.offset,
         )
-        return Response(status=200, body={"events": events, "count": len(events)})
+        return _paged_rows(events, "events", page)
 
     def audit(request: Request) -> Response:
         """Audit trail: a category slice of the append-only event log, paged by cursor.
@@ -773,40 +849,33 @@ def build_router(container: Container) -> Router:
                 raise ValidationError(
                     "cursor must be a non-negative event id", details={"field": "cursor"}
                 )
-        limit = _query_limit(request, default=100, maximum=1000)
+        window = _page(request)
         events = ctx.events.list(
             aggregate_type=request.query_one("aggregate_type"),
             aggregate_id=request.query_one("aggregate_id"),
             event_types=event_types,
             after_id=cursor,
-            limit=limit + 1,  # one extra row tells us whether another page exists
+            limit=window.fetch,  # one extra row tells us whether another page exists
+            offset=window.offset,
         )
-        has_more = len(events) > limit
-        page = events[:limit]
-        next_cursor = page[-1]["id"] if has_more and page else None
+        has_more = len(events) > window.limit
+        items = events[: window.limit]
+        next_cursor = items[-1]["id"] if has_more and items else None
         return Response(
             status=200,
-            body={
-                "events": page,
-                "count": len(page),
-                "category": category,
-                "next_cursor": next_cursor,
-                "has_more": has_more,
-            },
+            body=page_envelope(
+                items,
+                "events",
+                window,
+                has_more=has_more,
+                extra={"category": category, "next_cursor": next_cursor},
+            ),
         )
 
     def list_traces(request: Request) -> Response:
-        limit_raw = request.query_one("limit")
-        limit = 200
-        if limit_raw is not None:
-            try:
-                limit = max(1, min(2000, int(limit_raw)))
-            except ValueError as exc:
-                raise ValidationError(
-                    "limit must be an integer", details={"field": "limit"}
-                ) from exc
-        spans = ctx.tracer.export(limit)
-        return Response(status=200, body={"spans": spans, "count": len(spans)})
+        page = _page(request)
+        spans = ctx.tracer.export(page.fetch, offset=page.offset)
+        return _paged_rows(spans, "spans", page, keep="last")
 
     # -- memories -----------------------------------------------------------
     def _memory_actor(request: Request, body: dict[str, Any] | None = None) -> MemoryActor:
@@ -842,16 +911,20 @@ def build_router(container: Container) -> Router:
         }
 
     def _search_response(actor: MemoryActor, request: Request, owner: str | None) -> Response:
-        results = ctx.memories.search(
+        page = _page(request, default=10, maximum=100)
+        results, has_more = ctx.memories.search_page(
             actor=actor,
             query=request.query_one("q") or "",
             owner_agent_id=owner,
-            limit=_query_limit(request, default=10, maximum=100),
+            limit=page.limit,
+            offset=page.offset,
             **_memory_filters(request),
         )
         return Response(
             status=200,
-            body={"memories": [item.to_dict() for item in results], "count": len(results)},
+            body=page_envelope(
+                [item.to_dict() for item in results], "memories", page, has_more=has_more
+            ),
         )
 
     def create_memory(request: Request) -> Response:
@@ -887,7 +960,7 @@ def build_router(container: Container) -> Router:
             expires_at=_body_timestamp(body, "expires_at"),
             ttl_seconds=_body_int(body, "ttl_seconds"),
             on_conflict=_body_str(body, "on_conflict", default="supersede") or "supersede",
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
         )
         return Response(status=201 if result.created else 200, body=result.to_dict())
 
@@ -909,7 +982,7 @@ def build_router(container: Container) -> Router:
         actor = _memory_actor(request)
         _require_actor(actor)
         record = ctx.memories.get(
-            request.params["memory_id"], actor=actor, trace_id=request.header("x-trace-id")
+            request.params["memory_id"], actor=actor, trace_id=_trace_id(request)
         )
         return Response(status=200, body={"memory": record.to_dict()})
 
@@ -943,7 +1016,7 @@ def build_router(container: Container) -> Router:
             request.params["memory_id"],
             expected_version=expected_version,
             actor=actor,
-            trace_id=request.header("x-trace-id"),
+            trace_id=_trace_id(request),
             **changes,
         )
         return Response(status=200, body={"memory": record.to_dict()})
@@ -952,7 +1025,7 @@ def build_router(container: Container) -> Router:
         actor = _memory_actor(request)
         _require_actor(actor)
         memory_id = request.params["memory_id"]
-        ctx.memories.delete(memory_id, actor=actor, trace_id=request.header("x-trace-id"))
+        ctx.memories.delete(memory_id, actor=actor, trace_id=_trace_id(request))
         return Response(status=200, body={"deleted": True, "memory_id": memory_id})
 
     # -- registration ---------------------------------------------------------
@@ -960,12 +1033,20 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/health", health)
     router.add("GET", "/v1/version", version)
     router.add("GET", "/v1/docs", docs)
+    router.add("GET", "/v1/openapi.json", openapi_document)
     router.add("GET", "/v1/config", get_config)
+    router.add("GET", "/v1/metrics", metrics_json)
+    router.add("GET", "/v1/metrics/prometheus", metrics_prometheus)
+    router.add("GET", "/v1/diagnostics", diagnostics)
 
     router.add("POST", "/v1/agents", register_agent)
     router.add("GET", "/v1/agents", list_agents)
     router.add("GET", "/v1/agents/{agent_id}", get_agent)
     router.add("GET", "/v1/agents/{agent_id}/configuration", agent_configuration)
+    router.add("GET", "/v1/agents/{agent_id}/health", agent_health)
+    router.add("GET", "/v1/agents/{agent_id}/lifecycle", agent_lifecycle)
+    router.add("POST", "/v1/agents/{agent_id}/initialize", initialize_agent)
+    router.add("POST", "/v1/agents/{agent_id}/shutdown", shutdown_agent)
     router.add("POST", "/v1/agents/{agent_id}/status", transition_agent)
     router.add("PUT", "/v1/agents/{agent_id}/permissions", update_permissions)
     router.add("PUT", "/v1/agents/{agent_id}/model-config", update_model_config)
@@ -992,13 +1073,7 @@ def build_router(container: Container) -> Router:
     router.add("POST", "/v1/tasks/{task_id}/resume", resume_task)
     router.add("POST", "/v1/tasks/{task_id}/cancel", cancel_task)
     router.add("POST", "/v1/tasks/{task_id}/retry", retry_task)
-
     router.add("GET", "/v1/queue", queue_view)
-    router.add("POST", "/v1/memories", create_memory)
-    router.add("GET", "/v1/memories", search_memories)
-    router.add("GET", "/v1/memories/{memory_id}", get_memory)
-    router.add("PATCH", "/v1/memories/{memory_id}", update_memory)
-    router.add("DELETE", "/v1/memories/{memory_id}", delete_memory)
 
     router.add("GET", "/v1/worker", worker_status)
     router.add("POST", "/v1/worker/start", worker_start)
@@ -1015,6 +1090,12 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/providers", list_providers)
     router.add("GET", "/v1/models", list_models)
     router.add("POST", "/v1/models/route", route_model)
+
+    router.add("POST", "/v1/memories", create_memory)
+    router.add("GET", "/v1/memories", search_memories)
+    router.add("GET", "/v1/memories/{memory_id}", get_memory)
+    router.add("PATCH", "/v1/memories/{memory_id}", update_memory)
+    router.add("DELETE", "/v1/memories/{memory_id}", delete_memory)
 
     router.add("GET", "/v1/events", list_events)
     router.add("GET", "/v1/audit", audit)

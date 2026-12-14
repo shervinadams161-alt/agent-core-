@@ -17,6 +17,15 @@ Each cycle:
 Tasks that park for an approval are left alone: an operator decides, and the
 task is resumed through the API.
 
+Concurrency
+-----------
+``concurrency`` is how many tasks of one cycle execute at the same time (1 =
+strictly sequential).  Parallel execution is safe because every claim is an
+atomic compare-and-set, and because an agent never runs more tasks than
+``agent_max_concurrent_tasks``: a task whose agent is already busy is skipped,
+not retried in a tight loop.  With the default of one task per agent, raising
+``concurrency`` only parallelises *different* agents.
+
 Crash recovery
 --------------
 A process that dies mid-execution leaves its task ``running``.  With
@@ -32,14 +41,16 @@ Multi-process workers need a lease/heartbeat, which is not implemented yet.
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
 from ..clock import Clock, SystemClock, format_iso
-from ..errors import AgentCoreError, DuplicateExecutionError
-from ..models import TaskStatus
+from ..errors import AgentBusyError, AgentCoreError, DuplicateExecutionError
+from ..models import Task, TaskStatus
 from ..observability.logging import JsonLogger, get_logger
+from ..observability.metrics import MetricsRegistry
 from ..sessions.service import SessionService
 from ..tasks.queue import TaskQueue
 from ..tasks.service import TaskService
@@ -68,6 +79,20 @@ class WorkerReport:
         return asdict(self)
 
 
+@dataclass(frozen=True, slots=True)
+class _Dispatch:
+    """Outcome of dispatching one task (applied to the report in one thread)."""
+
+    outcome: str  # a WorkerReport counter name
+    executed: bool = False  # the runtime ran the task (counts towards ``executed``)
+    status: str | None = None
+    attempt: int | None = None
+    error_code: str | None = None
+    error_type: str | None = None
+    level: str = "info"
+    event: str = "worker.task_dispatched"
+
+
 class TaskWorker:
     def __init__(
         self,
@@ -81,6 +106,8 @@ class TaskWorker:
         poll_interval_seconds: float = 1.0,
         batch_size: int = 10,
         recover_on_start: bool = False,
+        concurrency: int = 1,
+        metrics: MetricsRegistry | None = None,
     ) -> None:
         self._queue = queue
         self._tasks = tasks
@@ -90,6 +117,8 @@ class TaskWorker:
         self._log = logger or get_logger("agent_core.worker")
         self._poll_interval = max(0.01, float(poll_interval_seconds))
         self._batch_size = max(1, int(batch_size))
+        self._concurrency = max(1, int(concurrency))
+        self._metrics = metrics
         self._recover_on_start = bool(recover_on_start)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -99,6 +128,7 @@ class TaskWorker:
         self._totals = WorkerReport()
         self._started_at: datetime | None = None
         self._recovered = False
+        self._pool: ThreadPoolExecutor | None = None
 
     # -- lifecycle ----------------------------------------------------------
     @property
@@ -118,13 +148,32 @@ class TaskWorker:
             self._thread.start()
 
     def stop(self, *, timeout: float = 10.0) -> None:
-        """Ask the loop to finish its current cycle and join it."""
+        """Ask the loop to finish its current cycle and join it.
+
+        Tasks already dispatched finish first: a running task is never
+        abandoned half-way by a stop request.
+        """
         self._stop.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
         with self._state_lock:
             self._thread = None
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    @property
+    def concurrency(self) -> int:
+        return self._concurrency
+
+    def _executor(self) -> ThreadPoolExecutor:
+        with self._state_lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(
+                    max_workers=self._concurrency, thread_name_prefix="agent-core-task"
+                )
+            return self._pool
 
     def _loop(self) -> None:
         if self._recover_on_start and not self._recovered:
@@ -180,47 +229,85 @@ class TaskWorker:
                 report.skipped += 1
                 self._log.debug("worker.retry_not_released", task_id=task.id, error_code=exc.code)
 
-        for task in self._queue.runnable(limit=self._batch_size, now=moment):
-            try:
-                result = self._runtime.execute(task.id)
-            except DuplicateExecutionError:
-                report.skipped += 1
-                continue
-            except AgentCoreError as exc:
-                report.errors += 1
-                self._log.warning("worker.execute_failed", task_id=task.id, error_code=exc.code)
-                continue
-            except Exception as exc:
-                report.errors += 1
-                self._log.error(
-                    "worker.execute_error", task_id=task.id, error_type=type(exc).__name__
-                )
-                continue
-            report.executed += 1
-            status = result.task.status
-            if status is TaskStatus.SUCCEEDED:
-                report.succeeded += 1
-            elif status is TaskStatus.FAILED:
-                report.failed += 1
-            elif status is TaskStatus.TIMED_OUT:
-                report.timed_out += 1
-            elif status is TaskStatus.WAITING_APPROVAL:
-                report.waiting_approval += 1
-            elif status is TaskStatus.RETRY_SCHEDULED:
-                report.retry_scheduled += 1
-            self._log.info(
-                "worker.task_dispatched",
-                task_id=task.id,
-                status=status.value,
-                attempt=result.task.attempt,
-            )
+        runnable = self._queue.runnable(limit=self._batch_size, now=moment)
+        if self._concurrency > 1 and len(runnable) > 1:
+            dispatches = list(self._executor().map(self._dispatch, runnable))
+        else:
+            dispatches = [self._dispatch(task) for task in runnable]
+        for task, dispatch in zip(runnable, dispatches, strict=True):
+            setattr(report, dispatch.outcome, getattr(report, dispatch.outcome) + 1)
+            if dispatch.executed:
+                report.executed += 1
+            fields: dict[str, Any] = {"task_id": task.id}
+            if dispatch.status is not None:
+                fields["status"] = dispatch.status
+            if dispatch.attempt is not None:
+                fields["attempt"] = dispatch.attempt
+            if dispatch.error_code is not None:
+                fields["error_code"] = dispatch.error_code
+            if dispatch.error_type is not None:
+                fields["error_type"] = dispatch.error_type
+            if dispatch.level == "error":
+                self._log.error(dispatch.event, **fields)
+            elif dispatch.level == "warning":
+                self._log.warning(dispatch.event, **fields)
+            elif dispatch.level == "debug":
+                self._log.debug(dispatch.event, **fields)
+            else:
+                self._log.info(dispatch.event, **fields)
 
         with self._state_lock:
             self._cycles += 1
             self._last_report = report
             for field_name, value in report.to_dict().items():
                 setattr(self._totals, field_name, getattr(self._totals, field_name) + value)
+        if self._metrics is not None:
+            self._metrics.increment("agent_core_worker_cycles_total")
+            for outcome, value in report.to_dict().items():
+                if value:
+                    self._metrics.increment(
+                        "agent_core_worker_cycle_outcomes_total", value, outcome=outcome
+                    )
         return report
+
+    def _dispatch(self, task: Task) -> _Dispatch:
+        """Execute one task; never raises (every failure becomes an outcome)."""
+        try:
+            result = self._runtime.execute(task.id)
+        except (DuplicateExecutionError, AgentBusyError) as exc:
+            # Lost the race for the task, or its agent is already busy: another
+            # executor owns it (or will pick it up on a later cycle).
+            return _Dispatch(
+                outcome="skipped",
+                error_code=exc.code,
+                level="debug",
+                event="worker.task_skipped",
+            )
+        except AgentCoreError as exc:
+            return _Dispatch(
+                outcome="errors",
+                error_code=exc.code,
+                level="warning",
+                event="worker.execute_failed",
+            )
+        except Exception as exc:
+            return _Dispatch(
+                outcome="errors",
+                error_type=type(exc).__name__,
+                level="error",
+                event="worker.execute_error",
+            )
+        status = result.task.status
+        outcome = {
+            TaskStatus.SUCCEEDED: "succeeded",
+            TaskStatus.FAILED: "failed",
+            TaskStatus.TIMED_OUT: "timed_out",
+            TaskStatus.WAITING_APPROVAL: "waiting_approval",
+            TaskStatus.RETRY_SCHEDULED: "retry_scheduled",
+        }.get(status, "executed")
+        return _Dispatch(
+            outcome=outcome, executed=True, status=status.value, attempt=result.task.attempt
+        )
 
     # -- introspection ------------------------------------------------------
     def status(self) -> dict[str, Any]:
@@ -230,6 +317,8 @@ class TaskWorker:
                 "recover_on_start": self._recover_on_start,
                 "poll_interval_seconds": self._poll_interval,
                 "batch_size": self._batch_size,
+                "concurrency": self._concurrency,
+                "agent_max_concurrent_tasks": self._queue.agent_max_concurrent_tasks,
                 "cycles": self._cycles,
                 "started_at": format_iso(self._started_at),
                 "last_report": self._last_report.to_dict() if self._last_report else None,

@@ -18,6 +18,12 @@ from agent_core.providers.config import (
 )
 from agent_core.providers.mock import MockProvider
 
+# Well-formed but fake credentials: the format check that runs at startup must
+# accept these (it only looks at the shape, never at authenticity).
+FAKE_ANTHROPIC_KEY = "sk-ant-test-only-not-a-real-key-000000"
+FAKE_GEMINI_KEY = "AIzaSyTestOnlyNotARealKey0000000000000000"
+FAKE_GEMINI_AUTH_KEY = "AQ.TestOnlyNotARealAuthKey000000"
+
 
 class TestSettingsModelConfiguration:
     def test_defaults_are_installable_and_backward_compatible(self, tmp_path: Path) -> None:
@@ -110,7 +116,7 @@ class TestProviderConfigFromEnv:
     def test_anthropic_configured_when_api_key_present(self) -> None:
         configs = provider_configs_from_env(
             {
-                "AGENT_CORE_ANTHROPIC_API_KEY": "sk-ant-not-real-key",
+                "AGENT_CORE_ANTHROPIC_API_KEY": FAKE_ANTHROPIC_KEY,
                 "AGENT_CORE_ANTHROPIC_MODELS": "claude-sonnet-5-5,claude-haiku-4-5",
                 "AGENT_CORE_MODEL_PROVIDER": "anthropic",
                 "AGENT_CORE_MODEL": "claude-sonnet-5-5",
@@ -119,24 +125,27 @@ class TestProviderConfigFromEnv:
         assert [c.name for c in configs] == ["anthropic"]
         anthropic = configs[0]
         assert anthropic.kind == "anthropic"
-        assert anthropic.api_key == "sk-ant-not-real-key"
+        assert anthropic.api_key == FAKE_ANTHROPIC_KEY
         assert anthropic.base_url == "https://api.anthropic.com"
         assert anthropic.default_model == "claude-sonnet-5-5"
         assert anthropic.extra["models"] == ["claude-sonnet-5-5", "claude-haiku-4-5"]
         public = anthropic.to_public_dict()
-        assert "sk-ant-not-real-key" not in str(public)
+        assert FAKE_ANTHROPIC_KEY not in str(public)
         assert public["api_key_configured"] is True
 
     def test_anthropic_disabled_flag(self) -> None:
         configs = provider_configs_from_env(
-            {"AGENT_CORE_ANTHROPIC_API_KEY": "sk-ant-x", "AGENT_CORE_ANTHROPIC_ENABLED": "false"}
+            {
+                "AGENT_CORE_ANTHROPIC_API_KEY": FAKE_ANTHROPIC_KEY,
+                "AGENT_CORE_ANTHROPIC_ENABLED": "false",
+            }
         )
         assert configs[0].enabled is False
 
     def test_mock_and_anthropic_can_coexist(self) -> None:
         configs = provider_configs_from_env(
             {
-                "AGENT_CORE_ANTHROPIC_API_KEY": "sk-ant-x",
+                "AGENT_CORE_ANTHROPIC_API_KEY": FAKE_ANTHROPIC_KEY,
                 "AGENT_CORE_MOCK_PROVIDERS": "mock, mock2",
             }
         )
@@ -145,7 +154,7 @@ class TestProviderConfigFromEnv:
     def test_custom_anthropic_base_url(self) -> None:
         configs = provider_configs_from_env(
             {
-                "AGENT_CORE_ANTHROPIC_API_KEY": "k",
+                "AGENT_CORE_ANTHROPIC_API_KEY": FAKE_ANTHROPIC_KEY,
                 "AGENT_CORE_ANTHROPIC_BASE_URL": "https://proxy.internal.example",
             }
         )
@@ -160,7 +169,10 @@ class TestProviderConfigFromEnv:
     def test_invalid_base_url_raises_config_error(self) -> None:
         with pytest.raises(ConfigError):
             provider_configs_from_env(
-                {"AGENT_CORE_ANTHROPIC_API_KEY": "k", "AGENT_CORE_ANTHROPIC_BASE_URL": "not-a-url"}
+                {
+                    "AGENT_CORE_ANTHROPIC_API_KEY": FAKE_ANTHROPIC_KEY,
+                    "AGENT_CORE_ANTHROPIC_BASE_URL": "not-a-url",
+                }
             )
 
     def test_validate_provider_config_rejects_unknown_kind(self) -> None:
@@ -174,7 +186,7 @@ class TestProviderConfigFromEnv:
             ProviderConfig(
                 name="anthropic",
                 kind="anthropic",
-                api_key="k",
+                api_key=FAKE_ANTHROPIC_KEY,
                 base_url="https://api.anthropic.com",
                 extra={"models": ["claude-sonnet-5-5", "claude-custom-1"]},
             )
@@ -228,14 +240,14 @@ class TestContainerProviderWiring:
         )
         c = build_container(
             settings,
-            env={"AGENT_CORE_ANTHROPIC_API_KEY": "sk-ant-test-key-not-real"},
+            env={"AGENT_CORE_ANTHROPIC_API_KEY": FAKE_ANTHROPIC_KEY},
         )
         try:
             assert c.providers is not None
             assert c.providers.names() == ["anthropic"]
             assert c.providers.get("anthropic").kind == "anthropic"
             public = c.providers.config("anthropic").to_public_dict()
-            assert "sk-ant-test-key-not-real" not in str(public)
+            assert FAKE_ANTHROPIC_KEY not in str(public)
         finally:
             c.close()
 
@@ -265,17 +277,17 @@ class TestContainerProviderWiring:
         )
         c = build_container(
             settings,
-            env={"AGENT_CORE_ANTHROPIC_API_KEY": "sk-ant-env-secret-value"},
+            env={"AGENT_CORE_ANTHROPIC_API_KEY": FAKE_ANTHROPIC_KEY},
         )
         try:
             assert c.model_context_builder is not None
             redacted = c.model_context_builder.redactor.redact_text(
-                "tokens: my-secret-api-token-value my-secret-operator-key-value "
-                "sk-ant-env-secret-value"
+                f"tokens: my-secret-api-token-value my-secret-operator-key-value "
+                f"{FAKE_ANTHROPIC_KEY}"
             )
             assert "my-secret-api-token-value" not in redacted
             assert "my-secret-operator-key-value" not in redacted
-            assert "sk-ant-env-secret-value" not in redacted
+            assert FAKE_ANTHROPIC_KEY not in redacted
         finally:
             c.close()
 
@@ -284,7 +296,7 @@ class TestGeminiProviderConfigFromEnv:
     def test_gemini_configured_when_gemini_api_key_present(self) -> None:
         configs = provider_configs_from_env(
             {
-                "GEMINI_API_KEY": "not-a-real-gemini-key-000000",
+                "GEMINI_API_KEY": FAKE_GEMINI_KEY,
                 "AGENT_CORE_GEMINI_MODELS": "gemini-4-hydrogen,gemini-3.5-flash-lite",
                 "AGENT_CORE_MODEL_PROVIDER": "gemini",
                 "AGENT_CORE_MODEL": "gemini-4-hydrogen",
@@ -293,40 +305,38 @@ class TestGeminiProviderConfigFromEnv:
         assert [c.name for c in configs] == ["gemini"]
         gemini = configs[0]
         assert gemini.kind == "gemini"
-        assert gemini.api_key == "not-a-real-gemini-key-000000"
+        assert gemini.api_key == FAKE_GEMINI_KEY
         assert gemini.base_url == "https://generativelanguage.googleapis.com"
         assert gemini.default_model == "gemini-4-hydrogen"
         assert gemini.extra["models"] == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
         public = gemini.to_public_dict()
-        assert "not-a-real-gemini-key-000000" not in str(public)
+        assert FAKE_GEMINI_KEY not in str(public)
         assert public["api_key_configured"] is True
 
     def test_agent_core_prefixed_gemini_key_is_also_accepted(self) -> None:
-        configs = provider_configs_from_env(
-            {"AGENT_CORE_GEMINI_API_KEY": "not-a-real-gemini-key-111111"}
-        )
+        configs = provider_configs_from_env({"AGENT_CORE_GEMINI_API_KEY": FAKE_GEMINI_AUTH_KEY})
         assert [c.name for c in configs] == ["gemini"]
         assert configs[0].kind == "gemini"
 
     def test_gemini_api_key_takes_precedence_over_prefixed_alias(self) -> None:
         configs = provider_configs_from_env(
             {
-                "GEMINI_API_KEY": "primary-key-value-000000",
-                "AGENT_CORE_GEMINI_API_KEY": "alias-key-value-111111",
+                "GEMINI_API_KEY": FAKE_GEMINI_KEY,
+                "AGENT_CORE_GEMINI_API_KEY": FAKE_GEMINI_AUTH_KEY,
             }
         )
-        assert configs[0].api_key == "primary-key-value-000000"
+        assert configs[0].api_key == FAKE_GEMINI_KEY
 
     def test_gemini_disabled_flag(self) -> None:
         configs = provider_configs_from_env(
-            {"GEMINI_API_KEY": "x", "AGENT_CORE_GEMINI_ENABLED": "false"}
+            {"GEMINI_API_KEY": FAKE_GEMINI_KEY, "AGENT_CORE_GEMINI_ENABLED": "false"}
         )
         assert configs[0].enabled is False
 
     def test_gemini_custom_base_url(self) -> None:
         configs = provider_configs_from_env(
             {
-                "GEMINI_API_KEY": "x",
+                "GEMINI_API_KEY": FAKE_GEMINI_KEY,
                 "AGENT_CORE_GEMINI_BASE_URL": "https://proxy.internal.example",
             }
         )
@@ -334,23 +344,23 @@ class TestGeminiProviderConfigFromEnv:
 
     def test_gemini_thinking_level_env_is_validated(self) -> None:
         configs = provider_configs_from_env(
-            {"GEMINI_API_KEY": "x", "AGENT_CORE_GEMINI_THINKING_LEVEL": "LOW"}
+            {"GEMINI_API_KEY": FAKE_GEMINI_KEY, "AGENT_CORE_GEMINI_THINKING_LEVEL": "LOW"}
         )
         assert configs[0].extra["thinking_level"] == "low"
         with pytest.raises(ConfigError):
             provider_configs_from_env(
-                {"GEMINI_API_KEY": "x", "AGENT_CORE_GEMINI_THINKING_LEVEL": "extreme"}
+                {"GEMINI_API_KEY": FAKE_GEMINI_KEY, "AGENT_CORE_GEMINI_THINKING_LEVEL": "extreme"}
             )
 
     def test_invalid_gemini_base_url_raises_config_error(self) -> None:
         with pytest.raises(ConfigError):
             provider_configs_from_env(
-                {"GEMINI_API_KEY": "x", "AGENT_CORE_GEMINI_BASE_URL": "not-a-url"}
+                {"GEMINI_API_KEY": FAKE_GEMINI_KEY, "AGENT_CORE_GEMINI_BASE_URL": "not-a-url"}
             )
 
     def test_mock_and_gemini_can_coexist(self) -> None:
         configs = provider_configs_from_env(
-            {"GEMINI_API_KEY": "x", "AGENT_CORE_MOCK_PROVIDERS": "mock, mock2"}
+            {"GEMINI_API_KEY": FAKE_GEMINI_KEY, "AGENT_CORE_MOCK_PROVIDERS": "mock, mock2"}
         )
         assert [c.name for c in configs] == ["gemini", "mock", "mock2"]
 
@@ -366,7 +376,7 @@ class TestGeminiProviderConfigFromEnv:
             ProviderConfig(
                 name="gemini",
                 kind="gemini",
-                api_key="k",
+                api_key=FAKE_GEMINI_KEY,
                 base_url="https://generativelanguage.googleapis.com",
                 extra={
                     "models": ["gemini-4-hydrogen", "custom-gemini-model"],
@@ -396,7 +406,7 @@ class TestGeminiProviderConfigFromEnv:
             model_provider="gemini",
             model="gemini-4-hydrogen",
         )
-        secret = "not-a-real-gemini-key-222222"
+        secret = FAKE_GEMINI_KEY
         c = build_container(settings, env={"GEMINI_API_KEY": secret})
         try:
             assert c.providers is not None
@@ -514,7 +524,12 @@ class TestPhase3Settings:
             "enabled": False,
             "poll_interval_seconds": 1.0,
             "batch_size": 10,
+            "concurrency": 1,
         }
+        assert public["env"] == "development"
+        assert public["api"] == {"rate_limit_per_minute": 0, "request_id_header": "X-Request-Id"}
+        assert public["diagnostics"] == {"stuck_task_seconds": 900}
+        assert public["coordination"] == {"agent_max_concurrent_tasks": 1}
         assert public["memory"] == {
             "max_records_per_agent": 500,
             "max_tokens": 1024,

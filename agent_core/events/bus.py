@@ -60,6 +60,7 @@ class EventBus:
         event_types: Collection[str] | None = None,
         after_id: int | None = None,
         limit: int = 1000,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         records = self._repo.list(
             aggregate_id=aggregate_id,
@@ -68,5 +69,6 @@ class EventBus:
             event_types=event_types,
             after_id=after_id,
             limit=limit,
+            offset=offset,
         )
         return [r.to_dict() for r in records]

@@ -7,9 +7,9 @@ SQLite persistence, structured events/tracing, a versioned HTTP API, and a
 provider-agnostic model layer where **every model-generated tool call is only a
 proposal** that must pass the existing permission and approval gate.
 
-**Status: Phase 2 implemented.** Phase 1 built the agent control plane
-(lifecycle, permissions, approvals, runtime, API). Phase 2 adds the model
-router and AI provider integration on top of it:
+**Status: Phase 2 implemented; Phase 3 Increments 1–5 implemented.** Phase 1
+built the agent control plane (lifecycle, permissions, approvals, runtime,
+API). Phase 2 adds the model router and AI provider integration on top of it:
 
 - **Providers**: a `ModelProvider` interface, a deterministic offline `mock`
   provider, a real **Anthropic** provider (Messages API over stdlib HTTP, no
@@ -59,7 +59,21 @@ granted and is reported as disabled by the API), output validation against
 each tool's declared `output_schema`, an extension host with an explicit
 allowlist, capability declarations and every extension tool forced sensitive,
 and an operator-only audit trail (`GET /v1/audit`) with category filter and
-cursor over the append-only event log.
+cursor over the append-only event log. Increment 4 adds **observability, API
+hardening and configuration**: in-process metrics with Prometheus exposition
+plus persisted statistics computed from the database, `GET /v1/diagnostics`
+(stuck tasks, provider health, recent errors), `limit`/`offset` paging on
+every list endpoint, validated `X-Request-Id` on every response and log
+record, an optional per-client rate limiter, `GET /v1/openapi.json` generated
+from the route table, `AGENT_CORE_ENV` profiles (production refuses to start
+insecurely and never registers the implicit mock provider), provider key
+format validation, and redaction by field name *and* credential-shaped value.
+Increment 5 completes the **agent lifecycle and multi-agent coordination**:
+agent health and lifecycle views, guarded initialization, operator-only
+idempotent shutdown that cancels the agent's tasks and approvals, one task at
+a time per agent enforced inside the atomic claim (`409 agent_busy`), a worker
+thread pool so different agents run concurrently, and recovery of agents left
+`busy` by a crash.
 
 Out of scope (deliberately not implemented): autonomous multi-agent
 orchestration, autonomous planning loops, browsers, shell/terminal access,
@@ -92,8 +106,11 @@ curl -s -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" http://127.0.0.1:8430/v
 With `AGENT_CORE_API_TOKEN` set, every non-public route requires
 `Authorization: Bearer <token>`. Without a token the server refuses to bind
 any non-loopback address. `AGENT_CORE_OPERATOR_KEY` (sent as `X-Operator-Key`)
-is required for permission changes, model-config changes and approval
-decisions — setting it is optional; it is **disabled** when unset.
+is required for permission changes, model-config changes, agent shutdown and
+approval decisions — setting it is optional; it is **disabled** when unset.
+`AGENT_CORE_ENV=production` makes both mandatory, refuses `DEBUG` logging and
+never registers the implicit mock provider. Every response carries an
+`X-Request-Id` (yours when it is well formed, otherwise generated).
 
 Try a model task against the offline mock provider:
 
@@ -134,7 +151,8 @@ Copy `.env.example` for the full set of environment variables.
 
 ```
 agent_core/
-  agents/          agent definitions and lifecycle (register, get, configure, transition, grant)
+  agents/          agent definitions and lifecycle (register, get, configure, transition, grant),
+                   guarded initialize / shutdown / health / lifecycle stream (lifecycle.py)
   tasks/           task creation, plan/model-task validation, transitions, history, approvals, proposals,
                    attempts/retries, step checkpoints (steps.py), queue view (queue.py)
   sessions/        session lifecycle bound to an agent (with expiry deadlines) + persisted transcript
@@ -149,8 +167,11 @@ agent_core/
                    SQLite memory store (memory_store.py)
   runtime/         executor (tool plans) + model task runner (proposal-gated model execution)
                    + background task worker (worker.py)
-  observability/   structured JSON logging, trace contexts and spans
-  api/             versioned /v1 HTTP API (stdlib ThreadingHTTPServer) + CLI
+  observability/   structured JSON logging with redaction, request ids, trace contexts and spans,
+                   in-process metrics + Prometheus exposition, persisted statistics, rate limiter,
+                   diagnostics
+  api/             versioned /v1 HTTP API (stdlib ThreadingHTTPServer), paging, declarative route
+                   table + OpenAPI, CLI
   lifecycle/       explicit state machines for agents, sessions, tasks
   bootstrap.py     composition root (dependency injection)
   config.py        typed env configuration with safe defaults and validation
@@ -159,9 +180,9 @@ tests/
   unit/            fast tests (no sockets, no network; mocked HTTP for providers)
   integration/     real-socket HTTP tests, restart recovery, optional live-provider tests
                    (real_gemini/ is opt-in Group 2, skipped without key + explicit flag)
-docs/              ARCHITECTURE, API, LIFECYCLE, SECURITY, DEVELOPMENT, LIMITATIONS,
-                   PROVIDERS, GEMINI, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE, TROUBLESHOOTING,
-                   MANAGEMENT_CORE_AUDIT, MANAGEMENT_CORE_ROADMAP
+docs/              ARCHITECTURE, API, LIFECYCLE, TASKS, MEMORY, OBSERVABILITY, SECURITY, DEVELOPMENT,
+                   LIMITATIONS, PROVIDERS, GEMINI, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE,
+                   TROUBLESHOOTING, MANAGEMENT_CORE_AUDIT, MANAGEMENT_CORE_ROADMAP
 .github/workflows/ ci.yml (lint, typecheck, unit, integration, vertical slice, security),
                    real-gemini.yml (manual-only opt-in real Gemini tests)
 ```
@@ -214,6 +235,24 @@ curl -s -X POST http://127.0.0.1:8430/v1/tasks \
 See [`docs/MEMORY.md`](docs/MEMORY.md) for scopes, permissions, conflict
 policies, retrieval, expiry, retention and the memory tools.
 
+Inspect an agent and the instance itself:
+
+```sh
+# health and lifecycle of one agent (status, task counts, stuck tasks, tools)
+curl -s http://127.0.0.1:8430/v1/agents/agt_.../health \
+  -H "Authorization: Bearer $AGENT_CORE_API_TOKEN"
+# instance diagnostics, JSON metrics and Prometheus exposition
+curl -s http://127.0.0.1:8430/v1/diagnostics -H "Authorization: Bearer $AGENT_CORE_API_TOKEN"
+curl -s http://127.0.0.1:8430/v1/metrics/prometheus -H "Authorization: Bearer $AGENT_CORE_API_TOKEN"
+# stop an agent: cancels its tasks and pending approvals, then suspends it
+curl -s -X POST http://127.0.0.1:8430/v1/agents/agt_.../shutdown \
+  -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" -H "X-Operator-Key: $AGENT_CORE_OPERATOR_KEY" \
+  -H 'Content-Type: application/json' -d '{"mode": "suspend", "reason": "maintenance"}'
+```
+
+See [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) for the signals and
+[`docs/TASKS.md`](docs/TASKS.md) for dispatch, concurrency and recovery.
+
 Take a tool out of service, or read the audit trail (both need the operator key):
 
 ```sh
@@ -232,8 +271,10 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | module boundaries, dependency injection, data flow, provider layer |
 | [`docs/API.md`](docs/API.md) | HTTP API reference (including `/v1/providers`, `/v1/models`, `/v1/models/route`, messages) |
-| [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md) | state machines and transition rules |
+| [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md) | state machines and transition rules, agent initialize/shutdown/health, per-agent concurrency |
+| [`docs/TASKS.md`](docs/TASKS.md) | task creation, dispatch, per-agent concurrency, retries, approvals, recovery |
 | [`docs/MEMORY.md`](docs/MEMORY.md) | memory records: scopes, permissions, conflict policies, retrieval, expiry, retention, tools |
+| [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | request ids, logs and redaction, metrics and Prometheus, diagnostics, rate limiting, traces, audit |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | security model, trust boundaries, proposal gating, secret handling |
 | [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | known limitations and missing functionality (implemented vs planned) |
 | [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | local setup, tests, CI, conventions |

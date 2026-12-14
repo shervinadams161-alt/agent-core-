@@ -27,6 +27,9 @@ class Request:
     headers: dict[str, str] = field(default_factory=dict)
     body: bytes = b""
     params: dict[str, str] = field(default_factory=dict)
+    #: Socket peer address when the request arrived over HTTP; ``None`` for
+    #: in-process calls (``ApiServer.handle`` from tests or embedders).
+    client: str | None = None
 
     def json(self) -> dict[str, Any]:
         if not self.body:
@@ -76,7 +79,12 @@ class Router:
             _Route(method=method.upper(), pattern=pattern, handler=handler, name=name or path)
         )
 
-    def route(self, method: str, path: str) -> tuple[Handler, dict[str, str]] | None:
+    def resolve(self, method: str, path: str) -> tuple[Handler, dict[str, str], str] | None:
+        """Match a request; returns ``(handler, path params, route template)``.
+
+        The route template (``/v1/agents/{agent_id}``) is the bounded label
+        metrics are recorded under — never the concrete path.
+        """
         parts = urlsplit(path)
         clean_path = parts.path.rstrip("/") or "/"
         matched_path = False
@@ -86,10 +94,14 @@ class Router:
                 continue
             matched_path = True
             if route.method == method.upper():
-                return route.handler, match.groupdict()
+                return route.handler, match.groupdict(), route.name
         if matched_path:
             raise _MethodNotAllowed(path)
         return None
+
+    def route(self, method: str, path: str) -> tuple[Handler, dict[str, str]] | None:
+        matched = self.resolve(method, path)
+        return None if matched is None else (matched[0], matched[1])
 
     def routes(self) -> list[tuple[str, str]]:
         return [(r.method, r.name) for r in self._routes]

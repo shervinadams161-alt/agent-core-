@@ -185,8 +185,11 @@ class SessionService:
             )
         return session
 
-    def list(self, *, agent_id: str | None = None) -> list[Session]:
-        return self._uow.sessions.list(agent_id=agent_id)
+    def list(
+        self, *, agent_id: str | None = None, limit: int | None = None, offset: int = 0
+    ) -> list[Session]:
+        """Sessions in creation order (oldest first), paged when asked."""
+        return self._uow.sessions.list(agent_id=agent_id, limit=limit, offset=offset)
 
     def touch(self, session_id: str) -> Session:
         """Record activity in a session (does not change its status)."""

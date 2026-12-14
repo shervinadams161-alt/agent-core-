@@ -8,6 +8,18 @@ Security properties
 * Errors are JSON ``{"error": {"code", "message", "details"?}}`` with no
   stack traces, file paths, or credentials; unexpected exceptions are logged
   server-side and returned as ``internal_error``.
+
+Request identity and limits
+---------------------------
+* Every request gets a request id: a well-formed ``X-Request-Id`` from the
+  caller, otherwise a generated ``req_…``.  It is bound to the request
+  context (so every log record carries it) and echoed as ``X-Request-Id``.
+* When ``AGENT_CORE_API_RATE_LIMIT_PER_MINUTE`` is set, requests are counted
+  per socket peer address in a fixed one-minute window.  Every response
+  carries ``X-RateLimit-Limit`` / ``-Remaining`` / ``-Reset``; exceeding the
+  limit is ``429`` with ``Retry-After``.
+* Requests are counted and timed in the in-process metrics registry, labelled
+  by method, route template and status.
 """
 
 from __future__ import annotations
@@ -15,12 +27,20 @@ from __future__ import annotations
 import hmac
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from .. import __version__
 from ..errors import AgentCoreError, AuthenticationError, ValidationError
+from ..observability.context import (
+    REQUEST_ID_HEADER,
+    bind_request_id,
+    new_request_id,
+    reset_request_id,
+    validate_request_id,
+)
 from .router import Request, Response, Router, _MethodNotAllowed, parse_query
 from .routes import PUBLIC_PATHS, build_router
 
@@ -35,6 +55,8 @@ class ApiServer:
         self.container = container
         self.router: Router = build_router(container)
         settings = container.settings
+        self.rate_limiter = container.rate_limiter
+        self.metrics = container.metrics
         self._httpd = ThreadingHTTPServer(
             (settings.api_host, settings.api_port), self._make_handler()
         )
@@ -70,7 +92,79 @@ class ApiServer:
 
     # -- request handling ---------------------------------------------------
     def handle(self, request: Request) -> Response:
-        """Dispatch a parsed request. Exposed for tests without a socket."""
+        """Dispatch a parsed request. Exposed for tests without a socket.
+
+        Around the dispatch: the request id is bound to the context and echoed,
+        the rate limiter is consulted, and the call is counted and timed.
+        """
+        started = time.perf_counter()
+        request_id = new_request_id()
+        rejected: ValidationError | None = None
+        supplied = request.header(REQUEST_ID_HEADER.lower())
+        if supplied is not None:
+            try:
+                request_id = validate_request_id(supplied)
+            except ValidationError as exc:
+                rejected = exc  # answered with a generated id, never the bad one
+        token = bind_request_id(request_id)
+        try:
+            # The limiter runs before anything else: a request over the limit
+            # is rejected without being authenticated, routed or handled.
+            decision = (
+                self.rate_limiter.check(request.client or "in-process")
+                if self.rate_limiter is not None
+                else None
+            )
+            if decision is not None and not decision.allowed:
+                route = "rate_limited"
+                response = _error(
+                    429,
+                    "rate_limited",
+                    "rate limit exceeded; retry after the window resets",
+                    {
+                        "limit_per_minute": decision.limit,
+                        "retry_after_seconds": decision.reset_seconds,
+                    },
+                )
+                if self.metrics is not None:
+                    self.metrics.increment("agent_core_api_rate_limited_total")
+            elif rejected is not None:
+                route = "bad_request"
+                response = _error(
+                    rejected.http_status, rejected.code, rejected.message, rejected.details or None
+                )
+            else:
+                response, route = self._dispatch(request)
+        finally:
+            reset_request_id(token)
+        headers = dict(response.headers)
+        headers[REQUEST_ID_HEADER] = request_id
+        if decision is not None:
+            headers.update(decision.headers())
+            if not decision.allowed:
+                headers["Retry-After"] = str(decision.reset_seconds)
+        response = Response(status=response.status, body=response.body, headers=headers)
+        if self.metrics is not None:
+            method = request.method.upper()
+            self.metrics.increment(
+                "agent_core_api_requests_total", method=method, route=route, status=response.status
+            )
+            self.metrics.observe(
+                "agent_core_api_request_duration_seconds",
+                time.perf_counter() - started,
+                method=method,
+                route=route,
+            )
+        return response
+
+    def _dispatch(self, request: Request) -> tuple[Response, str]:
+        """Authenticate, route and run one request; returns ``(response, route)``.
+
+        The second value is the route template the request was matched to (the
+        bounded label metrics are recorded under), or ``unmatched`` /
+        ``method_not_allowed`` when no handler ran.
+        """
+        route = "unmatched"
         try:
             path = urlsplit(request.path).path.rstrip("/") or "/"
             if not request.query:
@@ -78,23 +172,29 @@ class ApiServer:
                 # leave the query string in the path; parse it like the
                 # socket handler does.
                 request.query = parse_query(request.path)
-            if self.container.settings.api_token and path not in PUBLIC_PATHS:
-                self._require_bearer(request)
             try:
-                matched = self.router.route(request.method, request.path)
+                matched = self.router.resolve(request.method, request.path)
             except _MethodNotAllowed:
-                return _error(
-                    405, "method_not_allowed", f"method {request.method} not allowed for {path}"
+                return (
+                    _error(
+                        405, "method_not_allowed", f"method {request.method} not allowed for {path}"
+                    ),
+                    "method_not_allowed",
                 )
             if matched is None:
-                return _error(404, "not_found", f"no route for {request.method} {path}")
-            handler, params = matched
+                return (
+                    _error(404, "not_found", f"no route for {request.method} {path}"),
+                    "unmatched",
+                )
+            handler, params, route = matched
+            if self.container.settings.api_token and path not in PUBLIC_PATHS:
+                self._require_bearer(request)
             request.params = params
-            return handler(request)
+            return handler(request), route
         except AuthenticationError as exc:
-            return _error(exc.http_status, exc.code, exc.message, exc.details)
+            return _error(exc.http_status, exc.code, exc.message, exc.details), route
         except AgentCoreError as exc:
-            return _error(exc.http_status, exc.code, exc.message, exc.details or None)
+            return _error(exc.http_status, exc.code, exc.message, exc.details or None), route
         except Exception as exc:
             self.container.logger.error(
                 "api.unhandled_error",
@@ -102,7 +202,7 @@ class ApiServer:
                 method=request.method,
                 error_type=type(exc).__name__,
             )
-            return _error(500, "internal_error", "an unexpected error occurred")
+            return _error(500, "internal_error", "an unexpected error occurred"), route
 
     def _require_bearer(self, request: Request) -> None:
         header = request.header("authorization") or ""
@@ -159,6 +259,7 @@ class ApiServer:
                     query=parse_query(self.path),
                     headers=headers,
                     body=body,
+                    client=str(self.client_address[0]) if self.client_address else None,
                 )
                 response = server.handle(request)
                 self._send(response)

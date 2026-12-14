@@ -8,8 +8,9 @@ from typing import Any
 
 import pytest
 
+from agent_core.api.openapi import endpoint_inventory
 from agent_core.api.router import Request
-from agent_core.api.routes import _ENDPOINT_INVENTORY, build_router
+from agent_core.api.routes import build_router
 from agent_core.api.server import ApiServer, create_server
 from agent_core.bootstrap import Container
 from agent_core.memory.permissions import MemoryActor
@@ -433,10 +434,11 @@ class TestInventory:
             for method, path in build_router(container).routes()
             if path not in ("/", "/v1/docs")
         }
-        documented = {(method, path) for method, path, _ in _ENDPOINT_INVENTORY}
+        inventory = endpoint_inventory()
+        documented = {(method, path) for method, path, _ in inventory}
         assert registered == documented
-        assert all(description for _, _, description in _ENDPOINT_INVENTORY)
-        assert len(documented) == len(_ENDPOINT_INVENTORY)
+        assert all(description for _, _, description in inventory)
+        assert len(documented) == len(inventory)
 
     def test_writes_are_persisted_with_their_source(
         self, server: ApiServer, container: Container

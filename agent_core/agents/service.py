@@ -30,6 +30,7 @@ from ..lifecycle.machines import agent_machine
 from ..models import Agent, AgentStatus
 from ..persistence.repositories import UnitOfWork
 from ..tools.registry import ToolRegistry
+from .events import emit_agent_status_changed
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$")
@@ -114,6 +115,10 @@ class AgentService:
                 f"cannot grant disabled tool(s): {', '.join(disabled)}",
                 details={"tools": disabled},
             )
+
+    def validate_tool_grants(self, allowed_tools: frozenset[str]) -> None:
+        """Public form of :meth:`_validate_tool_grants` (used by initialization)."""
+        self._validate_tool_grants(allowed_tools)
 
     # -- commands -----------------------------------------------------------
     def register(self, request: RegisterAgentRequest, *, trace_id: str | None = None) -> Agent:
@@ -200,20 +205,15 @@ class AgentService:
                     "current_status": current.status.value,
                 },
             )
-        self._events.emit(
-            Event(
-                event_type=EventType.AGENT_STATUS_CHANGED,
-                aggregate_type="agent",
-                aggregate_id=updated.id,
-                payload={
-                    "from": agent.status.value,
-                    "to": target.value,
-                    "reason": reason,
-                    "actor": actor,
-                },
-                trace_id=trace_id,
-                occurred_at=now,
-            )
+        emit_agent_status_changed(
+            self._events,
+            agent_id=updated.id,
+            previous=agent.status,
+            target=target,
+            reason=reason,
+            actor=actor,
+            trace_id=trace_id,
+            occurred_at=now,
         )
         return updated
 
@@ -240,7 +240,9 @@ class AgentService:
         updated = agent.with_permissions(frozenset(allowed_tools), at=now)
         if max_tool_calls_per_task is not None:
             updated = replace(updated, max_tool_calls_per_task=max_tool_calls_per_task)
-        self._uow.agents.update(updated)
+        # Configuration only: the status read above is never written back, so a
+        # concurrent lifecycle change (busy, suspended) cannot be clobbered.
+        self._uow.agents.update_config(updated)
         self._events.emit(
             Event(
                 event_type=EventType.AGENT_PERMISSIONS_CHANGED,
@@ -295,7 +297,7 @@ class AgentService:
             )
         now = self._clock.now()
         updated = replace(agent, updated_at=now, **changes)
-        self._uow.agents.update(updated)
+        self._uow.agents.update_config(updated)
         self._events.emit(
             Event(
                 event_type=EventType.AGENT_MODEL_CONFIG_CHANGED,
@@ -320,8 +322,9 @@ class AgentService:
             raise NotFoundError(f"agent not found: {agent_id}", details={"agent_id": agent_id})
         return agent
 
-    def list(self) -> list[Agent]:
-        return self._uow.agents.list()
+    def list(self, *, limit: int | None = None, offset: int = 0) -> list[Agent]:
+        """Agents in creation order (oldest first), paged when asked."""
+        return self._uow.agents.list(limit=limit, offset=offset)
 
     def configuration(self, agent_id: str) -> dict[str, Any]:
         """Retrieve an agent's effective configuration including tool schemas."""

@@ -20,6 +20,7 @@ from ..errors import ConflictError
 from ..memory.store import MemoryList, MemoryStore
 from ..models import MemoryRecord, MemoryScope, MemoryStatus
 from .database import SqliteDatabase
+from .repositories import timestamp_order_sql
 
 _COLUMNS: tuple[str, ...] = (
     "id",
@@ -157,7 +158,7 @@ class SqliteMemoryStore:
                 " AND (agent_id = ? OR scope = 'shared')" if include_shared else " AND agent_id = ?"
             )
             params.append(agent_id)
-        sql += " ORDER BY created_at, id"
+        sql += f" ORDER BY {timestamp_order_sql('created_at')}, id"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))

@@ -28,6 +28,73 @@ States: `registered`, `ready`, `busy`, `suspended`, `failed`, `archived`.
 | `failed` | `ready`, `archived` | `ready` is an explicit operator recovery |
 | `archived` | — | terminal: no permission changes, no sessions, no tasks |
 
+### Agent lifecycle service (Phase 3 Increment 5)
+
+`agents/lifecycle.py` (`AgentLifecycleService`) is the door to the agent
+lifecycle. It composes the existing services — it adds no new state machine,
+only guarded sequences with their own events.
+
+**Initialize** (`POST /v1/agents/{id}/initialize`) — `registered → ready`:
+
+1. every granted tool must exist in the registry and be enabled
+   (`ToolNotRegisteredError` / `ToolDisabledError`, nothing changes);
+2. the tool budget is reported;
+3. a `preferred_provider` that is not registered is a `warning`, not a
+   failure (the router default applies);
+4. `agent.initialized`, then the `registered → ready` transition
+   (`agent.ready`).
+
+An agent that is not `registered` → `InvalidTransitionError`.
+
+**Shutdown** (`POST /v1/agents/{id}/shutdown`, operator key) — `mode` is
+`suspend` (default) or `archive`:
+
+1. `agent.shutdown_requested`;
+2. every non-terminal task of the agent is cancelled — including its pending
+   approvals. A task that is already running is cancelled cooperatively: it
+   stops at the next step boundary and is not preempted. A task that became
+   terminal between the listing and the cancel is left alone;
+3. the agent moves to `suspended` (or `archived`; a `failed` agent goes
+   straight to `archived`; a `suspended` agent asked to `archive` really
+   archives);
+4. `agent.shutdown_completed`.
+
+Shutdown is **idempotent**: on a suspended, archived or failed agent it
+returns `already_shut_down = true`, cancels nothing and emits no event.
+
+**Health** (`GET /v1/agents/{id}/health`) is a read-only projection:
+`ok`, `degraded` (`agent_failed`, `stuck_tasks:<n>`) or `inactive`
+(`registered` / `suspended` / `archived`).
+
+**Lifecycle stream** (`GET /v1/agents/{id}/lifecycle`) lists only the
+lifecycle events, in order, each with its phase: `created`, `initialized`,
+`ready`, `degraded`, `failed`, `shutdown_requested`, `suspended`, `archived`,
+`shutdown_completed`. `agent.degraded` is emitted when a task of the agent
+fails during execution (it carries the task id and error code).
+
+### One agent, one task at a time (Phase 3 Increment 5)
+
+`AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` (default `1`) bounds how many tasks an
+agent may run at once. The limit is enforced **inside the atomic claim**: the
+`queued → running` update only succeeds while the agent has fewer running
+tasks than the limit, so it holds across threads and processes that share the
+database. A claim that loses gets `AgentBusyError` (HTTP 409, `agent_busy`)
+and the task stays `queued` — nothing about it is modified. The same guard
+applies to `waiting_approval → running` on resume.
+
+Different agents are independent; the worker may run tasks of several agents
+concurrently (`AGENT_CORE_WORKER_CONCURRENCY`). A task the queue offered but
+whose claim lost a race is counted as `skipped` in the worker report, never as
+an error.
+
+### Orphaned agents
+
+An agent left `busy` with no running task (a crash between the agent and task
+writes, or a lost claim) is released to `ready` by
+`TaskService.recover_orphaned_agents()`, which runs as part of task recovery
+(`POST /v1/tasks/recover`, dedicated worker start). An agent that still has a
+running task is never touched.
+
 ## Session
 
 States: `created`, `active`, `idle`, `closed`, `failed`.
@@ -103,6 +170,11 @@ created ▶ queued ▶ running ▶ waiting_approval ──approved+resume──�
   same pending approval instead of requesting a second one.
 - In-process, each task id has a lock so two threads cannot interleave steps.
 - Resuming a task that is not `waiting_approval` → `duplicate_execution`.
+- The claim also enforces the per-agent concurrency limit: an agent already
+  running `agent_max_concurrent_tasks` tasks refuses the next claim with
+  `agent_busy` (see above). The repository method takes the limit as an
+  optional argument, so the guard lives in the same statement as the claim
+  rather than in a check that could race.
 
 ### Failure handling
 
@@ -153,7 +225,8 @@ state is left alone).
   recovered by the dedicated worker on start: the open attempt is closed as
   `interrupted`, unfinished steps are reset, the agent is released from
   `busy`, and the task is either scheduled for retry (attempts left) or failed
-  with `error.code = interrupted`.
+  with `error.code = interrupted`. Agents left `busy` without a running task
+  are released at the same time.
 
 ### Memory record lifecycle (Phase 3)
 

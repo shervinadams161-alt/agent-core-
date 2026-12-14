@@ -277,7 +277,7 @@ New suites: `test_tool_risk.py`, `test_tool_governance.py`,
 `test_migration_v5.py`, and the extension settings in
 `test_configuration.py`.
 
-## Increment 4 — Observability, API hardening, configuration (`planned`)
+## Increment 4 — Observability, API hardening, configuration (`done` — 2026-12-14)
 
 Closes I, J and K.
 
@@ -298,7 +298,76 @@ Tests: metrics aggregation, diagnostics content, pagination, request id,
 rate limiting, OpenAPI/route parity, profile rules, key validation, log
 redaction.
 
-## Increment 5 — Agent lifecycle completion (`planned`)
+### Delivered (what the code actually does)
+
+* `observability/metrics.py` (`MetricsRegistry`): counters, gauges and
+  histograms with JSON (`snapshot`) and Prometheus text exposition
+  (`render_prometheus`, `text/plain; version=0.0.4`). It holds only what the
+  database cannot know: `agent_core_api_requests_total{method,route,status}`,
+  `agent_core_api_request_duration_seconds`, `agent_core_api_rate_limited_total`,
+  `agent_core_worker_cycles_total`,
+  `agent_core_worker_cycle_outcomes_total{outcome}` and process start/uptime.
+* `observability/statistics.py` (`PersistedStatistics`): domain figures
+  aggregated from the database at scrape time — entities by status, task
+  attempts, tool executions by tool and outcome, model requests and token
+  usage, errors by source and code, events by type, duration histograms. Only
+  aggregates leave the database.
+* `GET /v1/metrics` (process + persisted JSON) and
+  `GET /v1/metrics/prometheus`.
+* `observability/diagnostics.py` + `GET /v1/diagnostics?stuck_after_seconds=`:
+  `status` (`ok` / `degraded` / `failing`), version, schema version, uptime,
+  storage, entity counts, stuck tasks, worker, provider health, tool registry,
+  redacted recent errors and the public configuration **without** `db_path`.
+* `api/pagination.py`: `limit` / `offset` with a common envelope
+  (`count`, `limit`, `offset`, `has_more`) on every list endpoint; stable
+  total ordering (`timestamp_order_sql` in the repositories, because stored
+  ISO-8601 text does not always sort chronologically); newest-window paging
+  for session messages and traces; the audit endpoint keeps `cursor` /
+  `next_cursor` and additionally accepts `limit` / `offset`. Memory search
+  keeps its own `1..100` (default 10) range.
+* `observability/context.py`: `X-Request-Id` accepted (validated against
+  `[A-Za-z0-9._:-]{1,128}`) or generated, bound to a context variable, echoed
+  on every response, attached to every log record and used as the trace id
+  unless `X-Trace-Id` is supplied. A malformed id is a `400` answered with a
+  generated id.
+* `observability/ratelimit.py`: optional fixed-window limiter per client
+  (`AGENT_CORE_API_RATE_LIMIT_PER_MINUTE`, off by default) that runs before
+  authentication and routing; `429 rate_limited`, `Retry-After`,
+  `X-RateLimit-Limit/-Remaining/-Reset`; at most 10 000 tracked clients.
+* `api/openapi.py`: declarative route table (`ROUTES`), `GET /v1/openapi.json`,
+  and a contract test asserting the router and the table are identical, in
+  order.
+* `config.py`: `env` (`AGENT_CORE_ENV` = `development` / `test` /
+  `production`), `api_rate_limit_per_minute`,
+  `diagnostics_stuck_task_seconds`, `validate_profile()`,
+  `to_public_dict(include_paths=…)`. `production` refuses to start without an
+  API token and an operator key, refuses `DEBUG` logging and never registers
+  the implicit mock provider (`bootstrap.py` passes
+  `include_mock_default=not settings.is_production`).
+* `providers/config.py`: a present Anthropic/Gemini key must match the
+  provider's format (`^sk-ant-[A-Za-z0-9_-]{16,}$`, `^AIza…{30,}$`,
+  `^AQ\.…{20,}$`) unless `AGENT_CORE_{ANTHROPIC,GEMINI}_SKIP_KEY_VALIDATION`
+  opts out; the error never contains the key.
+* `observability/redaction.py`: one redaction module for the logger, the model
+  context builder and diagnostics — by field name and by credential-shaped
+  value, plus exact-match replacement of the secrets registered at startup.
+* Agent writes: status changes are compare-and-set; grants, budget, system
+  prompt and model preference go through a column-scoped `update_config` that
+  cannot overwrite a concurrent status change.
+
+Deviations from the design above, recorded as limitations:
+
+* the limiter is in-memory, per process and keyed by socket address
+  (forwarding headers are not trusted); it is off by default;
+* persisted statistics are `GROUP BY` scans at scrape time — no incremental
+  counters, no cache;
+* the OpenAPI document carries paths, methods, auth and summaries, not
+  detailed request/response schemas;
+* `production` is a startup profile, not a deployment (no TLS, secrets
+  manager or per-user identity);
+* key validation checks format only.
+
+## Increment 5 — Agent lifecycle completion (`done` — 2026-12-14)
 
 Closes A.
 
@@ -312,7 +381,67 @@ Closes A.
 Tests: health contents, shutdown cancels tasks/approvals, double shutdown,
 initialize validation, concurrent multi-agent execution.
 
-## Increment 6 — Documentation, verification, delivery (`planned`)
+### Delivered (what the code actually does)
+
+* `agents/lifecycle.py` (`AgentLifecycleService`), wired in `bootstrap.py`:
+  * `initialize` — validates grants against the registry (unknown or disabled
+    tool → error, nothing changes), reports the tool budget, warns about an
+    unregistered preferred provider, emits `agent.initialized` and moves
+    `registered → ready`;
+  * `shutdown(mode=suspend|archive)` — emits `agent.shutdown_requested`,
+    cancels every non-terminal task with its pending approvals (a task that
+    became terminal meanwhile is left alone), suspends or archives, emits
+    `agent.shutdown_completed`; idempotent (`already_shut_down`);
+  * `health` — `ok` / `degraded` (`agent_failed`, `stuck_tasks:<n>`) /
+    `inactive`, with task counts by status, stuck tasks, recent failures, last
+    activity, sessions, memory count, granted/enabled/disabled tools and
+    pending approvals;
+  * `lifecycle(limit, offset)` — the lifecycle event stream.
+* `agents/events.py`: `emit_agent_status_changed` / `emit_agent_degraded`;
+  `events/contracts.py` gains eight lifecycle event types, the
+  `agent_lifecycle_phase` map and the audit category `agent_lifecycle` (the
+  duplicate `agents` category is gone; `agent.registered` stays in
+  `permissions`).
+* Endpoints: `GET /v1/agents/{id}/health`,
+  `GET /v1/agents/{id}/lifecycle`, `POST /v1/agents/{id}/initialize`,
+  `POST /v1/agents/{id}/shutdown` (operator key).
+* Coordination: `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` (default 1) enforced
+  inside the atomic claim (`TaskRepository.claim` /
+  `reclaim_for_resume(..., max_running_per_agent=…)`), `AgentBusyError`
+  (`agent_busy`, HTTP 409) for a claim that loses, `running_count(s)` and
+  `status_counts`; `TaskQueue` reports `agent_busy` as a blocked reason and
+  pages each list; `would_create_cycle` guards embedders that supply ids.
+* `runtime/worker.py`: `concurrency` and `metrics` constructor arguments, a
+  thread pool used only when more than one task is runnable, `_dispatch` that
+  never raises (`DuplicateExecutionError` / `AgentBusyError` → `skipped`),
+  cycle and outcome counters, and `status()` with `concurrency` /
+  `agent_max_concurrent_tasks`.
+* `tasks/service.py`: `recover_orphaned_agents()` releases agents left `busy`
+  without a running task (run as part of task recovery).
+* `agents/service.py`: `validate_tool_grants`, paged `list`, `update_config`.
+
+Deviations from the design above, recorded as limitations:
+
+* shutdown is cooperative — a running tool call is not preempted;
+* the per-agent limit is global (no per-agent override, no fairness);
+* worker threads share one process, one SQLite connection and one registry;
+* orphan recovery still assumes a single executor.
+
+Increments 4 and 5 landed in one commit: they share `config.py`,
+`bootstrap.py`, the repositories, the queue, the API router and the
+documentation, so a separate commit per increment would have left an
+untested intermediate state. Each increment's own suites were run on their
+own before the full suite.
+
+Test status after Increment 5 (executed in this session, offline): 1334
+passed, 19 skipped; `ruff format --check`, `ruff check` and `mypy` clean.
+New suites in Increments 4–5: `test_redaction.py`, `test_metrics.py`,
+`test_ratelimit.py`, `test_statistics.py`, `test_pagination.py`,
+`test_openapi.py`, `test_api_hardening.py`,
+`test_environment_profile.py`, `test_agent_lifecycle.py`,
+`test_agent_concurrency.py`.
+
+## Increment 6 — Documentation, verification, delivery (`in progress`)
 
 * update `docs/ARCHITECTURE.md`, `docs/API.md`, `docs/LIFECYCLE.md`,
   `docs/SECURITY.md`, `docs/CONFIGURATION.md`, `docs/LIMITATIONS.md`,
@@ -320,6 +449,23 @@ initialize validation, concurrent multi-agent execution.
   `docs/TASKS.md`, `docs/TOOLS.md`, `docs/OBSERVABILITY.md`;
 * run format, lint, type check and the full suite; record the real results;
 * open the pull request from this branch.
+
+### Status (verified 2026-12-14)
+
+* **Documentation.** `ARCHITECTURE`, `API`, `LIFECYCLE`, `SECURITY`,
+  `CONFIGURATION`, `LIMITATIONS`, `DEVELOPMENT`, `TROUBLESHOOTING`, `README`
+  and `.env.example` are updated for Increments 4 and 5; `MEMORY.md`,
+  `TASKS.md` and `OBSERVABILITY.md` exist. **`docs/TOOLS.md` is not written
+  yet**, so this increment is not complete.
+* **Verification (local, offline, Python 3.11.2).** `ruff format --check`
+  and `ruff check` clean; `mypy` clean (83 source files); full suite 1334
+  passed, 19 skipped. The 19 skips are the opt-in live-provider tests
+  (18 real Gemini, 1 live Anthropic): no real provider API test was executed —
+  provider HTTP is exercised with fake transports and the offline mock
+  provider.
+* **Not done.** `docs/TOOLS.md`; real-provider verification (needs
+  credentials that this environment does not have); the CI result and the
+  pull-request review.
 
 ## Explicitly deferred (documented limitations, not claimed)
 

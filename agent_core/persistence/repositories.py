@@ -47,6 +47,22 @@ MessageList = list[Message]
 ToolProposalList = list[ToolProposal]
 ModelInvocationList = list[ModelInvocation]
 
+
+def timestamp_order_sql(column: str) -> str:
+    """SQL expression that sorts stored ISO-8601 ``…Z`` timestamps chronologically.
+
+    ``format_iso`` omits the fractional part when the microseconds are zero, and
+    ``"...:00.5Z"`` sorts before ``"...:00Z"`` as text, so a plain
+    ``ORDER BY created_at`` can place a later row first.  Padding the missing
+    fraction makes the text order equal the time order, which is what pagination
+    needs to stay stable.
+    """
+    return (
+        f"CASE WHEN instr({column}, '.') = 0 THEN replace({column}, 'Z', '.000000Z') "
+        f"ELSE {column} END"
+    )
+
+
 # --- Repository interfaces ---------------------------------------------------
 
 
@@ -63,11 +79,20 @@ class AgentRepository(Protocol):
 
     def update(self, agent: Agent) -> None: ...
 
+    def update_config(self, agent: Agent) -> None:
+        """Update every column except ``status`` / ``status_reason``.
+
+        Permission and model-config changes must never write back the status
+        they read: status is owned by the compare-and-set :meth:`update_status`,
+        so a concurrent lifecycle change cannot be clobbered by a config write.
+        """
+        ...
+
     def update_status(self, agent: Agent, *, expected_status: AgentStatus) -> bool:
         """Compare-and-set status write; True only when the stored status matched."""
         ...
 
-    def list(self) -> list[Agent]: ...
+    def list(self, *, limit: int | None = None, offset: int = 0) -> list[Agent]: ...
 
 
 class SessionRepository(Protocol):
@@ -77,7 +102,21 @@ class SessionRepository(Protocol):
 
     def update(self, session: Session) -> None: ...
 
-    def list(self, *, agent_id: str | None = None) -> list[Session]: ...
+    def list(
+        self,
+        *,
+        agent_id: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[Session]: ...
+
+    def status_counts(self, agent_id: str) -> dict[str, int]:
+        """``status -> number of sessions`` for one agent (missing statuses absent)."""
+        ...
+
+    def latest_updated_at(self, agent_id: str) -> str | None:
+        """Stored ``updated_at`` of the agent's most recently updated session."""
+        ...
 
 
 class TaskRepository(Protocol):
@@ -104,10 +143,31 @@ class TaskRepository(Protocol):
         session_id: str | None = None,
         status: TaskStatus | None = None,
         limit: int | None = None,
+        offset: int = 0,
     ) -> list[Task]: ...
 
     def list_queued(self, *, limit: int) -> TaskList:
         """Queued tasks in dispatch order: priority, then schedule, then age."""
+        ...
+
+    def count_running(self, agent_id: str) -> int:
+        """Tasks of ``agent_id`` currently in ``running``."""
+        ...
+
+    def running_counts(self) -> dict[str, int]:
+        """``agent_id -> number of running tasks`` for every agent with one."""
+        ...
+
+    def status_counts(self, agent_id: str | None = None) -> dict[str, int]:
+        """``status -> number of tasks``, for one agent or for all (missing statuses absent)."""
+        ...
+
+    def count_queued(self) -> int:
+        """Number of tasks in ``queued``."""
+        ...
+
+    def latest_updated_at(self, agent_id: str) -> str | None:
+        """Stored ``updated_at`` of the agent's most recently updated task."""
         ...
 
     def begin_attempt(self, task_id: str, *, now: str) -> int:
@@ -118,9 +178,27 @@ class TaskRepository(Protocol):
 
     def list_transitions(self, task_id: str) -> TaskTransitionList: ...
 
-    def claim(self, task_id: str, *, started_at: str, now: str) -> bool: ...
+    def claim(
+        self,
+        task_id: str,
+        *,
+        started_at: str,
+        now: str,
+        max_running_per_agent: int | None = None,
+    ) -> bool:
+        """Atomically move a task ``queued -> running``; True when this call won.
 
-    def reclaim_for_resume(self, task_id: str, *, now: str) -> bool: ...
+        With ``max_running_per_agent`` the claim is refused while the task's
+        agent already runs that many tasks.  The guard is part of the same
+        conditional UPDATE, so two executors can never both pass it.
+        """
+        ...
+
+    def reclaim_for_resume(
+        self, task_id: str, *, now: str, max_running_per_agent: int | None = None
+    ) -> bool:
+        """Atomically move a task ``waiting_approval -> running``; True when won."""
+        ...
 
 
 class TaskAttemptRepository(Protocol):
@@ -180,7 +258,12 @@ class ApprovalRepository(Protocol):
         ...
 
     def list(
-        self, *, task_id: str | None = None, status: ApprovalStatus | None = None
+        self,
+        *,
+        task_id: str | None = None,
+        status: ApprovalStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[Approval]: ...
 
 
@@ -204,6 +287,7 @@ class EventRepository(Protocol):
         event_types: Collection[str] | None = None,
         after_id: int | None = None,
         limit: int = 1000,
+        offset: int = 0,
     ) -> list[EventRecord]:
         """Events in insertion order (``id`` ascending).
 
@@ -219,7 +303,9 @@ class MessageRepository(Protocol):
 
     def get_by_dedupe(self, *, session_id: str, dedupe_key: str) -> Message | None: ...
 
-    def list(self, *, session_id: str, limit: int = 500) -> MessageList: ...
+    def list(self, *, session_id: str, limit: int = 500, offset: int = 0) -> MessageList:
+        """The newest ``limit`` messages (after skipping ``offset``), oldest first."""
+        ...
 
     def count(self, *, session_id: str) -> int: ...
 
@@ -555,6 +641,33 @@ class SqliteAgentRepository:
         if cursor.rowcount == 0:
             raise ConflictError(f"agent not found for update: {agent.id}")
 
+    def update_config(self, agent: Agent) -> None:
+        """Write the configuration columns only — never ``status`` / ``status_reason``."""
+        cursor = self._db.execute(
+            """
+            UPDATE agents SET name = ?, description = ?, version = ?, capabilities = ?,
+                   allowed_tools = ?, max_tool_calls_per_task = ?, metadata = ?, updated_at = ?,
+                   system_prompt = ?, preferred_provider = ?, preferred_model = ?
+            WHERE id = ?
+            """,
+            (
+                agent.name,
+                agent.description,
+                agent.version,
+                json.dumps(list(agent.capabilities)),
+                json.dumps(sorted(agent.allowed_tools)),
+                agent.max_tool_calls_per_task,
+                json.dumps(agent.metadata),
+                format_iso(agent.updated_at),
+                agent.system_prompt,
+                agent.preferred_provider,
+                agent.preferred_model,
+                agent.id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            raise ConflictError(f"agent not found for update: {agent.id}")
+
     def update_status(self, agent: Agent, *, expected_status: AgentStatus) -> bool:
         """Compare-and-set status write.
 
@@ -577,9 +690,17 @@ class SqliteAgentRepository:
         )
         return cursor.rowcount == 1
 
-    def list(self) -> list[Agent]:
-        rows = self._db.query_all("SELECT * FROM agents ORDER BY created_at, id")
-        return [_row_to_agent(r) for r in rows]
+    def list(self, *, limit: int | None = None, offset: int = 0) -> list[Agent]:
+        order = timestamp_order_sql("created_at")
+        sql = f"SELECT * FROM agents ORDER BY {order}, id"
+        params: list[Any] = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+            if offset:
+                sql += " OFFSET ?"
+                params.append(int(offset))
+        return [_row_to_agent(r) for r in self._db.query_all(sql, tuple(params))]
 
 
 class SqliteSessionRepository:
@@ -638,14 +759,42 @@ class SqliteSessionRepository:
         if cursor.rowcount == 0:
             raise ConflictError(f"session not found for update: {session.id}")
 
-    def list(self, *, agent_id: str | None = None) -> list[Session]:
-        if agent_id is None:
-            rows = self._db.query_all("SELECT * FROM sessions ORDER BY created_at, id")
-        else:
-            rows = self._db.query_all(
-                "SELECT * FROM sessions WHERE agent_id = ? ORDER BY created_at, id", (agent_id,)
-            )
-        return [_row_to_session(r) for r in rows]
+    def list(
+        self,
+        *,
+        agent_id: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[Session]:
+        order = timestamp_order_sql("created_at")
+        sql = "SELECT * FROM sessions"
+        params: list[Any] = []
+        if agent_id is not None:
+            sql += " WHERE agent_id = ?"
+            params.append(agent_id)
+        sql += f" ORDER BY {order}, id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+            if offset:
+                sql += " OFFSET ?"
+                params.append(int(offset))
+        return [_row_to_session(r) for r in self._db.query_all(sql, tuple(params))]
+
+    def status_counts(self, agent_id: str) -> dict[str, int]:
+        rows = self._db.query_all(
+            "SELECT status, COUNT(*) AS n FROM sessions WHERE agent_id = ? GROUP BY status",
+            (agent_id,),
+        )
+        return {str(row["status"]): int(row["n"]) for row in rows}
+
+    def latest_updated_at(self, agent_id: str) -> str | None:
+        row = self._db.query_one(
+            f"SELECT updated_at FROM sessions WHERE agent_id = ? "
+            f"ORDER BY {timestamp_order_sql('updated_at')} DESC, id DESC LIMIT 1",
+            (agent_id,),
+        )
+        return str(row["updated_at"]) if row else None
 
 
 class SqliteTaskRepository:
@@ -742,6 +891,7 @@ class SqliteTaskRepository:
         session_id: str | None = None,
         status: TaskStatus | None = None,
         limit: int | None = None,
+        offset: int = 0,
     ) -> list[Task]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -755,17 +905,24 @@ class SqliteTaskRepository:
             clauses.append("status = ?")
             params.append(status.value)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        tail = " LIMIT ?" if limit is not None else ""
+        order = timestamp_order_sql("created_at")
+        tail = ""
         if limit is not None:
-            params.append(limit)
+            tail = " LIMIT ?"
+            params.append(int(limit))
+            if offset:
+                tail += " OFFSET ?"
+                params.append(int(offset))
         rows = self._db.query_all(
-            f"SELECT * FROM tasks{where} ORDER BY created_at, id{tail}", tuple(params)
+            f"SELECT * FROM tasks{where} ORDER BY {order}, id{tail}", tuple(params)
         )
         return [_row_to_task(r) for r in rows]
 
     def list_queued(self, *, limit: int) -> TaskList:
+        schedule = timestamp_order_sql("COALESCE(not_before, created_at)")
+        created = timestamp_order_sql("created_at")
         rows = self._db.query_all(
-            """
+            f"""
             SELECT * FROM tasks WHERE status = 'queued'
              ORDER BY CASE priority
                           WHEN 'urgent' THEN 0
@@ -773,13 +930,48 @@ class SqliteTaskRepository:
                           WHEN 'normal' THEN 2
                           ELSE 3
                       END,
-                      COALESCE(not_before, created_at),
-                      created_at, id
+                      {schedule},
+                      {created}, id
              LIMIT ?
             """,
             (limit,),
         )
         return [_row_to_task(r) for r in rows]
+
+    def count_running(self, agent_id: str) -> int:
+        row = self._db.query_one(
+            "SELECT COUNT(*) AS n FROM tasks WHERE agent_id = ? AND status = 'running'",
+            (agent_id,),
+        )
+        return int(row["n"]) if row else 0
+
+    def running_counts(self) -> dict[str, int]:
+        rows = self._db.query_all(
+            "SELECT agent_id, COUNT(*) AS n FROM tasks WHERE status = 'running' GROUP BY agent_id"
+        )
+        return {str(row["agent_id"]): int(row["n"]) for row in rows}
+
+    def status_counts(self, agent_id: str | None = None) -> dict[str, int]:
+        if agent_id is None:
+            rows = self._db.query_all("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status")
+        else:
+            rows = self._db.query_all(
+                "SELECT status, COUNT(*) AS n FROM tasks WHERE agent_id = ? GROUP BY status",
+                (agent_id,),
+            )
+        return {str(row["status"]): int(row["n"]) for row in rows}
+
+    def count_queued(self) -> int:
+        row = self._db.query_one("SELECT COUNT(*) AS n FROM tasks WHERE status = 'queued'")
+        return int(row["n"]) if row else 0
+
+    def latest_updated_at(self, agent_id: str) -> str | None:
+        row = self._db.query_one(
+            f"SELECT updated_at FROM tasks WHERE agent_id = ? "
+            f"ORDER BY {timestamp_order_sql('updated_at')} DESC, id DESC LIMIT 1",
+            (agent_id,),
+        )
+        return str(row["updated_at"]) if row else None
 
     def begin_attempt(self, task_id: str, *, now: str) -> int:
         with self._db.transaction():
@@ -824,13 +1016,23 @@ class SqliteTaskRepository:
         )
         return [_row_to_transition(r) for r in rows]
 
-    def claim(self, task_id: str, *, started_at: str, now: str) -> bool:
+    def claim(
+        self,
+        task_id: str,
+        *,
+        started_at: str,
+        now: str,
+        max_running_per_agent: int | None = None,
+    ) -> bool:
         """Atomically move a task QUEUED -> RUNNING for execution.
 
         Returns True when this caller won the claim; False when the task was
-        not in ``queued`` (already claimed, running, or terminal).  The single
-        conditional UPDATE is what prevents duplicated execution even with
-        multiple runtime instances sharing the database.
+        not in ``queued`` (already claimed, running, or terminal) or when the
+        agent already runs ``max_running_per_agent`` tasks.  The single
+        conditional UPDATE is what prevents duplicated execution — and, with
+        the per-agent guard inside the same statement, two tasks of one agent
+        running at once — even with multiple runtime instances sharing the
+        database.
         """
         cursor = self._db.execute(
             """
@@ -839,20 +1041,34 @@ class SqliteTaskRepository:
                    started_at = COALESCE(started_at, ?),
                    updated_at = ?
              WHERE id = ? AND status = 'queued'
+               AND (? IS NULL
+                    OR (SELECT COUNT(*) FROM tasks AS other
+                         WHERE other.agent_id = tasks.agent_id
+                           AND other.status = 'running') < ?)
             """,
-            (started_at, now, task_id),
+            (started_at, now, task_id, max_running_per_agent, max_running_per_agent),
         )
         return cursor.rowcount == 1
 
-    def reclaim_for_resume(self, task_id: str, *, now: str) -> bool:
-        """Atomically move a WAITING_APPROVAL task back to RUNNING."""
+    def reclaim_for_resume(
+        self, task_id: str, *, now: str, max_running_per_agent: int | None = None
+    ) -> bool:
+        """Atomically move a WAITING_APPROVAL task back to RUNNING.
+
+        The per-agent guard applies here too: resuming a parked task while the
+        agent already runs another one is refused.
+        """
         cursor = self._db.execute(
             """
             UPDATE tasks
                SET status = 'running', updated_at = ?
              WHERE id = ? AND status = 'waiting_approval'
+               AND (? IS NULL
+                    OR (SELECT COUNT(*) FROM tasks AS other
+                         WHERE other.agent_id = tasks.agent_id
+                           AND other.status = 'running') < ?)
             """,
-            (now, task_id),
+            (now, task_id, max_running_per_agent, max_running_per_agent),
         )
         return cursor.rowcount == 1
 
@@ -1081,7 +1297,12 @@ class SqliteApprovalRepository:
         return cursor.rowcount == 1
 
     def list(
-        self, *, task_id: str | None = None, status: ApprovalStatus | None = None
+        self,
+        *,
+        task_id: str | None = None,
+        status: ApprovalStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[Approval]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1092,10 +1313,19 @@ class SqliteApprovalRepository:
             clauses.append("status = ?")
             params.append(status.value)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        tail = ""
+        if limit is not None:
+            tail = " LIMIT ?"
+            params.append(int(limit))
+            if offset:
+                tail += " OFFSET ?"
+                params.append(int(offset))
         # ORDER BY rowid = insertion order.  This keeps "latest approval" lookups
         # deterministic even when two approvals share a requested_at timestamp
         # (for example under a manual clock in tests).
-        rows = self._db.query_all(f"SELECT * FROM approvals{where} ORDER BY rowid", tuple(params))
+        rows = self._db.query_all(
+            f"SELECT * FROM approvals{where} ORDER BY rowid{tail}", tuple(params)
+        )
         return [_row_to_approval(r) for r in rows]
 
 
@@ -1184,6 +1414,7 @@ class SqliteEventRepository:
         event_types: Collection[str] | None = None,
         after_id: int | None = None,
         limit: int = 1000,
+        offset: int = 0,
     ) -> list[EventRecord]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1206,8 +1437,12 @@ class SqliteEventRepository:
             clauses.append("id > ?")
             params.append(int(after_id))
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(limit)
-        rows = self._db.query_all(f"SELECT * FROM events{where} ORDER BY id LIMIT ?", tuple(params))
+        params.append(int(limit))
+        tail = " LIMIT ?"
+        if offset:
+            tail += " OFFSET ?"
+            params.append(int(offset))
+        rows = self._db.query_all(f"SELECT * FROM events{where} ORDER BY id{tail}", tuple(params))
         return [_row_to_event(r) for r in rows]
 
 
@@ -1255,10 +1490,10 @@ class SqliteMessageRepository:
         )
         return _row_to_message(row) if row else None
 
-    def list(self, *, session_id: str, limit: int = 500) -> MessageList:
+    def list(self, *, session_id: str, limit: int = 500, offset: int = 0) -> MessageList:
         rows = self._db.query_all(
-            "SELECT * FROM messages WHERE session_id = ? ORDER BY rowid DESC LIMIT ?",
-            (session_id, limit),
+            "SELECT * FROM messages WHERE session_id = ? ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            (session_id, int(limit), int(offset)),
         )
         # newest-first fetch, returned oldest-first (conversation order)
         return [_row_to_message(r) for r in reversed(rows)]

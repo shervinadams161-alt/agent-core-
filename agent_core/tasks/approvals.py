@@ -157,9 +157,17 @@ class ApprovalService:
         return None
 
     def list(
-        self, *, task_id: str | None = None, status: ApprovalStatus | None = None
+        self,
+        *,
+        task_id: str | None = None,
+        status: ApprovalStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[Approval]:
-        approvals = self._uow.approvals.list(task_id=task_id, status=status)
+        """Approvals in request order (oldest first), paged when asked."""
+        approvals = self._uow.approvals.list(
+            task_id=task_id, status=status, limit=limit, offset=offset
+        )
         return [self._expire_if_needed(a) for a in approvals]
 
     # -- atomic state transitions --------------------------------------------

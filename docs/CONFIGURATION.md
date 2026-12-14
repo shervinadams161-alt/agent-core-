@@ -15,6 +15,7 @@ and non-secret defaults only — never commit a real key.
 
 | Variable | Default | Bounds / notes |
 |---|---|---|
+| `AGENT_CORE_ENV` | `development` | `development` \| `test` \| `production` (case-insensitive); see [Environment profiles](#environment-profiles) |
 | `AGENT_CORE_DB_PATH` | `var/agent_core.db` | SQLite file path; parent directory created on startup |
 | `AGENT_CORE_API_HOST` | `127.0.0.1` | Non-loopback binds require `AGENT_CORE_API_TOKEN` |
 | `AGENT_CORE_API_PORT` | `8430` | `0..65535` (`0` = ephemeral) |
@@ -23,6 +24,25 @@ and non-secret defaults only — never commit a real key.
 | `AGENT_CORE_LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 | `AGENT_CORE_MAX_BODY_BYTES` | `262144` | `>= 1024` |
 | `AGENT_CORE_APPROVAL_TTL_SECONDS` | `900` | `1..86400` |
+| `AGENT_CORE_API_RATE_LIMIT_PER_MINUTE` | `0` | `0..1000000`; requests per minute per client address; `0` disables the limiter (in-memory, per process) |
+| `AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS` | `900` | `60..86400`; a running task idle for longer is reported as stuck by `GET /v1/diagnostics` and `GET /v1/agents/{id}/health` (each call may override it with `stuck_after_seconds`) |
+
+## Environment profiles
+
+`AGENT_CORE_ENV` selects how strict startup is. The value is trimmed and
+lower-cased; anything other than `development`, `test` or `production` is a
+`ConfigError` listing the allowed values.
+
+| Profile | Rules |
+|---|---|
+| `development` (default) | Permissive. The implicit offline `mock` provider is registered when no real provider is configured. |
+| `test` | Same rules as `development`; used by test harnesses. |
+| `production` | Startup **fails** unless `AGENT_CORE_API_TOKEN` and `AGENT_CORE_OPERATOR_KEY` are configured and `AGENT_CORE_LOG_LEVEL` is not `DEBUG`. The implicit `mock` provider is never registered — an explicit `AGENT_CORE_MOCK_PROVIDERS` still is. |
+
+The error names the variables to set and never a value. `Settings.validate()`
+(and therefore `from_env` and `build_container`) applies the profile rules;
+`validate_profile()` can be called on its own. `GET /v1/config` reports the
+active profile as `env`.
 
 ## Task orchestration and worker (`Settings`)
 
@@ -33,11 +53,18 @@ and non-secret defaults only — never commit a real key.
 | `AGENT_CORE_WORKER_ENABLED` | `false` | Boolean; `serve` starts the embedded worker |
 | `AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS` | `1` | `(0, 60]`; idle sleep between dispatch cycles |
 | `AGENT_CORE_WORKER_BATCH_SIZE` | `10` | `1..100`; tasks dispatched per cycle |
+| `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` | `1` | `1..100`; tasks one agent may run at the same time. The default serializes each agent; the limit is enforced inside the atomic claim, so it holds across threads and processes sharing the database |
+| `AGENT_CORE_WORKER_CONCURRENCY` | `1` | `1..32`; worker threads that may execute tasks concurrently. The per-agent limit still applies inside the pool |
 
 Per-task values (`priority`, `depends_on`, `not_before`, `timeout_seconds`,
 `max_attempts`) are set on the task itself (`POST /v1/tasks`). A tool may
 declare `ToolSpec.timeout_seconds`; `ToolRegistry(default_timeout_seconds=…)`
 sets a default for tools that do not.
+
+With `worker_concurrency > 1` the worker dispatches a cycle's runnable tasks
+on a thread pool. A task whose agent is already busy is refused by the claim
+(`AgentBusyError`) and counted as `skipped` in the worker report — it is not
+an error and it stays queued for the next cycle. See [`TASKS.md`](TASKS.md).
 
 ## Memory and session expiry (`Settings`)
 
@@ -100,6 +127,7 @@ Registered only when `AGENT_CORE_ANTHROPIC_API_KEY` is set.
 | `AGENT_CORE_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Must be `http(s)://…` |
 | `AGENT_CORE_ANTHROPIC_MODELS` | built-in defaults | Comma-separated model names; unknown names get conservative 200k/64k capabilities |
 | `AGENT_CORE_ANTHROPIC_ENABLED` | `true` | Boolean; `false` registers the provider disabled (unavailable) |
+| `AGENT_CORE_ANTHROPIC_SKIP_KEY_VALIDATION` | `false` | Boolean; accept a key that is not in Anthropic's format (a proxy that issues its own credentials) |
 
 ### Gemini provider (real — Google AI Studio)
 
@@ -116,6 +144,26 @@ suite.
 | `AGENT_CORE_GEMINI_THINKING_LEVEL` | unset | `minimal` \| `low` \| `medium` \| `high` \| `xhigh` (sent as `thinkingConfig.thinkingLevel`) |
 | `AGENT_CORE_REAL_GEMINI_TESTS` | unset | `1` opts in to the real Gemini integration tests (together with `GEMINI_API_KEY`); never set in CI |
 | `AGENT_CORE_REAL_GEMINI_MODEL` | catalogue default | Model id for real tests only |
+| `AGENT_CORE_GEMINI_SKIP_KEY_VALIDATION` | `false` | Boolean; accept a key that is not in Google's format (a proxy that issues its own credentials) |
+
+### Provider key format validation
+
+A key that is **present** must look like the provider's own format, so a typo
+or a wrong variable fails at startup instead of at the first model call:
+
+| Provider | Accepted format |
+|---|---|
+| Anthropic | `^sk-ant-[A-Za-z0-9_-]{16,}$` |
+| Gemini | `^AIza[0-9A-Za-z_-]{30,}$` (API key) or `^AQ\.[0-9A-Za-z_-]{20,}$` (authorization key) |
+
+A malformed key raises `ConfigError` naming the variable and the
+`*_SKIP_KEY_VALIDATION` opt-out; the message and details never contain the key
+or any part of it. The check is about **format only** — a well-formed key can
+still be wrong, and only the provider can tell. A missing key is not an error:
+from the environment the provider is simply not registered. A programmatically
+injected `ProviderConfig` without a key is valid and its provider reports
+`credentials_missing`. Mock providers are never checked. The skip flag itself
+must be a boolean, otherwise it is a `ConfigError`.
 
 Per-provider programmatic `ProviderConfig` fields (not all exposed as env
 vars in Phase 2): `timeout_seconds`, `max_output_tokens`, `max_retries`,
@@ -168,8 +216,26 @@ and the model task fails with `context_overflow`.
 
 ## Secret redaction
 
+Redaction is centralized in `observability/redaction.py`, which is used by the
+JSON logger, the model context builder and the diagnostics endpoint. It has
+two independent layers:
+
+* **key-based** — a field whose *name* looks like a credential is replaced as
+  a whole (`api_key`, `x-goog-api-key`, `authorization`, `cookie`, `token`,
+  `secret`, `password`, `operator_key`, …). Names are normalised first
+  (lower case, punctuation collapsed), so `X-Api-Key` and `x_api_key` are the
+  same. A bare `key` is deliberately kept (memory records have a `key`
+  field), and so are `max_output_tokens` and `token_count`.
+* **value-based** — a string that *looks* like a credential is replaced
+  wherever it appears: `sk-ant-…`, `sk-…`, `gh[pousr]_…`, `xox[baprs]-…`,
+  `AKIA…`, `AIza…`, `AQ.…`, `Bearer …`, `Basic …`, a URL carrying a password
+  or a `token=`/`api_key=` query parameter; and every secret registered with
+  `register_secrets` (the API token, the operator key and the provider keys,
+  each at least 6 characters) is replaced by exact match.
+
 Before any text/arguments from the transcript or system prompt are sent to a
-model, `SecretRedactor` replaces known secret values with `[redacted]`:
+model, `SecretRedactor` additionally replaces known secret values with
+`[redacted]`:
 
 - values of environment variables whose names match
   `API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|OPERATOR_KEY`
@@ -191,7 +257,13 @@ rely on environment-based configuration for credentials.
   rule; `create_server` and the CLI call it.
 - `build_container` calls `settings.validate()` and builds providers with
   `provider_configs_from_env`, which raises `ConfigError` on invalid provider
-  env values.
-- Missing credentials for a real provider are not a crash: the provider is
-  registered but reports `status=credentials_missing`, `available=false`, and
-  routing excludes it (with an explicit reason).
+  env values and on a provider key that is present but malformed.
+- `to_public_dict()` is the only configuration shape returned over HTTP:
+  secrets are reduced to `*_configured` booleans. `to_public_dict(include_paths=False)`
+  also omits `db_path`; `GET /v1/diagnostics` uses that form.
+- Missing credentials for a real provider are not a crash: from the
+  environment the provider is not registered at all (the implicit `mock`
+  provider takes its place unless `AGENT_CORE_ENV=production`); a
+  programmatically injected `ProviderConfig` without a key is registered and
+  reports `status=credentials_missing`, `available=false`, and routing excludes
+  it (with an explicit reason).

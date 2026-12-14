@@ -3,6 +3,15 @@
 Every value has a safe default.  ``api_token`` and ``operator_key`` are read
 from the environment only and are never logged; the API refuses to bind a
 non-loopback address unless a token is configured.
+
+``AGENT_CORE_ENV`` selects the environment profile:
+
+* ``development`` (default) — permissive; the implicit mock provider is
+  registered when no real provider is configured.
+* ``test`` — same rules as development, used by test harnesses.
+* ``production`` — startup fails unless an API token and an operator key are
+  configured and the log level is not ``DEBUG``; the implicit mock provider is
+  never registered (an explicit ``AGENT_CORE_MOCK_PROVIDERS`` still is).
 """
 
 from __future__ import annotations
@@ -11,6 +20,9 @@ import ipaddress
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+
+#: Accepted values of ``AGENT_CORE_ENV``.
+ENVIRONMENTS = frozenset({"development", "test", "production"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +60,13 @@ class Settings:
     # ---- Phase 3: tool governance and extensions ----
     extension_allowlist: tuple[str, ...] = ()
     extension_capabilities: tuple[str, ...] = ()
+    # ---- Phase 3 Increment 4: environment profile and API hardening ----
+    env: str = "development"
+    api_rate_limit_per_minute: int = 0  # 0 = rate limiting disabled
+    diagnostics_stuck_task_seconds: int = 900
+    # ---- Phase 3 Increment 5: multi-agent coordination ----
+    agent_max_concurrent_tasks: int = 1
+    worker_concurrency: int = 1
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -112,12 +131,21 @@ class Settings:
             session_ttl_seconds=_int("AGENT_CORE_SESSION_TTL_SECONDS", "0"),
             extension_allowlist=_parse_list(source.get("AGENT_CORE_EXTENSION_ALLOWLIST")),
             extension_capabilities=_parse_list(source.get("AGENT_CORE_EXTENSION_CAPABILITIES")),
+            env=(source.get("AGENT_CORE_ENV", "development").strip().lower() or "development"),
+            api_rate_limit_per_minute=_int("AGENT_CORE_API_RATE_LIMIT_PER_MINUTE", "0"),
+            diagnostics_stuck_task_seconds=_int("AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS", "900"),
+            agent_max_concurrent_tasks=_int("AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS", "1"),
+            worker_concurrency=_int("AGENT_CORE_WORKER_CONCURRENCY", "1"),
         )
         settings.validate()
         return settings
 
     def with_overrides(self, **changes: object) -> Settings:
         return replace(self, **changes)  # type: ignore[arg-type]
+
+    @property
+    def is_production(self) -> bool:
+        return self.env == "production"
 
     @property
     def is_loopback(self) -> bool:
@@ -136,10 +164,40 @@ class Settings:
                 "refusing to bind a non-loopback address without AGENT_CORE_API_TOKEN configured"
             )
 
+    def validate_profile(self) -> None:
+        """Enforce the rules of the selected environment profile.
+
+        Only ``production`` adds rules: an API token and an operator key must be
+        configured (otherwise the API would be unauthenticated or operator
+        actions would be silently disabled) and the log level must not be
+        ``DEBUG``.  The error names the variables to set and never a value.
+        """
+        from .errors import ConfigError
+
+        if self.env != "production":
+            return
+        problems: list[str] = []
+        if not self.api_token:
+            problems.append("AGENT_CORE_API_TOKEN must be configured")
+        if not self.operator_key:
+            problems.append("AGENT_CORE_OPERATOR_KEY must be configured")
+        if self.log_level == "DEBUG":
+            problems.append("AGENT_CORE_LOG_LEVEL must not be DEBUG")
+        if problems:
+            raise ConfigError(
+                "invalid production configuration: " + "; ".join(problems),
+                details={"env": "production", "problems": problems},
+            )
+
     def validate(self) -> None:
         """Validate all configuration values (does not check bind locality)."""
         from .errors import ConfigError
 
+        if self.env not in ENVIRONMENTS:
+            raise ConfigError(
+                "AGENT_CORE_ENV must be one of development, test, production",
+                details={"field": "AGENT_CORE_ENV", "allowed": sorted(ENVIRONMENTS)},
+            )
         if self.max_body_bytes < 1024:
             raise ConfigError("AGENT_CORE_MAX_BODY_BYTES must be >= 1024")
         if not (0 <= self.api_port < 65536):
@@ -199,11 +257,27 @@ class Settings:
                     "AGENT_CORE_EXTENSION_CAPABILITIES contains an unknown capability: "
                     f"{capability!r}"
                 ) from exc
+        if not (0 <= self.api_rate_limit_per_minute <= 1_000_000):
+            raise ConfigError(
+                "AGENT_CORE_API_RATE_LIMIT_PER_MINUTE must be 0..1000000 (0 disables the limiter)"
+            )
+        if not (60 <= self.diagnostics_stuck_task_seconds <= 86400):
+            raise ConfigError("AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS must be 60..86400")
+        if not (1 <= self.agent_max_concurrent_tasks <= 100):
+            raise ConfigError("AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS must be 1..100")
+        if not (1 <= self.worker_concurrency <= 32):
+            raise ConfigError("AGENT_CORE_WORKER_CONCURRENCY must be 1..32")
+        self.validate_profile()
 
-    def to_public_dict(self) -> dict[str, object]:
-        """Config snapshot safe to return over HTTP: secrets reduced to presence flags."""
-        return {
-            "db_path": self.db_path,
+    def to_public_dict(self, *, include_paths: bool = True) -> dict[str, object]:
+        """Config snapshot safe to return over HTTP: secrets reduced to presence flags.
+
+        ``include_paths=False`` also leaves out ``db_path``; the diagnostics
+        endpoint uses that form because a server-side file path is not
+        something an operator needs to see through the API.
+        """
+        snapshot: dict[str, object] = {
+            "env": self.env,
             "api_host": self.api_host,
             "api_port": self.api_port,
             "api_token_configured": bool(self.api_token),
@@ -211,6 +285,12 @@ class Settings:
             "log_level": self.log_level,
             "max_body_bytes": self.max_body_bytes,
             "approval_ttl_seconds": self.approval_ttl_seconds,
+            "api": {
+                "rate_limit_per_minute": self.api_rate_limit_per_minute,
+                "request_id_header": "X-Request-Id",
+            },
+            "diagnostics": {"stuck_task_seconds": self.diagnostics_stuck_task_seconds},
+            "coordination": {"agent_max_concurrent_tasks": self.agent_max_concurrent_tasks},
             "model": {
                 "default_provider": self.model_provider,
                 "default_model": self.model,
@@ -232,6 +312,7 @@ class Settings:
                 "enabled": self.worker_enabled,
                 "poll_interval_seconds": self.worker_poll_interval_seconds,
                 "batch_size": self.worker_batch_size,
+                "concurrency": self.worker_concurrency,
             },
             "memory": {
                 "max_records_per_agent": self.memory_max_records_per_agent,
@@ -244,6 +325,9 @@ class Settings:
                 "capabilities": list(self.extension_capabilities),
             },
         }
+        if include_paths:
+            snapshot["db_path"] = self.db_path
+        return snapshot
 
 
 def _parse_list(raw: str | None) -> tuple[str, ...]:

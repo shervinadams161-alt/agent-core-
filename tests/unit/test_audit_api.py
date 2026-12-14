@@ -157,6 +157,7 @@ class TestAuditCategories:
             "tools",
             "memory",
             "sessions",
+            "agent_lifecycle",
             "tasks",
         }
         for category, event_types in AUDIT_CATEGORIES.items():

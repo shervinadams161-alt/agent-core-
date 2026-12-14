@@ -1,7 +1,8 @@
 # Security model
 
-This document states what the runtime (Phase 1 + Phase 2 model router/providers)
-**guarantees**, what it **does not**, and where trust boundaries run.
+This document states what the runtime (Phase 1 + Phase 2 model router/providers
++ the Phase 3 increments) **guarantees**, what it **does not**, and where trust
+boundaries run.
 
 ## Trust boundaries
 
@@ -122,9 +123,11 @@ bearer token can create agents, sessions and tasks; only a caller with the
   shipped with this repository, and the host is an admission control, not a
   sandbox — see the gaps below.
 - **Audit trail.** `GET /v1/audit` exposes the append-only event log by
-  category (`permissions`, `approvals`, `tools`, `memory`, `sessions`, `tasks`)
-  with cursor paging. It requires the operator key because event payloads can
-  contain tool arguments, approval arguments and memory content.
+  category (`permissions`, `approvals`, `tools`, `memory`, `sessions`,
+  `agent_lifecycle`, `tasks`) with cursor paging. It requires the operator key
+  because event payloads can contain tool arguments, approval arguments and
+  memory content. Agent lifecycle changes — initialization, shutdown, degraded
+  and failed transitions — are audited under `agent_lifecycle`.
 
 ### API and secrets
 
@@ -137,10 +140,31 @@ bearer token can create agents, sessions and tasks; only a caller with the
   unexpected exceptions are logged with `error_type` only and return
   `500 internal_error`.
 - Tokens and the operator key are read from environment variables only. They
-  are never written to source, logs (`JsonLogger` redacts keys named `token`,
-  `authorization`, `operator_key`, `x-operator-key`, `password`, `secret`,
-  `approval_token`), or API output (`GET /v1/config` reports only
-  `*_configured` booleans).
+  are never written to source, logs, or API output (`GET /v1/config` reports
+  only `*_configured` booleans). Redaction is centralized in
+  `observability/redaction.py` and applied by the logger, the model context
+  builder and the diagnostics endpoint: a field whose *name* looks like a
+  credential is removed as a whole, and a *value* that looks like one
+  (`sk-ant-…`, `AIza…`, `Bearer …`, a URL password, …) is replaced wherever it
+  appears — as is every secret registered at startup (API token, operator key,
+  provider keys).
+- **Request identity is validated, never trusted.** `X-Request-Id` is accepted
+  only when it matches `[A-Za-z0-9._:-]{1,128}`; anything else is refused with
+  `400` and answered with a generated id (the rejected value is never echoed),
+  so a caller cannot forge log lines or smuggle control characters into a
+  header.
+- **Rate limiting is optional and in-process.** With
+  `AGENT_CORE_API_RATE_LIMIT_PER_MINUTE` set, the limiter runs before
+  authentication and routing; a request over the limit is rejected with `429`
+  without touching the database. Counters are per process and per socket
+  address (forwarding headers are not trusted) — it is a guard rail, not a
+  substitute for an edge limiter.
+- **The `production` profile fails closed.** Startup refuses to proceed without
+  an API token and an operator key, refuses `DEBUG` logging and never registers
+  the implicit `mock` provider. The error names the variables, never a value.
+- **Diagnostics expose no secrets and no file paths.** `GET /v1/diagnostics`
+  returns the public configuration snapshot without `db_path`; recent errors
+  are redacted like log records.
 - CI includes a high-confidence secret-pattern scan, a check that runtime
   dependencies stay empty (stdlib-only), and checks that no `.env`, `var/`,
   database or key files are committed.
@@ -158,6 +182,24 @@ bearer token can create agents, sessions and tasks; only a caller with the
   by an exception in the executor.
 - Suspended agents cannot open sessions or create tasks, and a task queued
   before suspension fails with `agent_unavailable` instead of executing.
+- **An agent runs one task at a time by default.** The per-agent limit
+  (`AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS`) is part of the same conditional
+  UPDATE as the claim, so two threads or two processes sharing the database
+  cannot both start a task for the same agent; the loser gets `409 agent_busy`
+  and the task is left untouched. Raising the limit is an explicit operator
+  decision.
+- **A configuration write never clobbers a status change.** Tool grants, the
+  budget, the system prompt and the model preference are written by a
+  column-scoped update that does not touch `status`; status changes remain
+  compare-and-set. A late configuration write cannot resurrect a suspended
+  agent or overwrite a concurrent transition.
+- **Initialization validates grants before an agent becomes ready.**
+  `POST /v1/agents/{id}/initialize` refuses to activate an agent whose grants
+  name an unknown or disabled tool; nothing changes when a check fails.
+- **Shutdown is operator-only and idempotent.** `POST /v1/agents/{id}/shutdown`
+  requires the operator key, cancels the agent's non-terminal tasks with their
+  pending approvals, then suspends or archives it. A second call changes
+  nothing. A running tool call is not preempted.
 - Task lifecycle changes and cancellation are compare-and-set updates
   (`UPDATE tasks … WHERE id = ? AND status = ?`), so a concurrent cancel is
   never overwritten by the runtime's own terminal transition and vice versa;
@@ -270,6 +312,12 @@ only to agents whose input you trust. See [`MEMORY.md`](MEMORY.md).
 
 ### Provider credentials and prompt secrecy (Phase 2)
 
+- **A key that is present must be well formed.** Anthropic (`sk-ant-…`) and
+  Gemini (`AIza…` / `AQ.…`) keys are format-checked at startup, so a typo or a
+  wrong variable fails immediately instead of at the first model call. The
+  error never contains the key. A proxy that issues its own credentials opts
+  out explicitly with `AGENT_CORE_{ANTHROPIC,GEMINI}_SKIP_KEY_VALIDATION`. The
+  check is about format only — a well-formed key can still be wrong.
 - **Credentials only via environment/secrets.** Provider API keys are read
   from environment variables (or injected `ProviderConfig` objects) and live
   only inside the provider instance. `ProviderConfig.to_public_dict()` exposes
@@ -366,7 +414,10 @@ only to agents whose input you trust. See [`MEMORY.md`](MEMORY.md).
   (there is no kill/preemption signal in Phase 1), and its effects, if the
   tool had any, are not rolled back. Only in-process, side-effect-free tools
   exist today, so this is safe now; real side-effecting tools must revisit it.
-- **No rate limiting** on the HTTP API (unlike dev-environment's 600 req/min).
+- **Rate limiting is in-memory and per process** — optional
+  (`AGENT_CORE_API_RATE_LIMIT_PER_MINUTE`, off by default), keyed by socket
+  address, lost on restart and not shared between replicas. Put a real limiter
+  at the edge for anything stronger.
 - **No TLS** — the server speaks plain HTTP on loopback; deploy behind a TLS
   terminator if exposed.
 - **Timeouts do not preempt tool code** — a timed-out call is abandoned (its
@@ -394,7 +445,9 @@ only to agents whose input you trust. See [`MEMORY.md`](MEMORY.md).
   declares it) is reported per invocation but the router does not select
   models by cost and makes no cost-optimization claim.
 - **Tools are synchronous** — `execute` runs the plan inline in the calling
-  thread; the background worker dispatches one task at a time.
+  thread. The background worker dispatches on a small thread pool
+  (`AGENT_CORE_WORKER_CONCURRENCY`, default 1); tools are not isolated from
+  each other and share the process.
 - See [`LIMITATIONS.md`](LIMITATIONS.md) for the full list of missing
   functionality.
 

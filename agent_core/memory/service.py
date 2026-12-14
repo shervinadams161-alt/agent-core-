@@ -329,6 +329,7 @@ class MemoryService:
         kinds: Sequence[str] | None = None,
         tags: Sequence[str] | None = None,
         limit: int = 10,
+        offset: int = 0,
         include_superseded: bool = False,
     ) -> list[ScoredMemory]:
         """Rank the records ``actor`` may read; only permitted records are scored.
@@ -336,10 +337,89 @@ class MemoryService:
         A query with searchable terms returns only records matching at least
         one of them.  An empty query (or one made only of function words)
         lists the readable records by importance, confidence and recency.
+        ``offset`` skips that many ranked records (paging).
         """
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise ValidationError("limit must be a positive integer", details={"field": "limit"})
-        limit = min(limit, MAX_SEARCH_LIMIT)
+        self._validate_offset(offset)
+        return self._search(
+            actor=actor,
+            query=query,
+            owner_agent_id=owner_agent_id,
+            session_id=session_id,
+            scopes=scopes,
+            kinds=kinds,
+            tags=tags,
+            limit=min(limit, MAX_SEARCH_LIMIT),
+            offset=offset,
+            include_superseded=include_superseded,
+        )
+
+    @staticmethod
+    def _validate_offset(offset: int) -> None:
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ValidationError(
+                "offset must be a non-negative integer", details={"field": "offset"}
+            )
+
+    def search_page(
+        self,
+        *,
+        actor: MemoryActor,
+        query: str = "",
+        owner_agent_id: str | None = None,
+        session_id: str | None = None,
+        scopes: Sequence[MemoryScope | str] | None = None,
+        kinds: Sequence[str] | None = None,
+        tags: Sequence[str] | None = None,
+        limit: int = 10,
+        offset: int = 0,
+        include_superseded: bool = False,
+    ) -> tuple[list[ScoredMemory], bool]:
+        """One page of :meth:`search`; returns ``(records, has_more)``.
+
+        The ranking is deterministic, so consecutive pages of unchanged data
+        neither overlap nor skip.  One extra record is ranked to learn whether
+        another page exists without a second pass over the store.
+        """
+        if (
+            not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or not (1 <= limit <= MAX_SEARCH_LIMIT)
+        ):
+            raise ValidationError(
+                f"limit must be an integer between 1 and {MAX_SEARCH_LIMIT}",
+                details={"field": "limit"},
+            )
+        self._validate_offset(offset)
+        results = self._search(
+            actor=actor,
+            query=query,
+            owner_agent_id=owner_agent_id,
+            session_id=session_id,
+            scopes=scopes,
+            kinds=kinds,
+            tags=tags,
+            limit=limit + 1,
+            offset=offset,
+            include_superseded=include_superseded,
+        )
+        return results[:limit], len(results) > limit
+
+    def _search(
+        self,
+        *,
+        actor: MemoryActor,
+        query: str,
+        owner_agent_id: str | None,
+        session_id: str | None,
+        scopes: Sequence[MemoryScope | str] | None,
+        kinds: Sequence[str] | None,
+        tags: Sequence[str] | None,
+        limit: int,
+        offset: int,
+        include_superseded: bool,
+    ) -> list[ScoredMemory]:
         now = self._clock.now()
         self.expire_due(now=now)
         statuses: tuple[MemoryStatus, ...] = (
@@ -380,6 +460,7 @@ class MemoryService:
             query or "",
             now=now,
             limit=limit,
+            offset=offset,
             weights=self._weights,
             require_match=True,
         )

@@ -1,8 +1,9 @@
 # Known limitations and missing functionality
 
 This is the honest list for the repository at **Phase 2 (model router & AI
-provider integration)**. Nothing here is claimed to work; each item is either
-a deliberate scope boundary or a gap to close in a later phase.
+provider integration) plus Phase 3 Increments 1–5**. Nothing here is claimed to
+work; each item is either a deliberate scope boundary or a gap to close in a
+later phase.
 
 ## Implemented in Phase 2 (for contrast with the list below)
 
@@ -71,6 +72,52 @@ a deliberate scope boundary or a gap to close in a later phase.
 - `GET /v1/audit` (operator): category filter and cursor over the append-only
   event log.
 - Tool timeouts were already delivered in Increment 1.
+
+## Implemented in Phase 3 Increment 4 (observability, API hardening, configuration)
+
+- In-process metrics (counters, gauges, histograms) with Prometheus text
+  exposition, plus persisted statistics aggregated from the database at scrape
+  time; `GET /v1/metrics`, `GET /v1/metrics/prometheus`.
+- `GET /v1/diagnostics`: status, version, schema version, uptime, storage,
+  entity counts, stuck tasks, provider health, tool registry, recent errors and
+  the public configuration (without `db_path`).
+- `limit` / `offset` paging with a stable total order and a common envelope on
+  every list endpoint; newest-window paging for session messages and traces;
+  the audit endpoint keeps its cursor.
+- `X-Request-Id` accepted or generated, validated, echoed on every response,
+  attached to logs and used as the trace id; `X-Trace-Id` still overrides it.
+- Optional in-memory fixed-window rate limiter per client
+  (`AGENT_CORE_API_RATE_LIMIT_PER_MINUTE`, off by default) with `429`,
+  `Retry-After` and `X-RateLimit-*`.
+- `GET /v1/openapi.json` generated from the declarative route table; a
+  contract test asserts the router and the table are identical.
+- Environment profiles (`AGENT_CORE_ENV`): `production` requires an API token
+  and an operator key, refuses `DEBUG` logging and never registers the implicit
+  mock provider.
+- Provider key format validation at startup with an explicit opt-out for
+  proxies.
+- Centralized log redaction by field name **and** by credential-shaped value,
+  shared by the logger, the model context builder and diagnostics.
+- Agent status writes and configuration writes no longer clobber each other
+  (compare-and-set status, column-scoped configuration).
+
+## Implemented in Phase 3 Increment 5 (agent lifecycle and coordination)
+
+- `GET /v1/agents/{id}/health` (status, task counts, stuck tasks, recent
+  failures, activity, sessions, memory, granted/enabled/disabled tools,
+  pending approvals) and `GET /v1/agents/{id}/lifecycle` (the lifecycle event
+  stream).
+- `POST /v1/agents/{id}/initialize` (validates grants, `registered → ready`)
+  and operator-only, idempotent `POST /v1/agents/{id}/shutdown` (cancels the
+  agent's non-terminal tasks with their approvals, then suspends or archives).
+- Per-agent concurrency limit enforced inside the atomic claim
+  (`AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS`, default 1) — `409 agent_busy` for
+  a claim that loses — and a worker thread pool
+  (`AGENT_CORE_WORKER_CONCURRENCY`) so different agents run concurrently.
+- Queue view with blocked reasons (`agent_busy` among them), paged per list.
+- Orphaned agents (`busy` with no running task) are released during recovery.
+- Audit category `agent_lifecycle` for initialization, shutdown, degraded and
+  failed transitions.
 
 ## Deliberately out of scope (not implemented)
 
@@ -167,29 +214,36 @@ a deliberate scope boundary or a gap to close in a later phase.
   connection behind a lock; duplicate-execution prevention uses a conditional
   `UPDATE`, safe across threads sharing a database, not designed for a fleet.
 - **Synchronous execution** — `POST /v1/tasks/{id}/execute` runs the task
-  inline; the worker dispatches one task at a time in a single process.
+  inline in the calling thread. The worker can run several tasks at once on a
+  thread pool (`AGENT_CORE_WORKER_CONCURRENCY`), but everything shares one
+  process, one SQLite connection and one tool registry.
 - **Crash recovery assumes a single executor** — a dedicated worker recovers
   orphaned `running` tasks on start; the worker embedded next to the API does
   not, and the operator-triggered recovery cannot tell an orphan from a task
   executing elsewhere.
 - **Terminal tasks cannot be re-run** — `POST /v1/tasks/{id}/retry` only
   releases a `retry_scheduled` task.
-- **No per-agent serialization** — two tasks of the same agent can run
-  concurrently if they are executed from two API calls.
+- **Per-agent concurrency is a limit, not a queue discipline** — an agent runs
+  at most `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` tasks (default 1, enforced in
+  the claim). Raising it lets one agent's tasks run at the same time; there is
+  no fairness, no priority inheritance and no per-agent worker.
 - **Cancellation is cooperative, not preemptive** — a running tool call runs
   to completion and is recorded; only subsequent steps are skipped. No
   interrupt/rollback of an in-flight tool (tolerable: tools are safe
   in-process mocks).
 - **In-memory tracing** — bounded deque, lost on restart; no exporter.
-- **No pagination** on list endpoints beyond internal limits (`limit` on
-  events/traces/messages).
+- **Offset paging is not a snapshot** — every list endpoint pages with
+  `limit` / `offset` over a stable total order, but rows inserted before the
+  offset shift the page. Use the audit `cursor` when new events keep arriving.
 
 ## API and security limitations
 
 - **One shared bearer token**; no per-agent/user identity, no per-route authz
   beyond bearer + operator key.
 - **Operator actions disabled unless `AGENT_CORE_OPERATOR_KEY` is set**.
-- **No rate limiting, no TLS, no CORS** configuration.
+- **Rate limiting is optional, in-memory and per process** (off by default,
+  keyed by socket address, not shared between replicas); **no TLS, no CORS**
+  configuration.
 - **Plaintext SQLite** (no encryption at rest).
 - **Lazy approval expiry** only; enforced on every read/decide/cancel/evaluate.
 - **Model output is untrusted and not content-moderated** — no safety filter;
@@ -199,8 +253,10 @@ a deliberate scope boundary or a gap to close in a later phase.
   in-process.
 - **No API key rotation/secrets manager** — credentials via environment/secrets
   only.
-- **No request-id/correlation header propagation beyond `X-Trace-Id`** (and
-  the generated `request_id` on model invocations).
+- **Request ids are not propagated to providers or tools** — `X-Request-Id`
+  identifies a request inside this process (logs, events, response header); a
+  model invocation has its own `request_id`, and nothing is forwarded to an
+  upstream service.
 - **Tool enable state is process-local** — a disabled tool is enabled again
   after a restart; use the extension allowlist for a durable decision.
 - **The audit view does not redact payloads** — it filters and pages the event
@@ -311,16 +367,60 @@ a deliberate scope boundary or a gap to close in a later phase.
 - **Extension activation is programmatic** — there is no HTTP endpoint to
   list or activate extensions; an embedder calls
   `container.extensions.activate(...)` at startup.
-- **Audit categories are fixed** — the six categories are a constant mapping
-  in `events/contracts.py`; adding one is a code change, and events that
-  belong to no category are only visible through `GET /v1/events` or an
+- **Audit categories are fixed** — the seven categories are a constant
+  mapping in `events/contracts.py`; adding one is a code change, and events
+  that belong to no category are only visible through `GET /v1/events` or an
   unfiltered `GET /v1/audit`.
 - **The audit cursor is the event id** — ids are monotonic per database, so a
   cursor stays valid across restarts, but it is not a snapshot: events
   inserted between two page requests appear on the later page.
 
+## Observability and API hardening limitations (Phase 3 Increment 4)
+
+- **In-process metrics reset on restart** — request counts, latencies,
+  rate-limit rejections and worker cycle counters live in memory. The domain
+  figures (`agent_core_tasks`, `agent_core_tool_executions_total`, …) are
+  derived from the database at scrape time and therefore survive, but they are
+  `GROUP BY` scans: there is no incremental counter and no cache, so scrape at
+  a human pace.
+- **No OpenTelemetry, no push, no log shipping** — logs go to stdout, metrics
+  are pulled from two endpoints, and spans stay in a bounded in-memory deque.
+- **Rate limiting is a guard rail** — per process, per socket address, lost on
+  restart; forwarding headers are not trusted, so every client behind one
+  proxy shares a window.
+- **Redaction is best-effort** — it removes credential-shaped values and
+  registered secrets from logs, diagnostics and model context, but a secret
+  with an unusual shape placed in text can still pass.
+- **The OpenAPI document is generated, not hand-written** — it describes
+  paths, methods, auth and summaries; request and response schemas are not
+  modelled in detail.
+- **`production` is a startup profile, not a deployment** — it refuses insecure
+  settings; it does not add TLS, a secrets manager, per-user identity or
+  multi-tenancy.
+
+## Agent lifecycle and coordination limitations (Phase 3 Increment 5)
+
+- **Shutdown is cooperative** — a running tool call is not preempted; the task
+  stops at the next step boundary. The response says which tasks were running.
+- **The per-agent limit is global, not per agent** —
+  `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` applies to every agent; there is no
+  per-agent override, no fairness between agents and no priority inheritance
+  for a blocked agent's queue.
+- **Concurrency shares one process** — worker threads share the SQLite
+  connection (serialized behind a lock), the tool registry and the provider
+  clients. A tool that blocks a thread blocks that worker slot; there is no
+  isolation between concurrent tasks.
+- **Orphan recovery still assumes one executor** — an agent left `busy` is
+  released by the same recovery that resets interrupted tasks, with the same
+  caveat: it cannot tell an orphan from a task executing elsewhere.
+- **Health is a snapshot** — `GET /v1/agents/{id}/health` computes counts on
+  each call; it is not a history. Use the metrics endpoints for trends.
+- **The lifecycle stream is the event log** — it returns only lifecycle
+  events, paged by offset; it is not a separate journal.
+
 ## Operational
 
-- No metrics endpoint (Prometheus/OpenTelemetry); only JSON logs and the
-  in-memory tracer.
+- Metrics endpoints exist (`GET /v1/metrics`, `GET /v1/metrics/prometheus`)
+  and `GET /v1/diagnostics` summarises an instance, but there is no
+  OpenTelemetry exporter, no alerting and no log shipping.
 - No container image, systemd unit, or deployment manifests.

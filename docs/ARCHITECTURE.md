@@ -6,10 +6,15 @@
 > (`docs/MANAGEMENT_CORE_ROADMAP.md`) record what is being added on top of it;
 > the sections below are updated as each increment lands. Increment 1 (task
 > orchestration core) has landed — see
-> [Phase 3 layer](#phase-3-layer-task-orchestration-increment-1) — and
-> Increment 2 (memory core and session expiry) — see
+> [Phase 3 layer](#phase-3-layer-task-orchestration-increment-1) — Increment 2
+> (memory core and session expiry) — see
 > [Phase 3 layer: memory](#phase-3-layer-memory-and-session-expiry-increment-2)
-> and [`MEMORY.md`](MEMORY.md).
+> and [`MEMORY.md`](MEMORY.md) — Increment 3 (tool governance, extensions and
+> audit), Increment 4
+> ([observability and API hardening](#phase-3-layer-observability-and-api-hardening-increment-4),
+> [`OBSERVABILITY.md`](OBSERVABILITY.md)) and Increment 5
+> ([agent lifecycle and coordination](#phase-3-layer-agent-lifecycle-and-coordination-increment-5),
+> [`TASKS.md`](TASKS.md)).
 
 SELF Agent Core is a layered, dependency-injected runtime. Every boundary is
 a typed Protocol so implementations can be replaced (and tests can inject
@@ -285,11 +290,100 @@ Persistence additions (migration v5 `approval_risk_level`):
 `approvals.risk` (`NOT NULL DEFAULT 'high'`, so approvals created before risk
 levels existed backfill to the conservative level).
 
+### Phase 3 layer: observability and API hardening (Increment 4)
+
+```
+   request ──▶ api/server.py handle()
+                 1. request id   observability/context.py   (validate / generate / bind / echo)
+                 2. rate limit   observability/ratelimit.py (optional, before auth and routing)
+                 3. auth + route api/router.py              (returns the route template)
+                 4. handler     api/routes.py               (paged lists via api/pagination.py)
+                 5. metrics     observability/metrics.py    (count + duration by route template)
+
+   GET /v1/metrics ──▶ metrics.snapshot()            in-process counters / gauges / histograms
+                   └─▶ statistics.snapshot()         GROUP BY aggregates over SQLite
+   GET /v1/metrics/prometheus ──▶ both, text exposition
+   GET /v1/diagnostics ──▶ observability/diagnostics.py (status, storage, entities, stuck tasks,
+                                                     worker, providers, tools, recent errors,
+                                                     public configuration without db_path)
+   GET /v1/openapi.json ──▶ api/openapi.py ROUTES (the table api/routes.py registers from)
+```
+
+- **Request identity** (`observability/context.py`): `X-Request-Id` is
+  validated or generated, bound to a `contextvars` variable, echoed on every
+  response and attached to every log record; it is the trace id of the
+  request's events unless `X-Trace-Id` is supplied.
+- **Rate limiting** (`observability/ratelimit.py`): optional fixed window per
+  client, in memory, before authentication and routing.
+- **Metrics** (`observability/metrics.py`) hold only what the database cannot
+  know; **statistics** (`observability/statistics.py`) aggregate the domain
+  figures from persisted rows at scrape time, so they survive a restart and
+  cannot drift. Labels are bounded sets (method, route template, status,
+  outcome, provider, model, tool, error code).
+- **Redaction** (`observability/redaction.py`) is the single source of truth
+  for the logger, the model context builder and diagnostics: by field name and
+  by credential-shaped value, plus the secrets registered at startup.
+- **Pagination** (`api/pagination.py`): `limit` / `offset` with one envelope;
+  repositories order by a unique key (`timestamp_order_sql` makes stored
+  ISO-8601 text sort chronologically). Messages and traces are newest-window
+  lists.
+- **OpenAPI** (`api/openapi.py`): the route table is data; the router is
+  registered from it and a test asserts they are identical, in order.
+- **Profiles** (`config.py`): `AGENT_CORE_ENV`; `production` fails closed and
+  `bootstrap.py` passes `include_mock_default=not settings.is_production`.
+- **Provider key validation** (`providers/config.py`): format checked at
+  startup, explicit opt-out for proxies, the key never in the error.
+
+### Phase 3 layer: agent lifecycle and coordination (Increment 5)
+
+```
+        ┌──────────────────────────────┐        ┌───────────────────────────────┐
+        │ api/routes.py                │        │ agents/lifecycle.py           │
+        │ POST .../initialize          │───────▶│ AgentLifecycleService         │
+        │ POST .../shutdown (operator) │        │ initialize · shutdown         │
+        │ GET  .../health · /lifecycle │        │ health · lifecycle            │
+        └──────────────┬───────────────┘        └───────┬───────────────┬───────┘
+                       │                                │               │
+                       │                    agents/service.py     tasks/service.py
+                       │                    validate grants       cancel tasks + approvals
+                       │                    status transition     recover_orphaned_agents
+                       ▼                                │               │
+        ┌──────────────────────────────┐                ▼               ▼
+        │ agents/events.py             │        ┌───────────────────────────────┐
+        │ agent.initialized · ready ·  │        │ tasks/queue.py                │
+        │ degraded · failed · shutdown │        │ runnable · blocked (agent_busy)│
+        │ _requested/_completed        │        │ due_retries · view            │
+        └──────────────────────────────┘        └───────────────┬───────────────┘
+                                                                │
+                                                ┌───────────────▼───────────────┐
+                                                │ persistence/repositories.py   │
+                                                │ claim(max_running_per_agent)  │
+                                                │ reclaim_for_resume(…)         │
+                                                └───────────────▲───────────────┘
+                                                                │
+                                                ┌───────────────┴───────────────┐
+                                                │ runtime/worker.py             │
+                                                │ ThreadPoolExecutor            │
+                                                │ _dispatch → skipped on busy   │
+                                                └───────────────────────────────┘
+```
+
+- `AgentLifecycleService` composes the existing services; it adds guarded
+  sequences and lifecycle events, not a new state machine.
+- The per-agent limit is part of the claim statement
+  (`UPDATE tasks … WHERE id = ? AND status = 'queued' AND (SELECT COUNT(*) …) < ?`),
+  so it holds across threads and processes; the loser gets `AgentBusyError`.
+- The worker uses a thread pool only when a cycle has more than one runnable
+  task; `_dispatch` never raises and turns a lost claim into a `skipped`
+  outcome.
+- A configuration write (`AgentRepository.update_config`) is column-scoped:
+  it never touches `status`, which stays compare-and-set.
+
 ### Responsibility of each module
 
 | Module | Responsibility | Does **not** do |
 |---|---|---|
-| `agents/` | Register agents, fetch config, transition lifecycle, operator-only tool grants | Execute tasks |
+| `agents/` | Register agents, fetch config, transition lifecycle, operator-only tool grants, guarded initialize / shutdown / health / lifecycle stream (`lifecycle.py`), lifecycle events (`events.py`) | Execute tasks |
 | `sessions/` | Session lifecycle bound to one agent (deadlines, `expire_due`); `ConversationService` for the persisted transcript (ordered, deduplicated, no system role) | Own tasks; call models; extend a deadline on activity |
 | `memory/` | Memory records: explicit access rules, retrieval ranking, store protocol, validation, conflict policies, expiry, retention, events | Store bytes (that is the store); inject itself into prompts (that is `runtime/`) |
 | `tasks/` | Task creation (input plan validation, scheduling metadata), lifecycle transitions, append-only transition log, history, approval lifecycle, attempts and retries, step checkpoints (`steps.py`), queue view (`queue.py`) | Run tools |
@@ -302,8 +396,8 @@ levels existed backfill to the conservative level).
 | `providers/` | `ModelProvider` protocol, request/response models, `MockProvider`, `AnthropicProvider`, `GeminiProvider` (Google AI Studio; both stdlib HTTP + SSE), `ProviderRegistry` with health, `ModelRouter` (deterministic selection, capabilities, explicit fallback, bounded retries), retry policy, HTTP transport abstraction | Contain agent/task business rules; decide permissions |
 | `context/` | Phase 1 structural `ExecutionContext` + Phase 2 `ModelContextBuilder` (token budget, truncation strategies, secret redaction) | Persist state; call providers |
 | `tasks/proposals.py` | Persist model tool-call proposals, ordered per task, CAS status transitions, cancellation | Execute proposals |
-| `observability/` | Structured JSON logger (redacting known secrets), `Tracer` with trace ids and timed spans | Ship to external collectors |
-| `api/` | Versioned `/v1` HTTP surface, auth, body-size limit, JSON error mapping, CLI | Contain domain logic |
+| `observability/` | Structured JSON logger, centralized redaction (`redaction.py`), request identity (`context.py`), `Tracer` with trace ids and timed spans, in-process metrics + Prometheus exposition (`metrics.py`), persisted statistics (`statistics.py`), rate limiter (`ratelimit.py`), diagnostics (`diagnostics.py`) | Ship to external collectors; hold domain state |
+| `api/` | Versioned `/v1` HTTP surface, request id, rate limit, auth, body-size limit, paging (`pagination.py`), declarative route table + OpenAPI (`openapi.py`), JSON error mapping, CLI | Contain domain logic |
 | `lifecycle/` | Immutable transition tables + `StateMachine.require` | Mutate entities |
 
 ## Dependency injection
@@ -312,8 +406,12 @@ levels existed backfill to the conservative level).
 builds a `Container` holding: `settings`, `db`, `uow`, `registry`, `events`,
 `tracer`, `logger`, `agents`, `sessions`, `approvals`, `tasks`, `runtime`,
 `clock`, `memories`, `memory_store`, in Phase 2 `providers`, `router`,
-`conversation`, `proposals`, `model_context_builder`, `model_runner`, and in
-Phase 3 `steps`, `queue`, `worker`. Services accept their collaborators as
+`conversation`, `proposals`, `model_context_builder`, `model_runner`, in
+Phase 3 `steps`, `queue`, `worker`, and in Increments 4–5 `metrics`,
+`statistics`, `rate_limiter` (`None` when disabled), `diagnostics` and
+`agent_lifecycle`. It registers the API token, the operator key and the
+provider keys as redaction secrets, and `close()` stops a running worker
+before closing the unit of work. Services accept their collaborators as
 constructor arguments:
 
 - repositories are Protocols (`AgentRepository`, `TaskRepository`, …) so the
@@ -333,7 +431,8 @@ constructor arguments:
 
 ## Request → execution data flow
 
-1. HTTP request hits `ApiServer.handle` → bearer check → `Router` dispatch.
+1. HTTP request hits `ApiServer.handle` → request id bound (and echoed) →
+   optional rate limiter → `Router` dispatch → bearer check.
 2. Handler parses/validates JSON and calls exactly one service method.
 3. Services enforce validation, lifecycle transitions (via `lifecycle/`),
    persist through repositories, and emit events through `EventBus`.

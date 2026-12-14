@@ -63,6 +63,52 @@ class EventType:
     TOOL_DISABLED = "tool.disabled"
     EXTENSION_ACTIVATED = "extension.activated"
     EXTENSION_DEACTIVATED = "extension.deactivated"
+    # ---- Phase 3 Increment 5: agent lifecycle ----
+    AGENT_INITIALIZED = "agent.initialized"
+    AGENT_READY = "agent.ready"
+    AGENT_DEGRADED = "agent.degraded"
+    AGENT_FAILED = "agent.failed"
+    AGENT_SHUTDOWN_REQUESTED = "agent.shutdown_requested"
+    AGENT_SHUTDOWN_COMPLETED = "agent.shutdown_completed"
+    AGENT_SUSPENDED = "agent.suspended"
+    AGENT_ARCHIVED = "agent.archived"
+
+
+#: The agent lifecycle, as a stream of named phases.  ``created`` is the
+#: registration event: an agent comes into existence as ``registered``.
+AGENT_LIFECYCLE_EVENT_TYPES: dict[str, str] = {
+    "created": EventType.AGENT_REGISTERED,
+    "initialized": EventType.AGENT_INITIALIZED,
+    "ready": EventType.AGENT_READY,
+    "degraded": EventType.AGENT_DEGRADED,
+    "failed": EventType.AGENT_FAILED,
+    "shutdown_requested": EventType.AGENT_SHUTDOWN_REQUESTED,
+    "shutdown_completed": EventType.AGENT_SHUTDOWN_COMPLETED,
+    "suspended": EventType.AGENT_SUSPENDED,
+    "archived": EventType.AGENT_ARCHIVED,
+}
+
+#: Status a lifecycle event is emitted for when an agent enters that status
+#: (``busy`` and ``registered`` have no lifecycle event of their own).
+AGENT_STATUS_LIFECYCLE_EVENT_TYPES: dict[str, str] = {
+    "ready": EventType.AGENT_READY,
+    "failed": EventType.AGENT_FAILED,
+    "suspended": EventType.AGENT_SUSPENDED,
+    "archived": EventType.AGENT_ARCHIVED,
+}
+
+
+def agent_status_lifecycle_event_type(status: Any) -> str | None:
+    """The lifecycle event for entering ``status``, or ``None``."""
+    return AGENT_STATUS_LIFECYCLE_EVENT_TYPES.get(str(getattr(status, "value", status)))
+
+
+def agent_lifecycle_phase(event_type: str) -> str | None:
+    """The lifecycle phase name an event type stands for, or ``None``."""
+    for phase, name in AGENT_LIFECYCLE_EVENT_TYPES.items():
+        if name == event_type:
+            return phase
+    return None
 
 
 #: Audit views over the append-only event log: category -> event type names.
@@ -102,6 +148,17 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.SESSION_CREATED,
         EventType.SESSION_STATUS_CHANGED,
         EventType.SESSION_EXPIRED,
+    ),
+    "agent_lifecycle": (
+        EventType.AGENT_STATUS_CHANGED,
+        EventType.AGENT_INITIALIZED,
+        EventType.AGENT_READY,
+        EventType.AGENT_DEGRADED,
+        EventType.AGENT_FAILED,
+        EventType.AGENT_SHUTDOWN_REQUESTED,
+        EventType.AGENT_SHUTDOWN_COMPLETED,
+        EventType.AGENT_SUSPENDED,
+        EventType.AGENT_ARCHIVED,
     ),
     "tasks": (
         EventType.TASK_CREATED,

@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from .agents.lifecycle import AgentLifecycleService
 from .agents.service import AgentService
 from .clock import Clock, SystemClock
 from .config import Settings
@@ -25,7 +26,12 @@ from .context.tokens import ContextBudget, TruncationStrategy
 from .events.bus import EventBus
 from .memory.service import MemoryService
 from .memory.store import MemoryStore
+from .observability.diagnostics import Diagnostics
 from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
+from .observability.metrics import MetricsRegistry
+from .observability.ratelimit import FixedWindowRateLimiter
+from .observability.redaction import register_secrets
+from .observability.statistics import PersistedStatistics
 from .observability.tracing import Tracer
 from .persistence.database import SqliteDatabase
 from .persistence.memory_store import SqliteMemoryStore
@@ -89,8 +95,16 @@ class Container:
     worker: TaskWorker | None = None
     model_context_builder: ModelContextBuilder | None = None
     model_runner: ModelTaskRunner | None = None
+    # ---- Phase 3 Increments 4-5: observability and agent lifecycle ----
+    agent_lifecycle: AgentLifecycleService | None = None
+    metrics: MetricsRegistry | None = None
+    statistics: PersistedStatistics | None = None
+    rate_limiter: FixedWindowRateLimiter | None = None
+    diagnostics: Diagnostics | None = None
 
     def close(self) -> None:
+        if self.worker is not None and self.worker.running:
+            self.worker.stop()  # never close the database under a running loop
         self.uow.close()
 
 
@@ -194,12 +208,15 @@ def default_provider_registry(
 
     Environment variables are read only for provider configuration; credentials
     stay inside the provider instance and never enter the container's public
-    configuration snapshot.
+    configuration snapshot.  The implicit ``mock`` provider that makes a fresh
+    checkout work offline is **not** registered under the ``production``
+    profile: there, a mock provider exists only if ``AGENT_CORE_MOCK_PROVIDERS``
+    names one explicitly.
     """
     source: Mapping[str, str] = os.environ if env is None else env
     registry = ProviderRegistry(clock=clock)
     try:
-        configs = provider_configs_from_env(source)
+        configs = provider_configs_from_env(source, include_mock_default=not settings.is_production)
     except Exception:
         # Provider configuration errors are surfaced when the container is built.
         raise
@@ -328,10 +345,17 @@ def build_container(
         clock=clock,
         retry_base_delay_seconds=settings.task_retry_base_delay_seconds,
         retry_max_delay_seconds=settings.task_retry_max_delay_seconds,
+        agent_max_concurrent_tasks=settings.agent_max_concurrent_tasks,
     )
 
     providers = provider_registry or default_provider_registry(
         settings, env=env, clock=clock, logger=log
+    )
+    # Every credential this process holds becomes a known secret for the shared
+    # redactor, so it is scrubbed from logs, diagnostics and model context even
+    # when it does not look like a credential.
+    register_secrets(
+        (settings.api_token, settings.operator_key, *(c.api_key for c in providers.configs()))
     )
     model_router = router or default_model_router(settings, providers, logger=log)
     model_context_builder = context_builder or default_model_context_builder(settings, env=env)
@@ -371,6 +395,13 @@ def build_container(
         steps=steps,
     )
     queue = TaskQueue(tasks, clock=clock)
+    metrics = MetricsRegistry(clock=clock)
+    statistics = PersistedStatistics(db)
+    rate_limiter = (
+        FixedWindowRateLimiter(settings.api_rate_limit_per_minute)
+        if settings.api_rate_limit_per_minute > 0
+        else None
+    )
     worker = TaskWorker(
         queue=queue,
         tasks=tasks,
@@ -380,6 +411,8 @@ def build_container(
         logger=log,
         poll_interval_seconds=settings.worker_poll_interval_seconds,
         batch_size=settings.worker_batch_size,
+        concurrency=settings.worker_concurrency,
+        metrics=metrics,
         # Embedded next to an API that can execute tasks directly, so a
         # running task is not necessarily an orphan.
         recover_on_start=False,
@@ -411,4 +444,28 @@ def build_container(
         model_runner=model_runner,
         memories=memories,
         memory_store=resolved_memory_store,
+        agent_lifecycle=AgentLifecycleService(
+            uow,
+            agents=agents,
+            tasks=tasks,
+            registry=tool_registry,
+            memory_store=resolved_memory_store,
+            providers=providers,
+            events=events,
+            clock=clock,
+            stuck_after_seconds=settings.diagnostics_stuck_task_seconds,
+        ),
+        metrics=metrics,
+        statistics=statistics,
+        rate_limiter=rate_limiter,
+        diagnostics=Diagnostics(
+            db,
+            statistics=statistics,
+            metrics=metrics,
+            settings=settings,
+            clock=clock,
+            providers=providers,
+            registry=tool_registry,
+            worker=worker,
+        ),
     )

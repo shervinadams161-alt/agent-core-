@@ -7,7 +7,9 @@ paths:
 * attempt bookkeeping (one ``task_attempts`` row per execution attempt);
 * bounded retries: a retryable failure with attempts left parks the task as
   ``retry_scheduled`` instead of failing it terminally;
-* agent restore from ``busy`` to ``ready`` (never overriding a suspension);
+* agent restore from ``busy`` to ``ready`` (never overriding a suspension),
+  with the matching lifecycle event, and ``agent.degraded`` when a task of an
+  active agent fails terminally;
 * approval parking that reuses a pending approval only for identical arguments;
 * denial recording (``tool_executions`` row + ``tool.denied`` event).
 
@@ -20,6 +22,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+from ..agents.events import emit_agent_degraded, emit_agent_status_changed
 from ..clock import Clock
 from ..errors import ConflictError
 from ..events.bus import EventBus
@@ -232,6 +235,8 @@ class RuntimeSupport:
                 done = current
         except ConflictError:
             done = self._tasks.get(task_id)
+        if done.status in (TaskStatus.FAILED, TaskStatus.TIMED_OUT):
+            self._emit_degraded(done, error, trace_id)
         self._release_agent_after_task(done, trace_id=trace_id)
         return ExecutionReport(
             task=done,
@@ -245,6 +250,20 @@ class RuntimeSupport:
             return
         self._release_busy_agent(
             task.agent_id, trace_id=trace_id, reason=f"task {task.id} {task.status.value}"
+        )
+
+    def _emit_degraded(self, task: Task, error: dict[str, Any] | None, trace_id: str) -> None:
+        """``agent.degraded`` when a task of an active agent failed terminally."""
+        agent = self._uow.agents.get(task.agent_id)
+        if agent is None or agent.status not in (AgentStatus.READY, AgentStatus.BUSY):
+            return
+        emit_agent_degraded(
+            self._events,
+            agent_id=agent.id,
+            task_id=task.id,
+            error_code=(error or {}).get("code"),
+            trace_id=trace_id,
+            occurred_at=self._clock.now(),
         )
 
     def _release_busy_agent(self, agent_id: str, *, trace_id: str, reason: str) -> None:
@@ -272,15 +291,15 @@ class RuntimeSupport:
         # runtime's stale read instead of being silently overwritten.
         if not self._uow.agents.update_status(updated, expected_status=agent.status):
             return
-        self._events.emit(
-            Event(
-                event_type=EventType.AGENT_STATUS_CHANGED,
-                aggregate_type="agent",
-                aggregate_id=updated.id,
-                payload={"from": agent.status.value, "to": target.value, "reason": reason},
-                trace_id=trace_id,
-                occurred_at=now,
-            )
+        emit_agent_status_changed(
+            self._events,
+            agent_id=updated.id,
+            previous=agent.status,
+            target=target,
+            reason=reason,
+            actor="runtime",
+            trace_id=trace_id,
+            occurred_at=now,
         )
 
     # -- approval parking --------------------------------------------------------

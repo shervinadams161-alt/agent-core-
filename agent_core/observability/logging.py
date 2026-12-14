@@ -1,7 +1,12 @@
 """Minimal structured JSON logging (stdlib only).
 
 Every record is a single line: ``{"ts", "level", "logger", "message", "fields"}``.
-Secrets are never passed in; the HTTP layer also redacts known-sensitive keys.
+
+Redaction is centralized in :mod:`agent_core.observability.redaction`: fields
+whose *name* looks like a credential are removed, and credential-shaped
+*values* (plus every registered secret) are replaced wherever they appear —
+in the message as well as in the fields.  The request id bound to the current
+context (:mod:`agent_core.observability.context`) is attached automatically.
 """
 
 from __future__ import annotations
@@ -12,6 +17,9 @@ import threading
 from datetime import UTC, datetime
 from enum import IntEnum
 from typing import Any, TextIO
+
+from .context import current_request_id
+from .redaction import redact_fields, redact_text
 
 
 class LogLevel(IntEnum):
@@ -26,31 +34,6 @@ class LogLevel(IntEnum):
             return cls[name.upper()]
         except KeyError as exc:
             raise ValueError(f"unknown log level: {name!r}") from exc
-
-
-_SENSITIVE_KEYS = frozenset(
-    {
-        "token",
-        "authorization",
-        "api_token",
-        "operator_key",
-        "x-operator-key",
-        "password",
-        "secret",
-        "approval_token",
-    }
-)
-
-
-def _redact(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            k: ("[redacted]" if str(k).lower() in _SENSITIVE_KEYS else _redact(v))
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact(v) for v in value]
-    return value
 
 
 class JsonLogger:
@@ -76,12 +59,16 @@ class JsonLogger:
     def _emit(self, level: LogLevel, message: str, **fields: Any) -> None:
         if level < self.level:
             return
+        merged: dict[str, Any] = {**self._bound, **fields}
+        request_id = current_request_id()
+        if request_id is not None:
+            merged.setdefault("request_id", request_id)
         record = {
             "ts": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "level": level.name,
             "logger": self.name,
-            "message": message,
-            "fields": _redact({**self._bound, **fields}),
+            "message": redact_text(message),
+            "fields": redact_fields(merged),
         }
         line = json.dumps(record, default=str, separators=(",", ":"))
         with self._lock:

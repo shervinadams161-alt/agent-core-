@@ -36,14 +36,21 @@ Environment variables (all optional; safe defaults apply):
   disabled
 * ``AGENT_CORE_GEMINI_THINKING_LEVEL`` — optional ``minimal``/``low``/
   ``medium``/``high``/``xhigh`` sent as ``thinkingConfig.thinkingLevel``
+* ``AGENT_CORE_ANTHROPIC_SKIP_KEY_VALIDATION`` / ``AGENT_CORE_GEMINI_SKIP_KEY_VALIDATION``
+  — ``true`` to accept a key that is not in the provider's native format
+  (a compatible proxy that issues its own keys)
 
 Validation happens at configuration time (:meth:`ProviderConfig.validate`), so
 a misconfigured provider fails loudly at startup with a ``ConfigError`` instead
-of at the first model call.
+of at the first model call.  A key that is present but cannot be in the
+provider's format is such a misconfiguration: it is rejected at startup unless
+the matching ``*_SKIP_KEY_VALIDATION`` variable opts out explicitly.  The error
+never contains the key or any part of it.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -52,6 +59,19 @@ from ..errors import ConfigError
 from .gemini import THINKING_LEVELS as GEMINI_THINKING_LEVELS
 
 SUPPORTED_PROVIDER_KINDS = frozenset({"mock", "anthropic", "gemini"})
+
+#: Native credential shapes, checked at startup.  These are format checks, not
+#: authenticity checks: a well-formed key can still be revoked or wrong.
+ANTHROPIC_KEY_RE = re.compile(r"^sk-ant-[A-Za-z0-9_\-]{16,}$")
+GEMINI_KEY_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^AIza[0-9A-Za-z_\-]{30,}$"),  # Google AI Studio API key
+    re.compile(r"^AQ\.[0-9A-Za-z_\-]{20,}$"),  # Google authorization (auth) key
+)
+#: Environment variable that opts a provider out of the format check.
+SKIP_KEY_VALIDATION_ENV = {
+    "anthropic": "AGENT_CORE_ANTHROPIC_SKIP_KEY_VALIDATION",
+    "gemini": "AGENT_CORE_GEMINI_SKIP_KEY_VALIDATION",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +121,8 @@ class ProviderConfig:
     cooldown_seconds: float = 30.0
     priority: int = 100
     extra: dict[str, Any] = field(default_factory=dict)
+    #: True when a compatible proxy issues keys in a non-native format.
+    skip_key_validation: bool = False
 
     def validate(self) -> None:
         if not self.name or not self.name.strip():
@@ -138,6 +160,39 @@ class ProviderConfig:
             base_delay_seconds=self.retry_base_delay_seconds,
             max_delay_seconds=self.retry_max_delay_seconds,
         ).validate()
+        self._validate_api_key()
+
+    def _validate_api_key(self) -> None:
+        """Reject a credential that cannot be in this provider kind's format.
+
+        Only the *format* is checked, and only when a key is present.  A
+        missing key is not a startup error: the provider registers as
+        unavailable (``credentials_missing``) and every call fails explicitly.
+        Compatible proxies opt out with ``skip_key_validation``.  Neither the
+        message nor ``details`` ever contains the key or a part of it.
+        """
+        if self.kind == "mock" or self.skip_key_validation or not self.api_key:
+            return
+        if self.kind == "anthropic":
+            matches = bool(ANTHROPIC_KEY_RE.match(self.api_key))
+            expected = "sk-ant-…"
+        else:
+            matches = any(pattern.match(self.api_key) for pattern in GEMINI_KEY_RES)
+            expected = "AIza… or AQ.…"
+        if matches:
+            return
+        skip_env = SKIP_KEY_VALIDATION_ENV[self.kind]
+        raise ConfigError(
+            f"provider {self.name!r} ({self.kind}) API key is not in the {self.kind} format "
+            f"(expected {expected}); set {skip_env}=true for a compatible proxy that issues "
+            "its own keys",
+            details={
+                "provider": self.name,
+                "kind": self.kind,
+                "field": f"AGENT_CORE_{self.kind.upper()}_API_KEY",
+                "skip_validation": skip_env,
+            },
+        )
 
     def retry_policy(self) -> RetryPolicy:
         return RetryPolicy(
@@ -165,6 +220,7 @@ class ProviderConfig:
             "cooldown_seconds": self.cooldown_seconds,
             "priority": self.priority,
             "api_key_configured": self.has_credentials,
+            "key_validation_skipped": self.skip_key_validation,
         }
 
 
@@ -286,6 +342,7 @@ def provider_configs_from_env(
             max_retries=max_retries,
             retry_base_delay_seconds=retry_base,
             extra=extra,
+            skip_key_validation=_env_bool(env, SKIP_KEY_VALIDATION_ENV["anthropic"], False),
         )
         cfg.validate()
         configs.append(cfg)
@@ -313,6 +370,7 @@ def provider_configs_from_env(
             max_retries=max_retries,
             retry_base_delay_seconds=retry_base,
             extra=gemini_extra,
+            skip_key_validation=_env_bool(env, SKIP_KEY_VALIDATION_ENV["gemini"], False),
         )
         gcfg.validate()
         configs.append(gcfg)
@@ -340,6 +398,9 @@ def provider_configs_from_env(
 
 
 __all__ = [
+    "ANTHROPIC_KEY_RE",
+    "GEMINI_KEY_RES",
+    "SKIP_KEY_VALIDATION_ENV",
     "SUPPORTED_PROVIDER_KINDS",
     "ProviderConfig",
     "RetryPolicy",

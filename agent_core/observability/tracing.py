@@ -104,9 +104,17 @@ class Tracer:
         with self._lock:
             return [s for s in self._spans if s.trace_id == trace_id]
 
-    def recent(self, limit: int = 100) -> list[Span]:
+    def recent(self, limit: int = 100, *, offset: int = 0) -> list[Span]:
+        """Up to ``limit`` spans, oldest → newest, ending ``offset`` spans
+        before the newest one (offset 0 is the most recent window)."""
         with self._lock:
-            return list(self._spans)[-limit:]
+            spans = list(self._spans)
+        end = max(0, len(spans) - max(0, offset))
+        start = max(0, end - max(0, limit))
+        return spans[start:end]
 
-    def export(self, limit: int = 200) -> list[dict[str, Any]]:
-        return [{**s.to_dict(), "recorded_at": format_iso(utcnow())} for s in self.recent(limit)]
+    def export(self, limit: int = 200, *, offset: int = 0) -> list[dict[str, Any]]:
+        recorded_at = format_iso(utcnow())
+        return [
+            {**s.to_dict(), "recorded_at": recorded_at} for s in self.recent(limit, offset=offset)
+        ]

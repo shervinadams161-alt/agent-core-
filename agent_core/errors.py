@@ -61,6 +61,12 @@ class DuplicateExecutionError(ConflictError):
     code = "duplicate_execution"
 
 
+class AgentBusyError(ConflictError):
+    """The agent already runs as many tasks as its concurrency limit allows."""
+
+    code = "agent_busy"
+
+
 class PermissionDeniedError(AgentCoreError):
     """The agent is not granted the requested tool/capability (default-deny)."""
 

@@ -112,9 +112,16 @@ class ConversationService:
             )
         return added
 
-    def history(self, session_id: str, *, limit: int = DEFAULT_HISTORY_LIMIT) -> list[Message]:
-        """Return the session transcript oldest → newest."""
-        return self._uow.messages.list(session_id=session_id, limit=limit)
+    def history(
+        self, session_id: str, *, limit: int = DEFAULT_HISTORY_LIMIT, offset: int = 0
+    ) -> list[Message]:
+        """Return the session transcript oldest → newest.
+
+        ``limit`` / ``offset`` count back from the newest message: the window
+        ends ``offset`` messages before the end of the transcript, so page one
+        is the most recent ``limit`` messages in conversation order.
+        """
+        return self._uow.messages.list(session_id=session_id, limit=limit, offset=offset)
 
     def find_by_dedupe(self, session_id: str, dedupe_key: str) -> Message | None:
         return self._uow.messages.get_by_dedupe(session_id=session_id, dedupe_key=dedupe_key)

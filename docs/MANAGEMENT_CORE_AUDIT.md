@@ -355,3 +355,45 @@ New suites: tool risk (policy matrix and runtime), tool governance (registry,
 grants, runtime, model runner, API), output validation, extension host,
 audit API and repository filtering, migration v5, and the extension settings
 in `test_configuration.py`.
+
+## 10. Update after Increment 4 (2026-12-14)
+
+Sections 1–6 remain the baseline audit of PR #1 head `15621d9`. This section
+records what Increment 4 of the roadmap changed (see
+`docs/MANAGEMENT_CORE_ROADMAP.md` and `docs/OBSERVABILITY.md`).
+
+| Area | Baseline | After Increment 4 |
+|---|---|---|
+| I. Configuration and secret management | Partial — no profiles, no key validation, key-name-only log redaction | `AGENT_CORE_ENV` profiles (`production` requires an API token and an operator key, refuses `DEBUG`, no implicit mock provider); provider key format validated at startup with an explicit opt-out; centralized redaction by field name **and** credential-shaped value, plus exact-match replacement of registered secrets; `to_public_dict(include_paths=…)` |
+| J. Logging, monitoring and observability | Partial — JSON logs, in-memory tracer, no metrics or diagnostics | In-process metrics with Prometheus exposition, persisted statistics aggregated from the database at scrape time, `GET /v1/metrics`, `GET /v1/metrics/prometheus`, `GET /v1/diagnostics` (stuck tasks, provider health, recent errors, public configuration without `db_path`); request identity (`X-Request-Id` validated, echoed, logged, used as trace id) |
+| K. API and internal communication | Partial — no paging, no request id, no rate limiting, hand-maintained inventory | `limit` / `offset` paging with a common envelope and a stable total order on every list endpoint (newest-window paging for messages and traces; audit keeps its cursor); `GET /v1/openapi.json` generated from the route table with a router/table parity test; optional per-client rate limiter with `429`, `Retry-After` and `X-RateLimit-*` |
+| Debt 7 (key-name-only logger redaction) | open | fixed — `observability/redaction.py` is the single source of truth for logs, model context and diagnostics |
+| Debt 9 (no pagination) | open | fixed — `api/pagination.py`; every list endpoint pages |
+| Debt 3 (agent status writes) | fixed in Increment 1 | strengthened — configuration writes are column-scoped and can no longer overwrite a concurrent status change |
+| Debt 2, 4, 5, 6, 8, 10 | — | unchanged (10 is partly addressed: provider health and traces are still in-memory, but persisted statistics now come from the database) |
+
+Test status after Increment 4 (executed in this session, offline): the
+Increment 4 suites pass on their own — redaction (61), metrics (19), rate
+limiting (13), persisted statistics (15), pagination (48), OpenAPI/route
+parity (21), API hardening (36), environment profile and key validation (55);
+`ruff format --check`, `ruff check` and `mypy` clean. The full-suite count
+after Increment 5 is recorded in §11.
+
+## 11. Update after Increment 5 (2026-12-14)
+
+Sections 1–6 remain the baseline audit of PR #1 head `15621d9`. This section
+records what Increment 5 of the roadmap changed (see
+`docs/MANAGEMENT_CORE_ROADMAP.md`, `docs/LIFECYCLE.md` and `docs/TASKS.md`).
+
+| Area | Baseline | After Increment 5 |
+|---|---|---|
+| A. Agent lifecycle management | Partial — state machine and operator transitions only; no initialization, shutdown, health or lifecycle view; no per-agent serialization | `AgentLifecycleService`: `POST /v1/agents/{id}/initialize` (validates grants against the registry), operator-only idempotent `POST /v1/agents/{id}/shutdown` (cancels the agent's non-terminal tasks with their approvals, then suspends or archives), `GET /v1/agents/{id}/health`, `GET /v1/agents/{id}/lifecycle`; eight lifecycle event types and the `agent_lifecycle` audit category; per-agent concurrency limit enforced inside the atomic claim (`409 agent_busy`), worker thread pool, queue blocked reasons, orphaned-agent recovery |
+| B. Task management | "Still open: per-agent serialization" (after Increment 1) | Closed — `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` (default 1) in the claim statement; `running_count(s)`, `status_counts`, `count_queued`; paged task list. Still open: multi-process workers, re-running terminal tasks |
+| F. Execution orchestration | "the worker executes one task at a time" | `AGENT_CORE_WORKER_CONCURRENCY` (1..32) with a thread pool; a claim that loses a race is a `skipped` outcome, not an error. Still open: isolation between concurrent tasks |
+| G. Audit trails | six categories | seven — `agent_lifecycle` added for initialization, shutdown, degraded and failed transitions |
+
+Test status after Increment 5 (executed in this session, offline): 1334
+passed, 19 skipped; `ruff format --check`, `ruff check` and `mypy` clean.
+New suites: `test_environment_profile.py`, `test_agent_lifecycle.py`,
+`test_agent_concurrency.py`, in addition to the Increment 4 suites listed in
+§10.

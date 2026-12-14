@@ -79,9 +79,14 @@ curl -s -X POST http://127.0.0.1:8430/v1/agents \
   backends, `test_memory_retrieval.py`, `test_memory_service.py`,
   `test_memory_tools.py`, `test_memory_model_context.py`,
   `test_api_memory.py`, `test_session_expiry.py`, `test_migration_v4.py`),
-  and tool / permission hardening (`test_tool_risk.py`,
+  tool / permission hardening (`test_tool_risk.py`,
   `test_tool_governance.py`, `test_tool_output_validation.py`,
-  `test_extensions.py`, `test_audit_api.py`, `test_migration_v5.py`).
+  `test_extensions.py`, `test_audit_api.py`, `test_migration_v5.py`),
+  observability and API hardening (`test_redaction.py`, `test_metrics.py`,
+  `test_ratelimit.py`, `test_statistics.py`, `test_pagination.py`,
+  `test_openapi.py`, `test_api_hardening.py`,
+  `test_environment_profile.py`) and agent lifecycle / coordination
+  (`test_agent_lifecycle.py`, `test_agent_concurrency.py`).
 - No test constructs a service directly: use the `tests/conftest.py` fixtures
   (`settings`, `container`, `manual_clock`, `clock_container`).
 - `tests/integration/` — real HTTP over an ephemeral loopback port, full state

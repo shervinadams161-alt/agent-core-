@@ -136,6 +136,7 @@ def rank_memories(
     *,
     now: datetime,
     limit: int = 10,
+    offset: int = 0,
     weights: ScoringWeights | None = None,
     require_match: bool = False,
 ) -> list[ScoredMemory]:
@@ -169,7 +170,8 @@ def rank_memories(
     scored.sort(key=lambda item: (-item.score, -item.record.updated_at.timestamp(), item.record.id))
     if require_match and index_terms(query):
         scored = [item for item in scored if item.components["lexical"] > 0.0]
-    return scored[:limit]
+    start = max(0, int(offset))
+    return scored[start : start + limit]
 
 
 def retention_value(record: MemoryRecord, *, now: datetime, half_life_days: float = 30.0) -> float:

@@ -24,27 +24,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import ContextOverflowError
+from ..observability.redaction import redact_text_with
 from ..providers.base import ModelMessage, ToolCallProposal, ToolDefinition
 from .tokens import ContextBudget, TruncationStrategy, message_tokens, system_tokens, tools_tokens
-
-_REDACTED = "[redacted]"
 
 # Environment variable names whose values must never be sent to a model.
 # ``GEMINI_API_KEY`` matches API_KEY; the Gemini provider configuration is also
 # passed explicitly as an extra secret by the composition root.
 _SECRET_NAME_RE = re.compile(
     r"(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|OPERATOR_KEY)", re.IGNORECASE
-)
-# Bare credential-looking strings as a second line of defense.
-_SECRET_VALUE_PATTERNS = (
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),  # OpenAI-style
-    re.compile(r"sk-ant-[A-Za-z0-9_-]{16,}"),  # Anthropic-style
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}"),  # GitHub
-    re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}"),  # Slack
-    re.compile(r"AKIA[0-9A-Z]{16}"),  # AWS
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}\b"),  # Google standard API keys
-    re.compile(r"\bAQ\.[0-9A-Za-z_\-]{20,}\b"),  # Google authorization (auth) keys
-    re.compile(r"Bearer\s+[A-Za-z0-9._\-]{20,}"),  # Authorization headers
 )
 
 
@@ -76,15 +64,8 @@ class SecretRedactor:
         return cls(secrets=unique)
 
     def redact_text(self, text: str) -> str:
-        if not text:
-            return text
-        result = text
-        for secret in self.secrets:
-            if secret in result:
-                result = result.replace(secret, _REDACTED)
-        for pattern in _SECRET_VALUE_PATTERNS:
-            result = pattern.sub(_REDACTED, result)
-        return result
+        """Redact this redactor's secrets plus every credential-shaped value."""
+        return redact_text_with(text, self.secrets)
 
     def redact_arguments(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         return _redact_value(dict(arguments), self)

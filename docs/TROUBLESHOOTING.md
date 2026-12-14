@@ -316,3 +316,94 @@ The session passed its `expires_at`. It is closed with reason `expired`
 is evaluated when a task is created, in every worker cycle and on
 `POST /v1/sessions/expire` (operator key). Activity does not extend a
 deadline; existing tasks of the session are not cancelled.
+
+## Startup fails with `invalid production configuration`
+
+`AGENT_CORE_ENV=production` requires `AGENT_CORE_API_TOKEN` and
+`AGENT_CORE_OPERATOR_KEY`, and refuses `AGENT_CORE_LOG_LEVEL=DEBUG`. The
+error names the variables to set and never a value. In production the
+implicit `mock` provider is not registered either: configure a real provider
+(`AGENT_CORE_ANTHROPIC_API_KEY` / `GEMINI_API_KEY`) or name mocks explicitly
+with `AGENT_CORE_MOCK_PROVIDERS`. Use `AGENT_CORE_ENV=development` (the
+default) for local work.
+
+## Startup fails with a provider key format error
+
+A key that is **present** must look like the provider's own format
+(`sk-ant-…` for Anthropic; `AIza…` or `AQ.…` for Gemini), so a typo or a
+wrong variable fails at startup instead of at the first model call. The
+message names the variable and the opt-out, never the key. If a proxy issues
+its own credentials, set `AGENT_CORE_ANTHROPIC_SKIP_KEY_VALIDATION=true` or
+`AGENT_CORE_GEMINI_SKIP_KEY_VALIDATION=true`. A missing key is not an error —
+the provider is simply not registered.
+
+## Requests are rejected with `429 rate_limited`
+
+`AGENT_CORE_API_RATE_LIMIT_PER_MINUTE` is set and the client exceeded its
+one-minute window. `Retry-After` and `X-RateLimit-Reset` say how long to
+wait; `X-RateLimit-Remaining` is `0`. The limiter runs before authentication
+and counts unauthenticated requests too. It is in-memory, per process and
+keyed by socket address — every client behind one proxy shares a window, and
+counters reset on restart. Set the variable to `0` to disable it, or put a
+limiter at the edge.
+
+## Execution is refused with `agent_busy`
+
+The agent already runs `agent_max_concurrent_tasks` tasks (default `1`), so
+its next task stays `queued` until a slot frees. This is the normal
+serialization of one agent; it is not a failure. `GET /v1/queue` shows the
+task under `blocked` with reason `agent_busy`, `GET /v1/worker` counts it as
+`skipped`, and `GET /v1/agents/{id}/health` shows `tasks.by_status.running`.
+Wait for the running task, or raise `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS`
+if the agent's work is safe to parallelize. A task waiting for an approval
+cannot be resumed while the agent runs another task.
+
+## An agent stays `busy` with no running task
+
+A crash between the agent and task writes can leave the agent `busy`. Task
+recovery releases it: start the dedicated worker
+(`python -m agent_core worker`) or call `POST /v1/tasks/recover` with the
+operator key and `{"confirm": true}` after making sure no other executor is
+running against the database. An agent that still has a running task is never
+touched.
+
+## A task is reported as stuck
+
+`GET /v1/diagnostics` → `tasks.stuck` (and `GET /v1/agents/{id}/health` →
+`tasks.stuck`, `reasons: ["stuck_tasks:<n>"]`) lists running tasks whose last
+update is older than `stuck_after_seconds`
+(`AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS`, default 900; override per call
+with `?stuck_after_seconds=`). A stuck task is not cancelled automatically:
+look at `GET /v1/tasks/{id}/history`, then cancel it
+(`POST /v1/tasks/{id}/cancel` — cooperative, the running tool call finishes)
+or recover it if its executor is gone. A task waiting for an approval is not
+stuck.
+
+## An agent cannot be initialized (`tool_disabled` / `tool_not_registered`)
+
+`POST /v1/agents/{id}/initialize` validates the grants before the agent
+becomes `ready`: a grant naming an unknown tool (`404 tool_not_registered`) or
+a disabled tool (`409 tool_disabled`, `details.tools`) fails and changes
+nothing. Enable the tool (`PATCH /v1/tools/{name}` with the operator key) or
+fix the grants (`PUT /v1/agents/{id}/permissions`), then initialize again. An
+agent that is already `ready` needs no initialization — `POST
+/v1/agents/{id}/status` is the manual transition.
+
+## A list endpoint returns a different page than expected
+
+Every list endpoint pages with `limit` (1..1000, default 100; memory search
+1..100, default 10) and `offset`, and answers with `count`, `limit`, `offset`
+and `has_more`. `count` is the number of items **on the page**, not the total.
+Offset paging is not a snapshot: rows inserted before the offset shift the
+page — use the `cursor` of `GET /v1/audit` when new events keep arriving.
+`GET /v1/sessions/{id}/messages` and `GET /v1/traces` return the *newest*
+window: `offset` counts back from the newest item, so page one is the most
+recent `limit` items and `has_more` means older ones exist.
+
+## A response has an unexpected `X-Request-Id`
+
+Every response carries one. A supplied `X-Request-Id` is used when it matches
+`[A-Za-z0-9._:-]{1,128}`; otherwise a fresh id is generated and the request is
+refused with `400` (the rejected value is never echoed). The id is in every
+log record of that request (`fields.request_id`) and is the `trace_id` of the
+events it produced unless `X-Trace-Id` was supplied.
