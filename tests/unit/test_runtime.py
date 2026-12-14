@@ -512,6 +512,113 @@ class TestApprovalFlow:
         with pytest.raises(ConflictError):
             container.approvals.decide(approval_id, approve=False, actor="operator")
 
+    def test_lookup_is_scoped_to_exact_arguments(self, container: Container) -> None:
+        """An approval for one argument set is not returned for another argument set."""
+        agent, session = _setup(container)  # allowed: echo, math.evaluate (non-sensitive)
+        # register a fresh agent/session with the sensitive tool
+        sens_agent = container.agents.register(
+            RegisterAgentRequest(
+                name="scoped-agent",
+                allowed_tools=frozenset({"mock.publish_report", "echo"}),
+            )
+        )
+        sens_session = container.sessions.create(agent_id=sens_agent.id)
+        container.sessions.activate(sens_session.id)
+        task = container.tasks.create(
+            agent_id=sens_agent.id,
+            session_id=sens_session.id,
+            title="two different sensitive args",
+            input={
+                "steps": [
+                    {
+                        "tool": "mock.publish_report",
+                        "arguments": {"title": "A", "body": "a"},
+                    },
+                    {
+                        "tool": "mock.publish_report",
+                        "arguments": {"title": "B", "body": "b"},
+                    },
+                ]
+            },
+        )
+        container.tasks.enqueue(task.id)
+        parked = container.runtime.execute(task.id)
+        approval_id = parked.pending_approval_id
+        assert approval_id is not None
+        # Scoped lookup: matching arguments return the approval, others do not.
+        assert (
+            container.approvals.latest_for_task_tool(
+                task.id, "mock.publish_report", arguments={"title": "A", "body": "a"}
+            )
+            is not None
+        )
+        assert (
+            container.approvals.latest_for_task_tool(
+                task.id, "mock.publish_report", arguments={"title": "B", "body": "b"}
+            )
+            is None
+        )
+        # A different tool name matches nothing.
+        assert (
+            container.approvals.latest_for_task_tool(
+                task.id, "echo", arguments={"title": "A", "body": "a"}
+            )
+            is None
+        )
+
+    def test_expired_approval_denies_resume(self, clock_container: Container, manual_clock) -> None:
+        _, _, task = self._sensitive_task(clock_container)
+        first = clock_container.runtime.execute(task.id)
+        first_id = first.pending_approval_id
+        assert first_id is not None
+        manual_clock.advance(3600)  # first approval expires
+        assert clock_container.approvals.get(first_id).status is ApprovalStatus.EXPIRED
+        # Resuming fails the task (a denied/expired approval is a hard denial).
+        failed = clock_container.runtime.resume_after_approval(task.id)
+        assert failed.task.status is TaskStatus.FAILED
+        assert failed.task.error is not None
+        assert failed.task.error["code"] == "permission_denied"
+        assert clock_container.approvals.get(first_id).status is ApprovalStatus.EXPIRED
+
+    def test_approved_approval_for_old_arguments_cannot_authorize_new_arguments(
+        self, container: Container
+    ) -> None:
+        """Even an approved approval is only valid for the exact arguments requested."""
+        agent = container.agents.register(
+            RegisterAgentRequest(
+                name="arg-binding-agent",
+                allowed_tools=frozenset({"mock.publish_report"}),
+            )
+        )
+        session = container.sessions.create(agent_id=agent.id)
+        container.sessions.activate(session.id)
+        task = container.tasks.create(
+            agent_id=agent.id,
+            session_id=session.id,
+            title="changed args",
+            input={
+                "steps": [
+                    {"tool": "mock.publish_report", "arguments": {"title": "A", "body": "a"}},
+                    {"tool": "mock.publish_report", "arguments": {"title": "B", "body": "b"}},
+                ]
+            },
+        )
+        container.tasks.enqueue(task.id)
+        parked = container.runtime.execute(task.id)
+        approval1 = parked.pending_approval_id
+        assert approval1 is not None
+        container.approvals.decide(approval1, approve=True, actor="operator")
+        # Resuming executes step 1, then step 2 must NOT reuse approval1 even
+        # though it is approved: it must request a new approval.
+        parked2 = container.runtime.resume_after_approval(task.id)
+        assert parked2.task.status is TaskStatus.WAITING_APPROVAL
+        assert parked2.pending_approval_id is not None
+        assert parked2.pending_approval_id != approval1
+        assert container.approvals.get(approval1).status is ApprovalStatus.CONSUMED
+        executions = container.tasks.history(task.id).tool_executions
+        assert len(executions) == 1
+        assert executions[0]["arguments"] == {"title": "A", "body": "a"}
+
     def test_cancel_while_waiting_cancels_pending_approvals(self, container: Container) -> None:
         _, _, task = self._sensitive_task(container)
         report = container.runtime.execute(task.id)

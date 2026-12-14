@@ -375,3 +375,148 @@ class TestApiVerticalSlice:
         assert "Traceback" not in text
         assert "/home/" not in text
         assert "agent_core/" not in text
+
+
+class TestApiApprovalIntegrity:
+    """HTTP-level behavior for approval integrity and cancellation (Phase 1.1)."""
+
+    def _setup(self, server: ApiServer) -> tuple[str, str, str]:
+        _, body = _req(
+            server,
+            "POST",
+            "/v1/agents",
+            {"name": "api-approval-agent", "allowed_tools": ["mock.publish_report"]},
+            AUTH,
+        )
+        agent_id = body["agent"]["id"]
+        _, body = _req(server, "POST", "/v1/sessions", {"agent_id": agent_id}, AUTH)
+        session_id = body["session"]["id"]
+        _, body = _req(
+            server,
+            "POST",
+            "/v1/tasks",
+            {
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "title": "two publishes",
+                "input": {
+                    "steps": [
+                        {
+                            "tool": "mock.publish_report",
+                            "arguments": {"title": "One", "body": "first"},
+                        },
+                        {
+                            "tool": "mock.publish_report",
+                            "arguments": {"title": "Two", "body": "second"},
+                        },
+                    ]
+                },
+            },
+            AUTH,
+        )
+        return agent_id, session_id, body["task"]["id"]
+
+    def test_second_decision_returns_409_conflict(self, server: ApiServer) -> None:
+        _, _, task_id = self._setup(server)
+        _, body = _req(server, "POST", f"/v1/tasks/{task_id}/execute", {}, AUTH)
+        approval_id = body["pending_approval_id"]
+        status, body = _req(
+            server,
+            "POST",
+            f"/v1/approvals/{approval_id}/decision",
+            {"approve": True},
+            OPERATOR,
+        )
+        assert status == 200
+        status, body = _req(
+            server,
+            "POST",
+            f"/v1/approvals/{approval_id}/decision",
+            {"approve": False},
+            OPERATOR,
+        )
+        assert status == 409
+        assert body["error"]["code"] == "conflict"
+        assert body["error"]["details"]["status"] == "approved"
+
+    def test_repeated_sensitive_calls_return_two_distinct_approvals(
+        self, server: ApiServer
+    ) -> None:
+        _, _, task_id = self._setup(server)
+        _, body = _req(server, "POST", f"/v1/tasks/{task_id}/execute", {}, AUTH)
+        assert body["task"]["status"] == "waiting_approval"
+        first = body["pending_approval_id"]
+        status, _ = _req(
+            server, "POST", f"/v1/approvals/{first}/decision", {"approve": True}, OPERATOR
+        )
+        assert status == 200
+        _, body = _req(server, "POST", f"/v1/tasks/{task_id}/resume", {}, AUTH)
+        assert body["task"]["status"] == "waiting_approval"
+        second = body["pending_approval_id"]
+        assert second is not None and second != first
+        status, _ = _req(
+            server, "POST", f"/v1/approvals/{second}/decision", {"approve": True}, OPERATOR
+        )
+        assert status == 200
+        _, body = _req(server, "POST", f"/v1/tasks/{task_id}/resume", {}, AUTH)
+        assert body["task"]["status"] == "succeeded"
+        _, history = _req(server, "GET", f"/v1/tasks/{task_id}/history", headers=AUTH)
+        assert [e["approval_id"] for e in history["tool_executions"]] == [first, second]
+        assert [a["status"] for a in history["approvals"]] == ["consumed", "consumed"]
+
+    def test_cancel_waiting_task_cancels_approval_then_decision_conflicts(
+        self, server: ApiServer
+    ) -> None:
+        _, _, task_id = self._setup(server)
+        _, body = _req(server, "POST", f"/v1/tasks/{task_id}/execute", {}, AUTH)
+        approval_id = body["pending_approval_id"]
+        status, body = _req(server, "POST", f"/v1/tasks/{task_id}/cancel", {}, AUTH)
+        assert status == 200
+        assert body["task"]["status"] == "cancelled"
+        status, body = _req(
+            server, "POST", f"/v1/approvals/{approval_id}/decision", {"approve": True}, OPERATOR
+        )
+        assert status == 409
+        assert body["error"]["details"]["status"] == "cancelled"
+        _, approval = _req(server, "GET", f"/v1/approvals/{approval_id}", headers=AUTH)
+        assert approval["approval"]["status"] == "cancelled"
+
+    def test_resume_after_final_step_rejection_conflicts(self, server: ApiServer) -> None:
+        _, body = _req(
+            server,
+            "POST",
+            "/v1/agents",
+            {"name": "single-sensitive", "allowed_tools": ["mock.publish_report"]},
+            AUTH,
+        )
+        agent_id = body["agent"]["id"]
+        _, body = _req(server, "POST", "/v1/sessions", {"agent_id": agent_id}, AUTH)
+        session_id = body["session"]["id"]
+        _, body = _req(
+            server,
+            "POST",
+            "/v1/tasks",
+            {
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "title": "single",
+                "input": {
+                    "tool": "mock.publish_report",
+                    "arguments": {"title": "T", "body": "B"},
+                },
+            },
+            AUTH,
+        )
+        task_id = body["task"]["id"]
+        _, body = _req(server, "POST", f"/v1/tasks/{task_id}/execute", {}, AUTH)
+        approval_id = body["pending_approval_id"]
+        status, _ = _req(
+            server, "POST", f"/v1/approvals/{approval_id}/decision", {"approve": False}, OPERATOR
+        )
+        assert status == 200
+        _, body = _req(server, "POST", f"/v1/tasks/{task_id}/resume", {}, AUTH)
+        assert body["task"]["status"] == "failed"
+        # Nothing left to resume: a second resume is a structured conflict.
+        status, body = _req(server, "POST", f"/v1/tasks/{task_id}/resume", {}, AUTH)
+        assert status == 409
+        assert body["error"]["code"] == "duplicate_execution"
