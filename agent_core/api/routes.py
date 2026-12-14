@@ -1,0 +1,506 @@
+"""Route table for the ``/v1`` API.
+
+Handlers are thin: parse/validate the request, call one service method, and
+return a JSON response.  Error mapping happens in :mod:`agent_core.api.server`.
+
+Auth model
+----------
+* Every ``/v1`` route except ``GET /v1/health`` and ``GET /v1/version``
+  requires the bearer token when one is configured.
+* Two operations additionally require the **operator key**
+  (``X-Operator-Key``): permission changes and approval decisions.  Both are
+  disabled unless ``AGENT_CORE_OPERATOR_KEY`` is configured — an agent that
+  holds the bearer token still cannot grant itself tools or approve its own
+  sensitive operations.
+"""
+
+from __future__ import annotations
+
+import hmac
+from typing import TYPE_CHECKING, Any
+
+from .. import __version__
+from ..errors import AuthenticationError, NotFoundError, ValidationError
+from ..models import AgentStatus, ApprovalStatus
+from ..tasks.service import TaskHistory
+from .router import Request, Response, Router
+
+if TYPE_CHECKING:
+    from ..bootstrap import Container
+
+PUBLIC_PATHS = frozenset({"/", "/v1/health", "/v1/version"})
+
+_LANDING_HTML = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>SELF Agent Core</title></head>
+<body>
+<h1>SELF Agent Core</h1>
+<p>Runtime foundation for registerable, permissioned agents.</p>
+<ul>
+<li><a href="/v1/health">/v1/health</a></li>
+<li><a href="/v1/version">/v1/version</a></li>
+<li><a href="/v1/docs">/v1/docs</a> (endpoint inventory)</li>
+</ul>
+</body>
+</html>
+"""
+
+_ENDPOINT_INVENTORY: list[tuple[str, str, str]] = [
+    ("GET", "/v1/health", "public liveness check"),
+    ("GET", "/v1/version", "public version info"),
+    ("GET", "/v1/config", "effective config (secrets reduced to presence flags)"),
+    ("POST", "/v1/agents", "register an agent"),
+    ("GET", "/v1/agents", "list agents"),
+    ("GET", "/v1/agents/{agent_id}", "get an agent"),
+    ("GET", "/v1/agents/{agent_id}/configuration", "agent config + tool schemas"),
+    ("POST", "/v1/agents/{agent_id}/status", "transition agent lifecycle"),
+    ("PUT", "/v1/agents/{agent_id}/permissions", "operator only: change tool grants"),
+    ("POST", "/v1/sessions", "create a session"),
+    ("GET", "/v1/sessions", "list sessions"),
+    ("GET", "/v1/sessions/{session_id}", "get a session"),
+    ("POST", "/v1/sessions/{session_id}/activate", "session -> active"),
+    ("POST", "/v1/sessions/{session_id}/idle", "session -> idle"),
+    ("POST", "/v1/sessions/{session_id}/close", "session -> closed"),
+    ("POST", "/v1/sessions/{session_id}/fail", "session -> failed"),
+    ("POST", "/v1/tasks", "create a task"),
+    ("GET", "/v1/tasks", "list tasks"),
+    ("GET", "/v1/tasks/{task_id}", "get a task"),
+    ("GET", "/v1/tasks/{task_id}/history", "task, transitions, executions, approvals"),
+    ("POST", "/v1/tasks/{task_id}/execute", "enqueue and execute a task"),
+    ("POST", "/v1/tasks/{task_id}/resume", "resume a task after approval"),
+    ("POST", "/v1/tasks/{task_id}/cancel", "cancel a task"),
+    ("GET", "/v1/approvals", "list approvals"),
+    ("GET", "/v1/approvals/{approval_id}", "get an approval"),
+    ("POST", "/v1/approvals/{approval_id}/decision", "operator only: approve/reject"),
+    ("GET", "/v1/tools", "list registered tools and schemas"),
+    ("GET", "/v1/tools/{name}", "get a tool schema"),
+    ("GET", "/v1/events", "internal event log"),
+    ("GET", "/v1/traces", "recent execution spans"),
+]
+
+
+def _body_str(body: dict[str, Any], key: str, *, default: str | None = None) -> str | None:
+    value = body.get(key, default)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"{key} must be a string", details={"field": key})
+    return value
+
+
+def _body_dict(body: dict[str, Any], key: str) -> dict[str, Any]:
+    value = body.get(key, {})
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValidationError(f"{key} must be an object", details={"field": key})
+    return value
+
+
+def _body_str_list(body: dict[str, Any], key: str) -> tuple[str, ...]:
+    value = body.get(key, [])
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValidationError(f"{key} must be an array of strings", details={"field": key})
+    return tuple(value)
+
+
+def _body_int(body: dict[str, Any], key: str, *, default: int | None = None) -> int | None:
+    value = body.get(key, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{key} must be an integer", details={"field": key})
+    return value
+
+
+def build_router(container: Container) -> Router:
+    router = Router()
+    ctx = container
+
+    # -- public -------------------------------------------------------------
+    def landing(_: Request) -> Response:
+        return Response(
+            status=200,
+            body=_LANDING_HTML,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+        )
+
+    def health(_: Request) -> Response:
+        checks: list[dict[str, Any]] = []
+        try:
+            row = ctx.db.query_one("SELECT COUNT(*) AS n FROM agents")
+            checks.append(
+                {"name": "database", "status": "ok", "detail": f"{row['n'] if row else 0} agent(s)"}
+            )
+        except Exception as exc:
+            checks.append({"name": "database", "status": "failing", "detail": type(exc).__name__})
+        checks.append(
+            {
+                "name": "tool_registry",
+                "status": "ok" if ctx.registry.list_specs() else "degraded",
+                "detail": f"{len(ctx.registry.list_specs())} tool(s) registered",
+            }
+        )
+        failing = any(c["status"] == "failing" for c in checks)
+        return Response(
+            status=503 if failing else 200,
+            body={
+                "status": "failing" if failing else "ok",
+                "version": __version__,
+                "api": "v1",
+                "checks": checks,
+            },
+        )
+
+    def version(_: Request) -> Response:
+        return Response(
+            status=200,
+            body={"name": "self-agent-core", "version": __version__, "api": "v1"},
+        )
+
+    def docs(_: Request) -> Response:
+        return Response(
+            status=200,
+            body={
+                "api": "v1",
+                "endpoints": [
+                    {"method": m, "path": p, "description": d} for m, p, d in _ENDPOINT_INVENTORY
+                ],
+            },
+        )
+
+    # -- config -------------------------------------------------------------
+    def get_config(_: Request) -> Response:
+        return Response(status=200, body={"config": ctx.settings.to_public_dict()})
+
+    # -- agents -------------------------------------------------------------
+    def register_agent(request: Request) -> Response:
+        from ..agents.service import RegisterAgentRequest
+
+        body = request.json()
+        name = _body_str(body, "name")
+        if not name:
+            raise ValidationError("name is required", details={"field": "name"})
+        allowed = _body_str_list(body, "allowed_tools")
+        max_calls = _body_int(body, "max_tool_calls_per_task", default=10)
+        activate = body.get("activate", True)
+        if not isinstance(activate, bool):
+            raise ValidationError("activate must be a boolean", details={"field": "activate"})
+        agent = ctx.agents.register(
+            RegisterAgentRequest(
+                name=name,
+                description=_body_str(body, "description", default="") or "",
+                version=_body_str(body, "version", default="0.1.0") or "0.1.0",
+                capabilities=_body_str_list(body, "capabilities"),
+                allowed_tools=frozenset(allowed),
+                max_tool_calls_per_task=max_calls if max_calls is not None else 10,
+                metadata=_body_dict(body, "metadata"),
+                activate=activate,
+            ),
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=201, body={"agent": agent.to_dict()})
+
+    def list_agents(_: Request) -> Response:
+        agents = [a.to_dict() for a in ctx.agents.list()]
+        return Response(status=200, body={"agents": agents, "count": len(agents)})
+
+    def get_agent(request: Request) -> Response:
+        agent = ctx.agents.get(request.params["agent_id"])
+        return Response(status=200, body={"agent": agent.to_dict()})
+
+    def agent_configuration(request: Request) -> Response:
+        return Response(status=200, body=ctx.agents.configuration(request.params["agent_id"]))
+
+    def transition_agent(request: Request) -> Response:
+        body = request.json()
+        target_raw = _body_str(body, "status")
+        if target_raw is None:
+            raise ValidationError("status is required", details={"field": "status"})
+        try:
+            target = AgentStatus(target_raw)
+        except ValueError as exc:
+            raise ValidationError(
+                f"unknown agent status: {target_raw}",
+                details={"field": "status", "allowed": [s.value for s in AgentStatus]},
+            ) from exc
+        agent = ctx.agents.transition(
+            request.params["agent_id"],
+            target,
+            reason=_body_str(body, "reason"),
+            actor="operator",
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=200, body={"agent": agent.to_dict()})
+
+    def update_permissions(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        if "allowed_tools" not in body:
+            raise ValidationError("allowed_tools is required", details={"field": "allowed_tools"})
+        allowed = frozenset(_body_str_list(body, "allowed_tools"))
+        max_calls = _body_int(body, "max_tool_calls_per_task")
+        agent = ctx.agents.update_permissions(
+            request.params["agent_id"],
+            allowed_tools=allowed,
+            max_tool_calls_per_task=max_calls,
+            actor="operator",
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=200, body={"agent": agent.to_dict()})
+
+    # -- sessions -----------------------------------------------------------
+    def create_session(request: Request) -> Response:
+        body = request.json()
+        agent_id = _body_str(body, "agent_id")
+        if not agent_id:
+            raise ValidationError("agent_id is required", details={"field": "agent_id"})
+        session = ctx.sessions.create(
+            agent_id=agent_id,
+            title=_body_str(body, "title", default="") or "",
+            metadata=_body_dict(body, "metadata"),
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=201, body={"session": session.to_dict()})
+
+    def list_sessions(request: Request) -> Response:
+        agent_id = request.query_one("agent_id")
+        sessions = [s.to_dict() for s in ctx.sessions.list(agent_id=agent_id)]
+        return Response(status=200, body={"sessions": sessions, "count": len(sessions)})
+
+    def get_session(request: Request) -> Response:
+        return Response(
+            status=200, body={"session": ctx.sessions.get(request.params["session_id"]).to_dict()}
+        )
+
+    def _session_transition(action: str) -> Any:
+        def handler(request: Request) -> Response:
+            body = request.json()
+            reason = _body_str(body, "reason")
+            trace_id = request.header("x-trace-id")
+            session_id = request.params["session_id"]
+            if action == "activate":
+                session = ctx.sessions.activate(session_id, trace_id=trace_id)
+            elif action == "idle":
+                session = ctx.sessions.idle(session_id, trace_id=trace_id)
+            elif action == "close":
+                session = ctx.sessions.close(session_id, reason=reason, trace_id=trace_id)
+            else:
+                session = ctx.sessions.fail(session_id, reason=reason, trace_id=trace_id)
+            return Response(status=200, body={"session": session.to_dict()})
+
+        return handler
+
+    # -- tasks --------------------------------------------------------------
+    def create_task(request: Request) -> Response:
+        from ..tasks.plan import MAX_TITLE_LENGTH, parse_task_input
+
+        body = request.json()
+        agent_id = _body_str(body, "agent_id")
+        session_id = _body_str(body, "session_id")
+        title = _body_str(body, "title")
+        if not agent_id or not session_id or not title:
+            raise ValidationError(
+                "agent_id, session_id and title are required",
+                details={"fields": ["agent_id", "session_id", "title"]},
+            )
+        if len(title) > MAX_TITLE_LENGTH:
+            raise ValidationError("title too long", details={"field": "title"})
+        task_input = _body_dict(body, "input")
+        parse_task_input(task_input)  # validate the plan at creation time
+        task = ctx.tasks.create(
+            agent_id=agent_id,
+            session_id=session_id,
+            title=title,
+            input=task_input,
+            metadata=_body_dict(body, "metadata"),
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=201, body={"task": task.to_dict()})
+
+    def list_tasks(request: Request) -> Response:
+        tasks = [
+            t.to_dict()
+            for t in ctx.tasks.list(
+                agent_id=request.query_one("agent_id"),
+                session_id=request.query_one("session_id"),
+            )
+        ]
+        return Response(status=200, body={"tasks": tasks, "count": len(tasks)})
+
+    def get_task(request: Request) -> Response:
+        return Response(
+            status=200, body={"task": ctx.tasks.get(request.params["task_id"]).to_dict()}
+        )
+
+    def task_history(request: Request) -> Response:
+        history: TaskHistory = ctx.tasks.history(request.params["task_id"])
+        return Response(status=200, body=history.to_dict())
+
+    def execute_task(request: Request) -> Response:
+        trace_id = request.header("x-trace-id")
+        task_id = request.params["task_id"]
+        task = ctx.tasks.get(task_id)
+        from ..models import TaskStatus
+
+        if task.status is TaskStatus.CREATED:
+            ctx.tasks.enqueue(task_id, trace_id=trace_id)
+        report = ctx.runtime.execute(task_id, trace_id=trace_id)
+        return Response(status=200, body=report.to_dict())
+
+    def resume_task(request: Request) -> Response:
+        report = ctx.runtime.resume_after_approval(
+            request.params["task_id"], trace_id=request.header("x-trace-id")
+        )
+        return Response(status=200, body=report.to_dict())
+
+    def cancel_task(request: Request) -> Response:
+        body = request.json()
+        task = ctx.tasks.cancel(
+            request.params["task_id"],
+            reason=_body_str(body, "reason"),
+            actor="operator",
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=200, body={"task": task.to_dict()})
+
+    # -- approvals ----------------------------------------------------------
+    def list_approvals(request: Request) -> Response:
+        status_raw = request.query_one("status")
+        status: ApprovalStatus | None = None
+        if status_raw is not None:
+            try:
+                status = ApprovalStatus(status_raw)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"unknown approval status: {status_raw}",
+                    details={"field": "status"},
+                ) from exc
+        approvals = [
+            a.to_dict()
+            for a in ctx.approvals.list(task_id=request.query_one("task_id"), status=status)
+        ]
+        return Response(status=200, body={"approvals": approvals, "count": len(approvals)})
+
+    def get_approval(request: Request) -> Response:
+        approval = ctx.approvals.get(request.params["approval_id"])
+        return Response(status=200, body={"approval": approval.to_dict()})
+
+    def decide_approval(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        approve = body.get("approve")
+        if not isinstance(approve, bool):
+            raise ValidationError("approve must be a boolean", details={"field": "approve"})
+        approval = ctx.approvals.decide(
+            request.params["approval_id"],
+            approve=approve,
+            actor="operator",
+            decision_reason=_body_str(body, "reason"),
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=200, body={"approval": approval.to_dict()})
+
+    # -- tools / events / traces ---------------------------------------------
+    def list_tools(_: Request) -> Response:
+        tools = [spec.to_dict() for spec in ctx.registry.list_specs()]
+        return Response(status=200, body={"tools": tools, "count": len(tools)})
+
+    def get_tool(request: Request) -> Response:
+        name = request.params["name"]
+        if not ctx.registry.has(name):
+            raise NotFoundError(f"tool not found: {name}", details={"tool": name})
+        return Response(status=200, body={"tool": ctx.registry.spec(name).to_dict()})
+
+    def list_events(request: Request) -> Response:
+        limit_raw = request.query_one("limit")
+        limit = 1000
+        if limit_raw is not None:
+            try:
+                limit = max(1, min(5000, int(limit_raw)))
+            except ValueError as exc:
+                raise ValidationError(
+                    "limit must be an integer", details={"field": "limit"}
+                ) from exc
+        events = ctx.events.list(
+            aggregate_id=request.query_one("aggregate_id"),
+            event_type=request.query_one("type"),
+            limit=limit,
+        )
+        return Response(status=200, body={"events": events, "count": len(events)})
+
+    def list_traces(request: Request) -> Response:
+        limit_raw = request.query_one("limit")
+        limit = 200
+        if limit_raw is not None:
+            try:
+                limit = max(1, min(2000, int(limit_raw)))
+            except ValueError as exc:
+                raise ValidationError(
+                    "limit must be an integer", details={"field": "limit"}
+                ) from exc
+        spans = ctx.tracer.export(limit)
+        return Response(status=200, body={"spans": spans, "count": len(spans)})
+
+    # -- registration ---------------------------------------------------------
+    router.add("GET", "/", landing)
+    router.add("GET", "/v1/health", health)
+    router.add("GET", "/v1/version", version)
+    router.add("GET", "/v1/docs", docs)
+    router.add("GET", "/v1/config", get_config)
+
+    router.add("POST", "/v1/agents", register_agent)
+    router.add("GET", "/v1/agents", list_agents)
+    router.add("GET", "/v1/agents/{agent_id}", get_agent)
+    router.add("GET", "/v1/agents/{agent_id}/configuration", agent_configuration)
+    router.add("POST", "/v1/agents/{agent_id}/status", transition_agent)
+    router.add("PUT", "/v1/agents/{agent_id}/permissions", update_permissions)
+
+    router.add("POST", "/v1/sessions", create_session)
+    router.add("GET", "/v1/sessions", list_sessions)
+    router.add("GET", "/v1/sessions/{session_id}", get_session)
+    router.add("POST", "/v1/sessions/{session_id}/activate", _session_transition("activate"))
+    router.add("POST", "/v1/sessions/{session_id}/idle", _session_transition("idle"))
+    router.add("POST", "/v1/sessions/{session_id}/close", _session_transition("close"))
+    router.add("POST", "/v1/sessions/{session_id}/fail", _session_transition("fail"))
+
+    router.add("POST", "/v1/tasks", create_task)
+    router.add("GET", "/v1/tasks", list_tasks)
+    router.add("GET", "/v1/tasks/{task_id}", get_task)
+    router.add("GET", "/v1/tasks/{task_id}/history", task_history)
+    router.add("POST", "/v1/tasks/{task_id}/execute", execute_task)
+    router.add("POST", "/v1/tasks/{task_id}/resume", resume_task)
+    router.add("POST", "/v1/tasks/{task_id}/cancel", cancel_task)
+
+    router.add("GET", "/v1/approvals", list_approvals)
+    router.add("GET", "/v1/approvals/{approval_id}", get_approval)
+    router.add("POST", "/v1/approvals/{approval_id}/decision", decide_approval)
+
+    router.add("GET", "/v1/tools", list_tools)
+    router.add("GET", "/v1/tools/{name}", get_tool)
+
+    router.add("GET", "/v1/events", list_events)
+    router.add("GET", "/v1/traces", list_traces)
+    return router
+
+
+def require_operator(container: Container, request: Request) -> None:
+    """Enforce the operator key for permission changes and approval decisions."""
+    configured = container.settings.operator_key
+    if not configured:
+        raise AuthenticationError(
+            "operator key is not configured; this operation is disabled "
+            "(set AGENT_CORE_OPERATOR_KEY)",
+            details={"reason": "operator_key_not_configured"},
+        )
+    supplied = request.header("x-operator-key") or ""
+    if not hmac.compare_digest(supplied.encode(), configured.encode()):
+        raise AuthenticationError(
+            "a valid X-Operator-Key header is required for this operation",
+            details={"reason": "operator_key_required"},
+        )
+
+
+__all__ = ["PUBLIC_PATHS", "build_router", "require_operator"]
