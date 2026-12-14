@@ -368,8 +368,11 @@ false}` (oldest first) · `200 {"session": {...}}`. Unknown id → `404`.
 
 ### `POST /v1/sessions/{session_id}/{activate|idle|close|fail}`
 
-Optional body `{"reason": "..."}` → `200 {"session": {...}}`. Invalid
-transition → `409 invalid_transition`. `close`/`fail` set `ended_at`.
+The four routes are `POST /v1/sessions/{session_id}/activate`,
+`POST /v1/sessions/{session_id}/idle`, `POST /v1/sessions/{session_id}/close`
+and `POST /v1/sessions/{session_id}/fail`. Optional body `{"reason": "..."}`
+→ `200 {"session": {...}}`. Invalid transition → `409 invalid_transition`.
+`close`/`fail` set `ended_at`.
 
 ### `GET /v1/sessions/{session_id}/messages?limit=…`
 

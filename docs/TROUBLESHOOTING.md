@@ -1,7 +1,7 @@
 # Troubleshooting guide
 
-Common problems when configuring or running the model router and providers,
-how to diagnose them, and what the runtime is actually doing.
+Common problems when configuring or running the runtime, its model router
+and providers, how to diagnose them, and what the runtime is actually doing.
 
 ## Quick diagnosis checklist
 
@@ -19,6 +19,10 @@ how to diagnose them, and what the runtime is actually doing.
    `model.routing_failed`; at DEBUG level the Anthropic provider also emits
    `provider.request` (provider/model/request id/message and tool counts — no
    prompt content, no headers). Prompt content is not logged.
+6. `GET /v1/diagnostics` — one call for the instance: `status`, database,
+   stuck tasks, worker, provider health and recent errors; `GET /v1/metrics`
+   for counters, `GET /v1/agents/{id}/health` for one agent. See
+   [`OBSERVABILITY.md`](OBSERVABILITY.md).
 
 ## Task fails with `no_compatible_provider`
 

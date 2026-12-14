@@ -286,6 +286,10 @@ later phase.
   down-migrations. Tasks created before v3 are backfilled with one attempt and
   `normal` priority; sessions created before v4 never expire; approvals created
   before v5 backfill to risk `high`.
+- **Migrations are not atomic** — each statement runs in autocommit mode and
+  the version row is written afterwards, so a crash in the middle of a
+  migration leaves it partially applied and the next start fails. Back up the
+  database before upgrading.
 - Memory records: content ≤ 8000 characters, `data` ≤ 16 KiB encoded, ≤ 20
   tags, key ≤ 128 characters, `ttl_seconds` ≤ 31 536 000, search limit ≤ 100.
 

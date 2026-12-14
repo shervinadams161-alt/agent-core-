@@ -142,8 +142,8 @@ suite.
 | `AGENT_CORE_GEMINI_MODELS` | built-in defaults | Comma-separated model names; unknown names get conservative 1M/64K capabilities |
 | `AGENT_CORE_GEMINI_ENABLED` | `true` | Boolean; `false` registers the provider disabled (unavailable) |
 | `AGENT_CORE_GEMINI_THINKING_LEVEL` | unset | `minimal` \| `low` \| `medium` \| `high` \| `xhigh` (sent as `thinkingConfig.thinkingLevel`) |
-| `AGENT_CORE_REAL_GEMINI_TESTS` | unset | `1` opts in to the real Gemini integration tests (together with `GEMINI_API_KEY`); never set in CI |
-| `AGENT_CORE_REAL_GEMINI_MODEL` | catalogue default | Model id for real tests only |
+| `AGENT_CORE_REAL_GEMINI_TESTS` | unset | `1` opts in to the real Gemini integration tests (together with `GEMINI_API_KEY`); never set in CI. Read by `tests/integration/real_gemini`, not by the runtime |
+| `AGENT_CORE_REAL_GEMINI_MODEL` | catalogue default | Model id for real tests only; read by `tests/integration/real_gemini`, not by the runtime |
 | `AGENT_CORE_GEMINI_SKIP_KEY_VALIDATION` | `false` | Boolean; accept a key that is not in Google's format (a proxy that issues its own credentials) |
 
 ### Provider key format validation

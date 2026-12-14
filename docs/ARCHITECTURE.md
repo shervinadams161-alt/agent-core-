@@ -388,7 +388,7 @@ levels existed backfill to the conservative level).
 | `memory/` | Memory records: explicit access rules, retrieval ranking, store protocol, validation, conflict policies, expiry, retention, events | Store bytes (that is the store); inject itself into prompts (that is `runtime/`) |
 | `tasks/` | Task creation (input plan validation, scheduling metadata), lifecycle transitions, append-only transition log, history, approval lifecycle, attempts and retries, step checkpoints (`steps.py`), queue view (`queue.py`) | Run tools |
 | `context/` | Build a read-only `ExecutionContext` (identity, grants, schemas, budget) | Store state, call models |
-| `tools/` | Tool contract (`Spec`, `Result`, `ToolError`, `RiskLevel`), registry with enable state, JSON-schema-subset validation of inputs **and** outputs, bounded execution (timeouts), audited governance (`governance.py`), extension admission (`extensions.py`), safe built-ins, memory tools (`memory.py`) | Decide permissions; sandbox extension code |
+| `tools/` | Tool contract (`Spec`, `Result`, `ToolError`, `RiskLevel`), registry with enable state, JSON-schema-subset validation of inputs **and** outputs, bounded execution (timeouts), audited governance (`governance.py`), extension admission (`extensions.py`), safe built-ins, memory tools (`memory.py`); see [`TOOLS.md`](TOOLS.md) | Decide permissions; sandbox extension code |
 | `permissions/` | Pure default-deny decision: grant required, approval required for `sensitive` or risk >= `high` tools; reports the tool's risk | Persist approvals (that is `tasks/approvals.py`) |
 | `events/` | Typed event contracts, audit categories, persisted append-only event log (type-set filter, cursor), subscriber fan-out | Business decisions |
 | `persistence/` | SQLite handle, ordered idempotent migrations, repository interfaces and implementations, SQLite memory store (`memory_store.py`) | Business rules |
@@ -473,8 +473,9 @@ constructor arguments:
      for a retryable failure with attempts left, resets unfinished steps and
      parks the task as `retry_scheduled` instead of failing it.
    - The background worker (`TaskWorker.run_once`) runs the same
-     `runtime.execute` for every runnable task in queue order, after releasing
-     retries whose backoff is due.
+     `runtime.execute` for every runnable task in queue order — on a thread
+     pool when `AGENT_CORE_WORKER_CONCURRENCY > 1` — after releasing retries
+     whose backoff is due.
 5. **Model task flow** (Phase 2): `ModelTaskRunner.run_task`:
    - loads agent + session, appends the user prompt to the transcript exactly
      once (`dedupe_key = task:<id>:prompt`);
@@ -523,7 +524,8 @@ constructor arguments:
 
 SQLite (WAL mode, foreign keys ON, one connection guarded by a lock,
 `BEGIN IMMEDIATE` transaction helper) with append-only migrations in
-`persistence/migrations.py` and a `schema_migrations` table.
+`persistence/migrations.py` and a `schema_migrations` table. A migration is
+applied statement by statement in autocommit mode and is not atomic.
 
 Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
 `tool_executions`, `events`, `schema_migrations`, Phase 2 tables
@@ -589,9 +591,10 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   `tools()`), put the extension name on `AGENT_CORE_EXTENSION_ALLOWLIST` and
   its capabilities on `AGENT_CORE_EXTENSION_CAPABILITIES`, and activate it
   with `container.extensions.activate(extension)`. Every extension tool is
-  forced sensitive with risk at least `high`. A dev-environment adapter would
-  call `POST /v1/workspaces/{id}/exec` (argv only) from inside such a tool — it
-  is **not** built in this repository. Only safe mock tools exist today.
+  forced sensitive with risk at least `high`. An adapter for an external
+  execution service would call that service from inside such a tool — neither
+  the adapter nor any real side-effect tool is built in this repository. Only
+  safe mock tools exist today. See [`TOOLS.md`](TOOLS.md).
 - **Storage**: implement the repository Protocols for another database.
 - **Memory backend**: implement the `MemoryStore` Protocol (`add`, `get`,
   `find_active_by_key`, compare-and-set `update`, `delete`, `list`, `count`,
@@ -600,5 +603,7 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   A semantic (embedding) retriever would replace `memory/retrieval.py` behind
   the same `MemoryService.search` contract.
 - **Multi-agent coordination**: task `depends_on` may cross agents, so one
-  agent's task can wait for another agent's task to succeed. Delegation,
-  agent-to-agent messaging and shared planning are still not implemented.
+  agent's task can wait for another agent's task to succeed; an agent runs at
+  most `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` tasks at once and different
+  agents run concurrently in the worker. Delegation, agent-to-agent messaging
+  and shared planning are still not implemented.

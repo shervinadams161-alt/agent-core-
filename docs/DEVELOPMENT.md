@@ -38,9 +38,17 @@ core settings (`AGENT_CORE_DB_PATH`, `AGENT_CORE_API_HOST`,
 `AGENT_CORE_MODEL_MAX_RETRIES`, `AGENT_CORE_MODEL_RETRY_BASE_DELAY_SECONDS`,
 `AGENT_CORE_MODEL_STREAMING`, `AGENT_CORE_MODEL_MAX_OUTPUT_TOKENS`,
 `AGENT_CORE_CONTEXT_MAX_TOKENS`, `AGENT_CORE_CONTEXT_TRUNCATION`,
-`AGENT_CORE_MOCK_PROVIDERS`, and `AGENT_CORE_ANTHROPIC_*`). Tokens/keys are
-never stored in source. With no provider configured a deterministic offline
-`mock` provider is registered, so the runtime works without any credentials.
+`AGENT_CORE_MOCK_PROVIDERS`, `AGENT_CORE_ANTHROPIC_API_KEY`,
+`AGENT_CORE_ANTHROPIC_BASE_URL`, `AGENT_CORE_ANTHROPIC_MODELS`,
+`AGENT_CORE_ANTHROPIC_ENABLED`), plus the
+Increment 4/5 settings (`AGENT_CORE_ENV`,
+`AGENT_CORE_API_RATE_LIMIT_PER_MINUTE`,
+`AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS`,
+`AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS`, `AGENT_CORE_WORKER_CONCURRENCY`).
+Tokens/keys are never stored in source. With no provider configured a
+deterministic offline `mock` provider is registered, so the runtime works
+without any credentials (except under `AGENT_CORE_ENV=production`, which
+requires a token and an operator key and never registers the implicit mock).
 
 Quick smoke test with a token:
 
@@ -85,8 +93,11 @@ curl -s -X POST http://127.0.0.1:8430/v1/agents \
   observability and API hardening (`test_redaction.py`, `test_metrics.py`,
   `test_ratelimit.py`, `test_statistics.py`, `test_pagination.py`,
   `test_openapi.py`, `test_api_hardening.py`,
-  `test_environment_profile.py`) and agent lifecycle / coordination
-  (`test_agent_lifecycle.py`, `test_agent_concurrency.py`).
+  `test_environment_profile.py`), agent lifecycle / coordination
+  (`test_agent_lifecycle.py`, `test_agent_concurrency.py`), authorization
+  invariants (`test_authorization.py`) and documentation consistency
+  (`test_docs_consistency.py` — the docs are compared with the route table,
+  the environment variables, the settings defaults and the state machines).
 - No test constructs a service directly: use the `tests/conftest.py` fixtures
   (`settings`, `container`, `manual_clock`, `clock_container`).
 - `tests/integration/` — real HTTP over an ephemeral loopback port, full state
@@ -161,8 +172,10 @@ runs on push/PR) that runs `tests/integration/real_gemini` using the
   capability grants + forced approval gate); do not register them directly on
   the built-in registry and do not relax the forced `sensitive` / risk >= `high`
   wrapper.
-- Operator-only actions (grants, approval decisions, tool enable/disable, the
-  audit trail) stay behind `require_operator`.
+- Operator-only actions (grants, model config, agent shutdown, approval
+  decisions, tool enable/disable, task recovery, session expiry, worker
+  start/stop, the audit trail) stay behind `require_operator`;
+  `tests/unit/test_authorization.py` checks that against the route table.
 - New migrations are **append-only** (add a new `Migration`, never edit an
   existing one).
 - No secrets in code or committed state; no runtime dependencies without an
@@ -182,3 +195,5 @@ runs on push/PR) that runs `tests/integration/real_gemini` using the
 - Documentation lives in `docs/`; keep `docs/API.md` in sync with `routes.py`,
   and keep PROVIDERS/ROUTING/CONFIGURATION/REQUEST_LIFECYCLE/TROUBLESHOOTING
   accurate as the model layer evolves. Clearly mark implemented vs planned.
+  `tests/unit/test_docs_consistency.py` fails when a documented endpoint,
+  variable, default or transition no longer matches the code.

@@ -441,7 +441,7 @@ New suites in Increments 4–5: `test_redaction.py`, `test_metrics.py`,
 `test_environment_profile.py`, `test_agent_lifecycle.py`,
 `test_agent_concurrency.py`.
 
-## Increment 6 — Documentation, verification, delivery (`in progress`)
+## Increment 6 — Documentation, verification, delivery (`done` — 2026-12-14)
 
 * update `docs/ARCHITECTURE.md`, `docs/API.md`, `docs/LIFECYCLE.md`,
   `docs/SECURITY.md`, `docs/CONFIGURATION.md`, `docs/LIMITATIONS.md`,
@@ -452,20 +452,52 @@ New suites in Increments 4–5: `test_redaction.py`, `test_metrics.py`,
 
 ### Status (verified 2026-12-14)
 
-* **Documentation.** `ARCHITECTURE`, `API`, `LIFECYCLE`, `SECURITY`,
-  `CONFIGURATION`, `LIMITATIONS`, `DEVELOPMENT`, `TROUBLESHOOTING`, `README`
-  and `.env.example` are updated for Increments 4 and 5; `MEMORY.md`,
-  `TASKS.md` and `OBSERVABILITY.md` exist. **`docs/TOOLS.md` is not written
-  yet**, so this increment is not complete.
+`done` covers the documentation and the local verification, both finished at
+this commit. The CI run for this commit necessarily follows it; its result is
+reported on the pull request, not here.
+
+* **Documentation — complete.** All 18 documents in `docs/` and `README.md`
+  were checked against the code. `docs/TOOLS.md` is written: tool contract,
+  gate order, registry and enable state, failure codes, argument-schema
+  subset, built-ins, memory tools, grants, governance and extension
+  admission. Corrections made while checking: `API.md` (the four session
+  transition routes were written in a brace form the route table does not
+  contain; they are spelled out), `CONFIGURATION.md`
+  (`AGENT_CORE_REAL_GEMINI_TESTS` and `AGENT_CORE_REAL_GEMINI_MODEL` are
+  marked as read by the tests only),
+  `.env.example` (the `AGENT_CORE_GEMINI_API_KEY` alias was missing),
+  `DEVELOPMENT.md` (suite list, provider variables), `MEMORY.md` (search
+  paging), `ARCHITECTURE.md` (tool reference; an illustrative dev-adapter
+  route that does not exist was removed), `TROUBLESHOOTING.md`
+  (diagnostics), `SECURITY.md` (review findings) and `LIMITATIONS.md`
+  (migrations are not atomic).
+* **Consistency is enforced by tests.** `tests/unit/test_docs_consistency.py`
+  (65 tests) fails when a document names an endpoint, an environment
+  variable, a default or a state transition that the code does not have, and
+  when an internal link breaks. `tests/unit/test_authorization.py` (154
+  tests) pins the ten operator-only routes, the bearer requirement on every
+  other route and the disabled state when no operator key is configured.
 * **Verification (local, offline, Python 3.11.2).** `ruff format --check`
-  and `ruff check` clean; `mypy` clean (83 source files); full suite 1334
-  passed, 19 skipped. The 19 skips are the opt-in live-provider tests
-  (18 real Gemini, 1 live Anthropic): no real provider API test was executed —
-  provider HTTP is exercised with fake transports and the offline mock
-  provider.
-* **Not done.** `docs/TOOLS.md`; real-provider verification (needs
-  credentials that this environment does not have); the CI result and the
-  pull-request review.
+  (149 files) and `ruff check` clean; `mypy` clean (83 source files); full
+  suite 1553 passed, 19 skipped, 0 failed. By group: unit 1544 passed;
+  integration 9 passed, 19 skipped; migrations v3–v5 16 passed and
+  persistence 8 passed; API contract (OpenAPI, API, hardening, pagination,
+  authorization) 280 passed; agent lifecycle, concurrency, worker and
+  scheduling 149 passed. The lifecycle, concurrency and worker suites were
+  repeated five times without a failure.
+* **Security review — done.** Recorded in `docs/SECURITY.md`
+  ("Security review (2026-12-14)"): authentication and operator
+  authorization, secret redaction, rate limiting, tool approval enforcement,
+  shutdown and cancellation, extension admission, SQLite persistence and
+  migrations, production configuration. The remaining gaps are listed there
+  and in `docs/LIMITATIONS.md`.
+* **Live providers — not verified.** No provider credential exists in this
+  environment, so no real Gemini or Anthropic request was executed. The 19
+  skips are the opt-in live-provider tests (18 real Gemini, 1 live
+  Anthropic); provider HTTP is exercised with fake transports and the
+  offline mock provider. Running them with real keys remains a verification
+  requirement before any release that depends on those providers.
+* **Delivery.** Pull request #2, base `main`, not merged.
 
 ## Explicitly deferred (documented limitations, not claimed)
 

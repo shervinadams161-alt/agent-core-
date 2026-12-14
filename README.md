@@ -180,7 +180,7 @@ tests/
   unit/            fast tests (no sockets, no network; mocked HTTP for providers)
   integration/     real-socket HTTP tests, restart recovery, optional live-provider tests
                    (real_gemini/ is opt-in Group 2, skipped without key + explicit flag)
-docs/              ARCHITECTURE, API, LIFECYCLE, TASKS, MEMORY, OBSERVABILITY, SECURITY, DEVELOPMENT,
+docs/              ARCHITECTURE, API, LIFECYCLE, TASKS, MEMORY, TOOLS, OBSERVABILITY, SECURITY, DEVELOPMENT,
                    LIMITATIONS, PROVIDERS, GEMINI, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE,
                    TROUBLESHOOTING, MANAGEMENT_CORE_AUDIT, MANAGEMENT_CORE_ROADMAP
 .github/workflows/ ci.yml (lint, typecheck, unit, integration, vertical slice, security),
@@ -275,6 +275,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/TASKS.md`](docs/TASKS.md) | task creation, dispatch, per-agent concurrency, retries, approvals, recovery |
 | [`docs/MEMORY.md`](docs/MEMORY.md) | memory records: scopes, permissions, conflict policies, retrieval, expiry, retention, tools |
 | [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | request ids, logs and redaction, metrics and Prometheus, diagnostics, rate limiting, traces, audit |
+| [`docs/TOOLS.md`](docs/TOOLS.md) | tool contract, the permission/approval gate, registry and enable state, built-ins, memory tools, extensions |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | security model, trust boundaries, proposal gating, secret handling |
 | [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | known limitations and missing functionality (implemented vs planned) |
 | [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | local setup, tests, CI, conventions |

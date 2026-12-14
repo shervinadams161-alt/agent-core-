@@ -191,7 +191,7 @@ current session plus `shared` records, each with its score.
 | Endpoint | Purpose |
 |---|---|
 | `POST /v1/memories` | create (`agent_id`, `content`, optional `scope`, `session_id`, `kind`, `key`, `data`, `tags`, `importance`, `confidence`, `source`, `expires_at`, `ttl_seconds`, `on_conflict`); `201` when a record was created, `200` when `keep_existing` / `merge` kept the existing one |
-| `GET /v1/memories?agent_id=…&q=…` | search (`scope`, `kind`, `tags` comma-separated, `session_id`, `owner_agent_id`, `include_superseded`, `limit` ≤ 100) |
+| `GET /v1/memories?agent_id=…&q=…` | search (`scope`, `kind`, `tags` comma-separated, `session_id`, `owner_agent_id`, `include_superseded`, `limit` 1..100 default 10, `offset`) |
 | `GET /v1/memories/{memory_id}` | read one record |
 | `PATCH /v1/memories/{memory_id}` | edit (`expected_version` required; `content`, `data`, `tags`, `importance`, `confidence`, `source`, `expires_at`, `ttl_seconds`) |
 | `DELETE /v1/memories/{memory_id}` | delete |
@@ -200,7 +200,9 @@ current session plus `shared` records, each with its score.
 Identity: `agent_id` (query or body) selects the acting agent; presenting
 `X-Operator-Key` acts as an operator. Errors use the standard taxonomy:
 `400` validation, `403` `permission_denied`, `404` `not_found`, `409`
-`conflict`.
+`conflict`. Search responses are paged envelopes (`memories`, `count`,
+`limit`, `offset`, `has_more`); paging walks the deterministic ranking, so
+consecutive pages of unchanged data neither overlap nor skip.
 
 ## Session expiry
 

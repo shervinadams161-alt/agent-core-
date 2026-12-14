@@ -397,3 +397,22 @@ passed, 19 skipped; `ruff format --check`, `ruff check` and `mypy` clean.
 New suites: `test_environment_profile.py`, `test_agent_lifecycle.py`,
 `test_agent_concurrency.py`, in addition to the Increment 4 suites listed in
 §10.
+
+## 12. Update after Increment 6 (2026-12-14)
+
+Sections 1–6 remain the baseline audit of PR #1 head `15621d9`. Increment 6
+changed no runtime code: it is documentation, verification and delivery (see
+`docs/MANAGEMENT_CORE_ROADMAP.md`).
+
+| Area | Before | After Increment 6 |
+|---|---|---|
+| H. Tool management | Partial — gate implemented, no tool reference | `docs/TOOLS.md` documents the contract, the gate order, the failure codes, the argument-schema subset, the built-ins, grants, governance and extension admission, each checked against the code |
+| K. API and internal communication | `docs/API.md` maintained by hand | `tests/unit/test_docs_consistency.py` compares every document with the route table, the environment variables, the settings defaults and the state machines; the 62 routes are documented and none is invented |
+| G. Permission and approval management | operator routes behind `require_operator` | `tests/unit/test_authorization.py` pins the ten operator-only routes, the bearer requirement on every other route and the disabled state when no operator key is configured |
+| I. Configuration and secret management | — | security review recorded in `docs/SECURITY.md`; `.env.example` lists the `AGENT_CORE_GEMINI_API_KEY` alias; test-only variables are marked as such in `docs/CONFIGURATION.md` |
+| Migrations not atomic | open | still open — recorded in `docs/LIMITATIONS.md` and `docs/SECURITY.md` |
+
+Test status after Increment 6 (executed in this session, offline, Python
+3.11.2): 1553 passed, 19 skipped, 0 failed; `ruff format --check` (149 files),
+`ruff check` and `mypy` (83 source files) clean. The 19 skips are the opt-in
+live-provider tests; no real provider request was executed.
