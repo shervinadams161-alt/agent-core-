@@ -31,6 +31,7 @@ from ..errors import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
+from ..observability.logging import JsonLogger
 from .base import (
     ModelCapabilities,
     ModelRequest,
@@ -105,6 +106,7 @@ class AnthropicProvider:
         models: tuple[ModelSpec, ...] | None = None,
         timeout_seconds: float = 30.0,
         anthropic_version: str = ANTHROPIC_VERSION,
+        logger: JsonLogger | None = None,
     ) -> None:
         self.name = name
         self._api_key = api_key
@@ -113,6 +115,7 @@ class AnthropicProvider:
         self._models = models if models is not None else DEFAULT_ANTHROPIC_MODELS
         self._timeout = timeout_seconds
         self._version = anthropic_version
+        self._log = logger
 
     # -- ModelProvider ------------------------------------------------------
     def models(self) -> tuple[ModelSpec, ...]:
@@ -312,6 +315,17 @@ class AnthropicProvider:
         headers = self._headers()
         payload = self._build_payload(request, stream=False)
         started = time.perf_counter()
+        if self._log is not None:
+            self._log.debug(
+                "provider.request",
+                provider=self.name,
+                model=self._resolve_model(request),
+                request_id=request.request_id,
+                message_count=len(request.messages),
+                tool_count=len(request.tools),
+                max_output_tokens=payload.get("max_tokens"),
+                stream=False,
+            )
         try:
             response = self._transport.request(
                 "POST",
@@ -367,6 +381,17 @@ class AnthropicProvider:
         headers["accept"] = "text/event-stream"
         payload = self._build_payload(request, stream=True)
         started = time.perf_counter()
+        if self._log is not None:
+            self._log.debug(
+                "provider.request",
+                provider=self.name,
+                model=self._resolve_model(request),
+                request_id=request.request_id,
+                message_count=len(request.messages),
+                tool_count=len(request.tools),
+                max_output_tokens=payload.get("max_tokens"),
+                stream=True,
+            )
         stream_cm = self._transport.stream_lines(
             "POST",
             self._url(),

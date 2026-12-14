@@ -599,7 +599,7 @@ class ModelTaskRunner(RuntimeSupport):
             retry_count=retries,
             error_code=error_code,
             error_classification=classification,
-            error_message=error_message,
+            error_message=error_message[:500],
             routing=routing_payload,
             streamed=streamed,
             created_at=self._clock.now(),

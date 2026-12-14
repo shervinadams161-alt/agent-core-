@@ -81,6 +81,7 @@ def build_provider_from_config(
     config: ProviderConfig,
     *,
     clock: Clock | None = None,
+    logger: JsonLogger | None = None,
 ) -> ModelProvider:
     """Construct a concrete provider for a validated :class:`ProviderConfig`."""
     config.validate()
@@ -123,6 +124,7 @@ def build_provider_from_config(
             base_url=config.base_url or "https://api.anthropic.com",
             models=models,
             timeout_seconds=config.timeout_seconds,
+            logger=logger,
         )
     raise ValueError(f"unsupported provider kind: {config.kind}")  # pragma: no cover
 
@@ -132,6 +134,7 @@ def default_provider_registry(
     *,
     env: Mapping[str, str] | None = None,
     clock: Clock | None = None,
+    logger: JsonLogger | None = None,
 ) -> ProviderRegistry:
     """Build the provider registry from environment configuration.
 
@@ -147,7 +150,7 @@ def default_provider_registry(
         # Provider configuration errors are surfaced when the container is built.
         raise
     for config in configs:
-        registry.register(build_provider_from_config(config, clock=clock), config)
+        registry.register(build_provider_from_config(config, clock=clock, logger=logger), config)
     return registry
 
 
@@ -231,7 +234,9 @@ def build_container(
     proposals = ProposalService(uow, events=events, clock=clock)
     tasks = TaskService(uow, events=events, approvals=approvals, proposals=proposals, clock=clock)
 
-    providers = provider_registry or default_provider_registry(settings, env=env, clock=clock)
+    providers = provider_registry or default_provider_registry(
+        settings, env=env, clock=clock, logger=log
+    )
     model_router = router or default_model_router(settings, providers, logger=log)
     model_context_builder = context_builder or default_model_context_builder(settings, env=env)
     model_options = ModelTaskOptions(
