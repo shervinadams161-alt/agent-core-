@@ -65,7 +65,17 @@ class TaskRepository(Protocol):
 
     def get(self, task_id: str) -> Task | None: ...
 
-    def update(self, task: Task) -> None: ...
+    def transition(self, task: Task, *, expected_status: TaskStatus) -> bool:
+        """Apply a lifecycle transition only if the stored status is ``expected_status``.
+
+        Returns True when the row was updated; False when another actor changed
+        the status concurrently (the caller reports a structured conflict).
+        """
+        ...
+
+    def increment_tool_calls(self, task_id: str, *, delta: int, now: str) -> int:
+        """Atomically add ``delta`` to ``tool_calls`` without touching status."""
+        ...
 
     def list(self, *, agent_id: str | None = None, session_id: str | None = None) -> list[Task]: ...
 
@@ -83,7 +93,24 @@ class ApprovalRepository(Protocol):
 
     def get(self, approval_id: str) -> Approval | None: ...
 
-    def update(self, approval: Approval) -> None: ...
+    def transition_status(
+        self,
+        approval_id: str,
+        *,
+        from_status: ApprovalStatus,
+        to_status: ApprovalStatus,
+        decided_at: str | None = None,
+        decided_by: str | None = None,
+        decision_reason: str | None = None,
+    ) -> bool:
+        """Atomically move an approval from ``from_status`` to ``to_status``.
+
+        Returns True only when the row was still in ``from_status``.  There is
+        no unconditional update: terminal approvals (rejected, cancelled,
+        expired, consumed) can never be rewritten, and of two concurrent
+        decisions exactly one wins.
+        """
+        ...
 
     def list(
         self, *, task_id: str | None = None, status: ApprovalStatus | None = None
@@ -399,28 +426,42 @@ class SqliteTaskRepository:
         row = self._db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
         return _row_to_task(row) if row else None
 
-    def update(self, task: Task) -> None:
+    def transition(self, task: Task, *, expected_status: TaskStatus) -> bool:
+        """Compare-and-set: only apply if the stored status is ``expected_status``.
+
+        This is the single write path for task lifecycle changes, so a
+        concurrent cancel (or a second worker) can never be overwritten by a
+        stale read-modify-write.
+        """
         cursor = self._db.execute(
             """
             UPDATE tasks SET status = ?, status_reason = ?, result = ?, error = ?,
-                   tool_calls = ?, metadata = ?, updated_at = ?, started_at = ?, ended_at = ?
-            WHERE id = ?
+                   metadata = ?, updated_at = ?, started_at = ?, ended_at = ?
+            WHERE id = ? AND status = ?
             """,
             (
                 task.status.value,
                 task.status_reason,
                 json.dumps(task.result) if task.result is not None else None,
                 json.dumps(task.error) if task.error is not None else None,
-                task.tool_calls,
                 json.dumps(task.metadata),
                 format_iso(task.updated_at),
                 format_iso(task.started_at),
                 format_iso(task.ended_at),
                 task.id,
+                expected_status.value,
             ),
         )
-        if cursor.rowcount == 0:
-            raise ConflictError(f"task not found for update: {task.id}")
+        return cursor.rowcount == 1
+
+    def increment_tool_calls(self, task_id: str, *, delta: int, now: str) -> int:
+        """Atomically add ``delta`` to the task's tool-call counter."""
+        self._db.execute(
+            "UPDATE tasks SET tool_calls = tool_calls + ?, updated_at = ? WHERE id = ?",
+            (delta, now, task_id),
+        )
+        row = self._db.query_one("SELECT tool_calls FROM tasks WHERE id = ?", (task_id,))
+        return int(row["tool_calls"]) if row else 0
 
     def list(self, *, agent_id: str | None = None, session_id: str | None = None) -> list[Task]:
         clauses: list[str] = []
@@ -540,22 +581,33 @@ class SqliteApprovalRepository:
         row = self._db.query_one("SELECT * FROM approvals WHERE id = ?", (approval_id,))
         return _row_to_approval(row) if row else None
 
-    def update(self, approval: Approval) -> None:
+    def transition_status(
+        self,
+        approval_id: str,
+        *,
+        from_status: ApprovalStatus,
+        to_status: ApprovalStatus,
+        decided_at: str | None = None,
+        decided_by: str | None = None,
+        decision_reason: str | None = None,
+    ) -> bool:
+        """Atomic conditional status change (compare-and-set on ``from_status``)."""
         cursor = self._db.execute(
             """
-            UPDATE approvals SET status = ?, decided_at = ?, decided_by = ?, decision_reason = ?
-            WHERE id = ?
+            UPDATE approvals
+               SET status = ?, decided_at = ?, decided_by = ?, decision_reason = ?
+             WHERE id = ? AND status = ?
             """,
             (
-                approval.status.value,
-                format_iso(approval.decided_at),
-                approval.decided_by,
-                approval.decision_reason,
-                approval.id,
+                to_status.value,
+                decided_at,
+                decided_by,
+                decision_reason,
+                approval_id,
+                from_status.value,
             ),
         )
-        if cursor.rowcount == 0:
-            raise ConflictError(f"approval not found for update: {approval.id}")
+        return cursor.rowcount == 1
 
     def list(
         self, *, task_id: str | None = None, status: ApprovalStatus | None = None
@@ -569,9 +621,10 @@ class SqliteApprovalRepository:
             clauses.append("status = ?")
             params.append(status.value)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._db.query_all(
-            f"SELECT * FROM approvals{where} ORDER BY requested_at, id", tuple(params)
-        )
+        # ORDER BY rowid = insertion order.  This keeps "latest approval" lookups
+        # deterministic even when two approvals share a requested_at timestamp
+        # (for example under a manual clock in tests).
+        rows = self._db.query_all(f"SELECT * FROM approvals{where} ORDER BY rowid", tuple(params))
         return [_row_to_approval(r) for r in rows]
 
 
