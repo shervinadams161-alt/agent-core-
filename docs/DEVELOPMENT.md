@@ -71,6 +71,16 @@ curl -s -X POST http://127.0.0.1:8430/v1/agents \
   (`test_model_runtime.py`), proposals CAS (`test_proposals.py`), model API
   endpoints (`test_model_api.py`), configuration/env validation
   (`test_configuration.py`).
+- Phase 3 suites: task plan, scheduling/queue, step checkpoints, retries,
+  timeouts, worker, migration v3, API orchestration (`test_task_*.py`,
+  `test_step_checkpoints.py`, `test_timeouts.py`, `test_worker.py`,
+  `test_migration_v3.py`, `test_api_orchestration.py`) and memory / session
+  expiry (`test_memory_store.py` — one contract suite run against both
+  backends, `test_memory_retrieval.py`, `test_memory_service.py`,
+  `test_memory_tools.py`, `test_memory_model_context.py`,
+  `test_api_memory.py`, `test_session_expiry.py`, `test_migration_v4.py`).
+- No test constructs a service directly: use the `tests/conftest.py` fixtures
+  (`settings`, `container`, `manual_clock`, `clock_container`).
 - `tests/integration/` — real HTTP over an ephemeral loopback port, full state
   recovery across a fresh container on the same SQLite file, and approval
   integrity. `test_live_provider_optional.py` (Anthropic) is skipped unless

@@ -430,3 +430,138 @@ class TestGeminiProviderConfigFromEnv:
         health = registry.health("gemini")
         assert health.status == "credentials_missing"
         assert health.available is False
+
+
+class TestPhase3Settings:
+    """Task retry / worker / memory / session-expiry settings."""
+
+    def test_defaults(self) -> None:
+        settings = Settings()
+        assert settings.task_retry_base_delay_seconds == 1.0
+        assert settings.task_retry_max_delay_seconds == 300.0
+        assert settings.worker_enabled is False
+        assert settings.worker_poll_interval_seconds == 1.0
+        assert settings.worker_batch_size == 10
+        assert settings.memory_max_records_per_agent == 500
+        assert settings.memory_max_tokens == 1024
+        assert settings.memory_retrieval_limit == 8
+        assert settings.session_ttl_seconds == 0
+
+    def test_from_env_reads_phase3_settings(self, tmp_path: Path) -> None:
+        env = {
+            "AGENT_CORE_DB_PATH": str(tmp_path / "x.db"),
+            "AGENT_CORE_API_TOKEN": "t",
+            "AGENT_CORE_TASK_RETRY_BASE_DELAY_SECONDS": "2.5",
+            "AGENT_CORE_TASK_RETRY_MAX_DELAY_SECONDS": "120",
+            "AGENT_CORE_WORKER_ENABLED": "true",
+            "AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS": "0.25",
+            "AGENT_CORE_WORKER_BATCH_SIZE": "25",
+            "AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT": "50",
+            "AGENT_CORE_MEMORY_MAX_TOKENS": "0",
+            "AGENT_CORE_MEMORY_RETRIEVAL_LIMIT": "3",
+            "AGENT_CORE_SESSION_TTL_SECONDS": "3600",
+        }
+        settings = Settings.from_env(env)
+        assert settings.task_retry_base_delay_seconds == 2.5
+        assert settings.task_retry_max_delay_seconds == 120.0
+        assert settings.worker_enabled is True
+        assert settings.worker_poll_interval_seconds == 0.25
+        assert settings.worker_batch_size == 25
+        assert settings.memory_max_records_per_agent == 50
+        assert settings.memory_max_tokens == 0
+        assert settings.memory_retrieval_limit == 3
+        assert settings.session_ttl_seconds == 3600
+
+    @pytest.mark.parametrize(
+        "env_overrides",
+        [
+            {"AGENT_CORE_TASK_RETRY_BASE_DELAY_SECONDS": "-1"},
+            {"AGENT_CORE_TASK_RETRY_BASE_DELAY_SECONDS": "3601"},
+            {"AGENT_CORE_TASK_RETRY_BASE_DELAY_SECONDS": "not-a-number"},
+            {"AGENT_CORE_TASK_RETRY_MAX_DELAY_SECONDS": "0.5"},  # below the base delay
+            {"AGENT_CORE_TASK_RETRY_MAX_DELAY_SECONDS": "86401"},
+            {"AGENT_CORE_WORKER_ENABLED": "maybe"},
+            {"AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS": "0"},
+            {"AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS": "61"},
+            {"AGENT_CORE_WORKER_BATCH_SIZE": "0"},
+            {"AGENT_CORE_WORKER_BATCH_SIZE": "101"},
+            {"AGENT_CORE_WORKER_BATCH_SIZE": "ten"},
+            {"AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT": "0"},
+            {"AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT": "100001"},
+            {"AGENT_CORE_MEMORY_MAX_TOKENS": "-1"},
+            {"AGENT_CORE_MEMORY_MAX_TOKENS": "32001"},
+            {"AGENT_CORE_MEMORY_RETRIEVAL_LIMIT": "0"},
+            {"AGENT_CORE_MEMORY_RETRIEVAL_LIMIT": "51"},
+            {"AGENT_CORE_SESSION_TTL_SECONDS": "-1"},
+            {"AGENT_CORE_SESSION_TTL_SECONDS": "31536001"},  # 365 days + 1s
+        ],
+    )
+    def test_invalid_phase3_configuration_raises_config_error(
+        self, tmp_path: Path, env_overrides: dict[str, str]
+    ) -> None:
+        env = {"AGENT_CORE_DB_PATH": str(tmp_path / "db.sqlite"), "AGENT_CORE_API_TOKEN": "t"}
+        env.update(env_overrides)
+        with pytest.raises(ConfigError):
+            Settings.from_env(env)
+
+    def test_public_dict_reports_phase3_sections(self) -> None:
+        public = Settings().to_public_dict()
+        assert public["tasks"] == {
+            "retry_base_delay_seconds": 1.0,
+            "retry_max_delay_seconds": 300.0,
+        }
+        assert public["worker"] == {
+            "enabled": False,
+            "poll_interval_seconds": 1.0,
+            "batch_size": 10,
+        }
+        assert public["memory"] == {
+            "max_records_per_agent": 500,
+            "max_tokens": 1024,
+            "retrieval_limit": 8,
+        }
+        assert public["sessions"] == {"ttl_seconds": 0}
+
+    def test_container_wires_phase3_settings(self, tmp_path: Path) -> None:
+        from agent_core.agents.service import RegisterAgentRequest
+        from agent_core.memory.permissions import MemoryActor
+
+        settings = Settings(
+            db_path=str(tmp_path / "wired.db"),
+            api_token="t",
+            log_level="ERROR",
+            task_retry_base_delay_seconds=2.0,
+            task_retry_max_delay_seconds=20.0,
+            worker_poll_interval_seconds=0.5,
+            worker_batch_size=3,
+            memory_max_records_per_agent=2,
+            memory_max_tokens=256,
+            memory_retrieval_limit=4,
+            session_ttl_seconds=600,
+        )
+        container = build_container(settings, env={})
+        try:
+            assert container.worker is not None
+            status = container.worker.status()
+            assert status["poll_interval_seconds"] == 0.5
+            assert status["batch_size"] == 3
+            assert container.tasks.retry_delay_seconds(3) == 8.0
+            assert container.tasks.retry_delay_seconds(5) == 20.0  # capped
+
+            agent = container.agents.register(RegisterAgentRequest(name="wired"))
+            actor = MemoryActor.agent(agent.id)
+            for index in range(3):
+                container.memories.remember(
+                    agent_id=agent.id, content=f"record {index}", actor=actor
+                )
+            assert container.memories.count(agent.id) == 2
+
+            assert container.model_runner is not None
+            assert container.model_runner._memory_max_tokens == 256
+            assert container.model_runner._memory_limit == 4
+
+            session = container.sessions.create(agent_id=agent.id)
+            assert session.expires_at is not None
+            assert (session.expires_at - session.created_at).total_seconds() == 600
+        finally:
+            container.close()

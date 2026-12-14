@@ -302,6 +302,53 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=4,
+        name="memory_and_session_expiry",
+        sql=(
+            # Session expiry: an absolute deadline plus a last-activity stamp.
+            # Existing sessions never expire (NULL).
+            "ALTER TABLE sessions ADD COLUMN expires_at TEXT",
+            "ALTER TABLE sessions ADD COLUMN last_activity_at TEXT",
+            # Durable memory records.  ``key_namespace`` is the key space of a
+            # keyed record (scope + session); the partial unique index keeps at
+            # most one *active* record per key while history stays intact.
+            """
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                session_id TEXT REFERENCES sessions(id) ON DELETE RESTRICT,
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key TEXT,
+                key_namespace TEXT NOT NULL,
+                content TEXT NOT NULL,
+                data TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                importance REAL NOT NULL,
+                confidence REAL NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                supersedes_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT
+            )
+            """,
+            """
+            CREATE INDEX idx_memories_agent ON memories(agent_id, status)
+            """,
+            """
+            CREATE INDEX idx_memories_session ON memories(session_id)
+            """,
+            """
+            CREATE UNIQUE INDEX idx_memories_key
+                ON memories(agent_id, key_namespace, key)
+                WHERE key IS NOT NULL AND status = 'active'
+            """,
+        ),
+    ),
 )
 
 

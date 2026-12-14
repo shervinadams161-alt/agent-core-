@@ -276,6 +276,8 @@ def _row_to_session(row: sqlite3.Row) -> Session:
         created_at=parse_iso(row["created_at"]),
         updated_at=parse_iso(row["updated_at"]),
         ended_at=parse_iso(row["ended_at"]) if row["ended_at"] else None,
+        expires_at=parse_iso(row["expires_at"]) if row["expires_at"] else None,
+        last_activity_at=(parse_iso(row["last_activity_at"]) if row["last_activity_at"] else None),
     )
 
 
@@ -573,8 +575,9 @@ class SqliteSessionRepository:
             self._db.execute(
                 """
                 INSERT INTO sessions (id, agent_id, status, status_reason, title, metadata,
-                                      created_at, updated_at, ended_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      created_at, updated_at, ended_at, expires_at,
+                                      last_activity_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session.id,
@@ -586,6 +589,8 @@ class SqliteSessionRepository:
                     format_iso(session.created_at),
                     format_iso(session.updated_at),
                     format_iso(session.ended_at),
+                    format_iso(session.expires_at),
+                    format_iso(session.last_activity_at),
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -599,7 +604,7 @@ class SqliteSessionRepository:
         cursor = self._db.execute(
             """
             UPDATE sessions SET status = ?, status_reason = ?, title = ?, metadata = ?,
-                   updated_at = ?, ended_at = ?
+                   updated_at = ?, ended_at = ?, expires_at = ?, last_activity_at = ?
             WHERE id = ?
             """,
             (
@@ -609,6 +614,8 @@ class SqliteSessionRepository:
                 json.dumps(session.metadata),
                 format_iso(session.updated_at),
                 format_iso(session.ended_at),
+                format_iso(session.expires_at),
+                format_iso(session.last_activity_at),
                 session.id,
             ),
         )

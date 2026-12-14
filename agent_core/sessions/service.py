@@ -2,13 +2,20 @@
 
 A session groups tasks for one agent.  Sessions can be created, activated,
 idled, closed or failed; transitions are validated by the session machine.
+
+A session may carry an absolute ``expires_at`` deadline.  Expiry is evaluated
+lazily: when a task is created in the session, in every background-worker
+cycle and through :meth:`SessionService.expire_due`.  An expired session is
+closed with reason ``expired`` and refuses new tasks.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from ..clock import Clock, SystemClock
+from ..clock import Clock, SystemClock, format_iso
 from ..errors import ConflictError, NotFoundError, ValidationError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
@@ -17,12 +24,24 @@ from ..lifecycle.machines import session_machine
 from ..models import AgentStatus, Session, SessionStatus
 from ..persistence.repositories import UnitOfWork
 
+MAX_SESSION_TTL_SECONDS = 365 * 86400
+#: ``list`` is a method name on the service, so annotations use this alias.
+SessionList = list[Session]
+
 
 class SessionService:
-    def __init__(self, uow: UnitOfWork, *, events: EventBus, clock: Clock | None = None) -> None:
+    def __init__(
+        self,
+        uow: UnitOfWork,
+        *,
+        events: EventBus,
+        clock: Clock | None = None,
+        default_ttl_seconds: int = 0,
+    ) -> None:
         self._uow = uow
         self._events = events
         self._clock = clock or SystemClock()
+        self._default_ttl = max(0, int(default_ttl_seconds))
 
     def create(
         self,
@@ -31,6 +50,8 @@ class SessionService:
         title: str = "",
         metadata: dict[str, Any] | None = None,
         trace_id: str | None = None,
+        ttl_seconds: int | None = None,
+        expires_at: datetime | None = None,
     ) -> Session:
         agent = self._uow.agents.get(agent_id)
         if agent is None:
@@ -43,6 +64,7 @@ class SessionService:
         if len(title) > 200:
             raise ValidationError("title too long (max 200)", details={"field": "title"})
         now = self._clock.now()
+        deadline = self._deadline(now=now, ttl_seconds=ttl_seconds, expires_at=expires_at)
         session = Session(
             id=new_session_id(),
             agent_id=agent_id,
@@ -51,6 +73,8 @@ class SessionService:
             metadata=dict(metadata or {}),
             created_at=now,
             updated_at=now,
+            expires_at=deadline,
+            last_activity_at=now,
         )
         self._uow.sessions.add(session)
         self._events.emit(
@@ -64,6 +88,41 @@ class SessionService:
             )
         )
         return session
+
+    def _deadline(
+        self, *, now: datetime, ttl_seconds: int | None, expires_at: datetime | None
+    ) -> datetime | None:
+        if ttl_seconds is not None and expires_at is not None:
+            raise ValidationError(
+                "ttl_seconds and expires_at are mutually exclusive",
+                details={"fields": ["ttl_seconds", "expires_at"]},
+            )
+        if ttl_seconds is not None:
+            if (
+                isinstance(ttl_seconds, bool)
+                or not isinstance(ttl_seconds, int)
+                or not 1 <= ttl_seconds <= MAX_SESSION_TTL_SECONDS
+            ):
+                raise ValidationError(
+                    f"ttl_seconds must be an integer between 1 and {MAX_SESSION_TTL_SECONDS}",
+                    details={"field": "ttl_seconds"},
+                )
+            return now + timedelta(seconds=ttl_seconds)
+        if expires_at is not None:
+            if not isinstance(expires_at, datetime):
+                raise ValidationError(
+                    "expires_at must be a timestamp", details={"field": "expires_at"}
+                )
+            moment = expires_at.replace(tzinfo=UTC) if expires_at.tzinfo is None else expires_at
+            moment = moment.astimezone(UTC)
+            if moment <= now:
+                raise ValidationError(
+                    "expires_at must be in the future", details={"field": "expires_at"}
+                )
+            return moment
+        if self._default_ttl > 0:
+            return now + timedelta(seconds=self._default_ttl)
+        return None
 
     def transition(
         self,
@@ -128,3 +187,38 @@ class SessionService:
 
     def list(self, *, agent_id: str | None = None) -> list[Session]:
         return self._uow.sessions.list(agent_id=agent_id)
+
+    def touch(self, session_id: str) -> Session:
+        """Record activity in a session (does not change its status)."""
+        session = self.get(session_id)
+        updated = replace(session, last_activity_at=self._clock.now())
+        self._uow.sessions.update(updated)
+        return updated
+
+    def expire_due(self, *, now: datetime | None = None) -> SessionList:
+        """Close every open session whose deadline has passed."""
+        moment = now or self._clock.now()
+        expired: SessionList = []
+        for session in self._uow.sessions.list():
+            if not session.is_expired(now=moment):
+                continue
+            closed = self.transition(
+                session.id,
+                SessionStatus.CLOSED,
+                reason="expired",
+                actor="system",
+            )
+            self._events.emit(
+                Event(
+                    event_type=EventType.SESSION_EXPIRED,
+                    aggregate_type="session",
+                    aggregate_id=closed.id,
+                    payload={
+                        "agent_id": closed.agent_id,
+                        "expired_at": format_iso(session.expires_at),
+                    },
+                    occurred_at=moment,
+                )
+            )
+            expired.append(closed)
+        return expired

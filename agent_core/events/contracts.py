@@ -49,6 +49,15 @@ class EventType:
     TASK_STEP_AWAITING_APPROVAL = "task.step_awaiting_approval"
     TASK_STEP_CANCELLED = "task.step_cancelled"
     TASK_STEP_RESET = "task.step_reset"
+    # ---- Phase 3: memory and session expiry ----
+    SESSION_EXPIRED = "session.expired"
+    MEMORY_CREATED = "memory.created"
+    MEMORY_UPDATED = "memory.updated"
+    MEMORY_SUPERSEDED = "memory.superseded"
+    MEMORY_DELETED = "memory.deleted"
+    MEMORY_EXPIRED = "memory.expired"
+    MEMORY_EVICTED = "memory.evicted"
+    MEMORY_ACCESS_DENIED = "memory.access_denied"
 
 
 def proposal_event(status: Any) -> str:

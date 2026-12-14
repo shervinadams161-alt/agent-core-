@@ -8,8 +8,10 @@ race for it.
 
 Each cycle:
 
-1. releases ``retry_scheduled`` tasks whose backoff is due (``-> queued``);
-2. executes queued tasks that are runnable (dependencies met, schedule
+1. closes sessions whose expiry deadline has passed (when a session service
+   is wired);
+2. releases ``retry_scheduled`` tasks whose backoff is due (``-> queued``);
+3. executes queued tasks that are runnable (dependencies met, schedule
    arrived) in dispatch order.
 
 Tasks that park for an approval are left alone: an operator decides, and the
@@ -38,6 +40,7 @@ from ..clock import Clock, SystemClock, format_iso
 from ..errors import AgentCoreError, DuplicateExecutionError
 from ..models import TaskStatus
 from ..observability.logging import JsonLogger, get_logger
+from ..sessions.service import SessionService
 from ..tasks.queue import TaskQueue
 from ..tasks.service import TaskService
 from .base import ExecutionReport
@@ -72,6 +75,7 @@ class TaskWorker:
         queue: TaskQueue,
         tasks: TaskService,
         runtime: _Executor,
+        sessions: SessionService | None = None,
         clock: Clock | None = None,
         logger: JsonLogger | None = None,
         poll_interval_seconds: float = 1.0,
@@ -81,6 +85,7 @@ class TaskWorker:
         self._queue = queue
         self._tasks = tasks
         self._runtime = runtime
+        self._sessions = sessions
         self._clock = clock or SystemClock()
         self._log = logger or get_logger("agent_core.worker")
         self._poll_interval = max(0.01, float(poll_interval_seconds))
@@ -153,6 +158,19 @@ class TaskWorker:
         """Run one dispatch cycle.  Safe to call directly (tests, ``--once``)."""
         moment = now or self._clock.now()
         report = WorkerReport()
+
+        if self._sessions is not None:
+            try:
+                expired = self._sessions.expire_due(now=moment)
+            except AgentCoreError as exc:
+                self._log.warning("worker.session_expiry_failed", error_code=exc.code)
+            else:
+                if expired:
+                    self._log.info(
+                        "worker.sessions_expired",
+                        count=len(expired),
+                        session_ids=[session.id for session in expired],
+                    )
 
         for task in self._queue.due_retries(limit=self._batch_size, now=moment):
             try:

@@ -39,6 +39,20 @@ Per-task values (`priority`, `depends_on`, `not_before`, `timeout_seconds`,
 declare `ToolSpec.timeout_seconds`; `ToolRegistry(default_timeout_seconds=…)`
 sets a default for tools that do not.
 
+## Memory and session expiry (`Settings`)
+
+| Variable | Default | Bounds / notes |
+|---|---|---|
+| `AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT` | `500` | `1..100000`; cap on an agent's own (non-shared) active records; above it the lowest `importance × confidence × recency` records are evicted |
+| `AGENT_CORE_MEMORY_MAX_TOKENS` | `1024` | `0..32000`; budget of the `<stored_memory>` section in model tasks (also capped at a quarter of the prompt budget); `0` disables injection |
+| `AGENT_CORE_MEMORY_RETRIEVAL_LIMIT` | `8` | `1..50`; records retrieved per model task |
+| `AGENT_CORE_SESSION_TTL_SECONDS` | `0` | `0..31536000`; default lifetime of new sessions (`0` = no expiry); a session can override it with `ttl_seconds` / `expires_at` |
+
+Per-record values (`scope`, `kind`, `key`, `tags`, `importance`,
+`confidence`, `expires_at` / `ttl_seconds`, `on_conflict`) are set on the
+record (`POST /v1/memories` or the `memory.remember` tool). See
+[`MEMORY.md`](MEMORY.md).
+
 ## Model routing and provider selection (`Settings` + `providers/config.py`)
 
 | Variable | Default | Bounds / notes |
@@ -149,9 +163,10 @@ model, `SecretRedactor` replaces known secret values with `[redacted]`:
 - credential-shaped strings: `sk-…`, `sk-ant-…`, `gh[pousr]_…`, `xox[baprs]-…`,
   `AKIA…`, `Bearer <token>`.
 
-The redactor is applied to message content, tool-call arguments and the system
-prompt. It is a best-effort safety net, not a guarantee: do not put secrets in
-prompts, and rely on environment-based configuration for credentials.
+The redactor is applied to message content, tool-call arguments, the system
+prompt and the memory section injected into it. It is a best-effort safety
+net, not a guarantee: do not put secrets in prompts or memory records, and
+rely on environment-based configuration for credentials.
 
 ## Configuration validation
 

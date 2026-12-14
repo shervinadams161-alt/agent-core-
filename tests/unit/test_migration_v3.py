@@ -67,7 +67,7 @@ class TestMigrationV3:
         db = SqliteDatabase(path)
         try:
             assert current_schema_version(db) == 2
-            assert apply_migrations(db) == 3
+            assert apply_migrations(db) == MIGRATIONS[-1].version
             row = db.query_one("SELECT * FROM tasks WHERE id = 'tsk_legacy'")
             assert row is not None
             assert row["priority"] == "normal"
@@ -90,14 +90,10 @@ class TestMigrationV3:
         db = SqliteDatabase(path)
         try:
             apply_migrations(db)
-            assert apply_migrations(db) == 3
+            assert apply_migrations(db) == MIGRATIONS[-1].version
             assert [
                 int(r["version"]) for r in db.query_all("SELECT version FROM schema_migrations")
-            ] == [
-                1,
-                2,
-                3,
-            ]
+            ] == [m.version for m in MIGRATIONS]
         finally:
             db.close()
 

@@ -39,8 +39,20 @@ a deliberate scope boundary or a gap to close in a later phase.
   checkpoint and never re-run a completed step.
 - Tool timeouts (`ToolSpec.timeout_seconds`, registry default, task deadline).
 - See `docs/MANAGEMENT_CORE_ROADMAP.md` for the remaining increments
-  (memory, tool/permission hardening, observability/API hardening, agent
-  lifecycle completion).
+  (tool/permission hardening, observability/API hardening, agent lifecycle
+  completion).
+
+## Implemented in Phase 3 Increment 2 (memory and session expiry)
+
+- Durable memory records (`agent` / `session` / `shared` scope) with keyed
+  conflict policies, optimistic concurrency, per-record expiry and a
+  per-agent retention cap; explicit permissions; lexical (BM25) retrieval
+  combined with importance, confidence and recency.
+- `memory.remember` / `memory.recall` tools behind the normal grant gate; a
+  budgeted, delimited memory section in model tasks; `/v1/memories` endpoints.
+- Session deadlines (`expires_at`, `last_activity_at`) with lazy expiry, a
+  worker sweep and an operator endpoint; expired sessions refuse new tasks.
+- See [`MEMORY.md`](MEMORY.md).
 
 ## Deliberately out of scope (not implemented)
 
@@ -55,9 +67,9 @@ a deliberate scope boundary or a gap to close in a later phase.
   sensitive simulation `mock.publish_report`). No shell, browser, terminal,
   filesystem, network or arbitrary code execution tool exists; no real
   external publication/notification integration exists.
-- **Long-term / cross-session memory** — only the bounded per-session
-  transcript is used; there is no vector store, summary memory, knowledge
-  base or cross-session recall.
+- **Semantic memory** — memory records exist (Increment 2) but retrieval is
+  lexical only: no embeddings, no vector store, no semantic similarity, no
+  automatic summarisation or knowledge base.
 - **Real external side effects via models** — a model can propose only tools
   the agent already has granted, and only the safe mock tools exist today, so
   model output cannot cause real side effects in this phase.
@@ -185,8 +197,11 @@ a deliberate scope boundary or a gap to close in a later phase.
 - Model-task input: `prompt` (<= 32000 chars), optional `provider`, `model`,
   `max_output_tokens` (1..32000); unknown keys ignored.
 - Schema migrations are append-only (v1 Phase 1, v2 Phase 2, v3 Phase 3
-  Increment 1); no down-migrations. Tasks created before v3 are backfilled
-  with one attempt and `normal` priority.
+  Increment 1, v4 Phase 3 Increment 2); no down-migrations. Tasks created
+  before v3 are backfilled with one attempt and `normal` priority; sessions
+  created before v4 never expire.
+- Memory records: content ≤ 8000 characters, `data` ≤ 16 KiB encoded, ≤ 20
+  tags, key ≤ 128 characters, `ttl_seconds` ≤ 31 536 000, search limit ≤ 100.
 
 ## Testing scope
 
@@ -220,6 +235,31 @@ a deliberate scope boundary or a gap to close in a later phase.
   failed or cancelled dependency blocks the dependent task permanently.
 - **No dead-letter queue** — after `max_attempts` the task is `failed` and
   stays in the task list.
+
+## Memory and session expiry limitations (Phase 3 Increment 2)
+
+- **Lexical retrieval only** — a record that shares no term with the prompt
+  is not retrieved for a model task; there is no semantic or cross-lingual
+  matching, and BM25 is computed in Python over the candidate set on every
+  search.
+- **Injected memory is data, not a guarantee** — the section is delimited,
+  labelled and redacted, but a model can still be influenced by instructions
+  hidden in record content. Grant `memory.remember` only to trusted agents.
+- **`shared` records are readable by every agent** and memory is stored in
+  the unencrypted SQLite file: no secrets or personal data in records.
+- **Retention eviction deletes** the lowest-value records of an agent above
+  the cap; there is no archive, and `shared` records are never evicted
+  automatically.
+- **An expiry cannot be cleared with `update`** — delete and re-create the
+  record, or write it again under its key.
+- **Memory is outside `UnitOfWork`** — a memory write and a task write are
+  separate transactions.
+- **Session expiry is lazy** (on use, on the worker sweep, on the operator
+  endpoint); there is no idle timeout, activity does not extend a deadline,
+  and expiry does not cancel tasks that already exist for the session.
+- **"Act as agent" is a bearer-token claim** — over HTTP the acting agent is
+  the `agent_id` in the request, as for the rest of the API; the operator key
+  is the only privilege split.
 
 ## Operational
 

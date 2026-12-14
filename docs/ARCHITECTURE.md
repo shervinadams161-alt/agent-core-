@@ -6,7 +6,10 @@
 > (`docs/MANAGEMENT_CORE_ROADMAP.md`) record what is being added on top of it;
 > the sections below are updated as each increment lands. Increment 1 (task
 > orchestration core) has landed — see
-> [Phase 3 layer](#phase-3-layer-task-orchestration-increment-1).
+> [Phase 3 layer](#phase-3-layer-task-orchestration-increment-1) — and
+> Increment 2 (memory core and session expiry) — see
+> [Phase 3 layer: memory](#phase-3-layer-memory-and-session-expiry-increment-2)
+> and [`MEMORY.md`](MEMORY.md).
 
 SELF Agent Core is a layered, dependency-injected runtime. Every boundary is
 a typed Protocol so implementations can be replaced (and tests can inject
@@ -157,18 +160,83 @@ Persistence additions (migration v2 `model_router_and_providers`): `messages`
 Persistence additions (migration v3 `task_scheduling_and_orchestration`): the
 task columns above, `task_attempts` and `task_steps`.
 
+### Phase 3 layer: memory and session expiry (Increment 2)
+
+```
+        ┌───────────────────────────────┐   ┌──────────────────────────────┐
+        │ runtime/model_executor.py     │   │ tools/memory.py              │
+        │ ModelTaskRunner               │   │ memory.remember / .recall    │
+        │ retrieves matching records,   │   │ (executing agent + session)  │
+        │ appends <stored_memory> to    │   └──────────────┬───────────────┘
+        │ the system instructions       │                  │
+        └───────────────┬───────────────┘                  │
+                        │                                  │
+                        ▼                                  ▼
+        ┌──────────────────────────────────────────────────────────────────┐
+        │ memory/service.py — MemoryService                               │
+        │ validation · conflict policy (supersede/keep_existing/merge)    │
+        │ optimistic concurrency · lazy expiry · retention cap · events   │
+        ├──────────────────────┬───────────────────────┬──────────────────┤
+        │ memory/permissions.py│ memory/retrieval.py   │ memory/store.py  │
+        │ MemoryActor, explicit│ BM25 + importance +   │ MemoryStore      │
+        │ access decisions     │ confidence + recency  │ Protocol         │
+        └──────────────────────┴───────────────────────┴────────┬─────────┘
+                                                                │
+                    ┌───────────────────────────────────────────▼─────────┐
+                    │ persistence/memory_store.py — SqliteMemoryStore      │
+                    │ memory.store.InMemoryMemoryStore (tests, ephemeral)  │
+                    └─────────────────────────────────────────────────────┘
+
+        sessions/service.py — SessionService: expires_at / last_activity_at,
+        expire_due (worker cycle, POST /v1/sessions/expire), expired
+        sessions refuse new tasks (TaskService.create)
+```
+
+- **Records** (`MemoryRecord`): owner agent, optional session, scope
+  (`agent` / `session` / `shared`), kind, optional key, content, structured
+  `data`, tags, importance, confidence, source, status
+  (`active` / `superseded` / `expired`), version, `supersedes_id`, timestamps
+  and `expires_at`. See [`MEMORY.md`](MEMORY.md) for the full rules.
+- **Permissions** are explicit and total (`memory/permissions.py`): the owner
+  reads and writes its own records (a `session` record only inside its
+  session), `shared` records are readable by every agent and writable only by
+  an operator, an operator may do anything. Search applies the read rule to
+  every candidate before scoring.
+- **Retrieval** (`memory/retrieval.py`): BM25 over key, content, tags and
+  flattened `data`, combined with importance, confidence and recency;
+  deterministic ordering; a query with searchable terms returns only matches.
+- **Store** (`memory/store.py`): a `MemoryStore` Protocol with
+  `SqliteMemoryStore` and `InMemoryMemoryStore`. Memory is not part of
+  `UnitOfWork`; the SQLite store shares the application's connection and takes
+  part in `db.transaction()`.
+- **Model integration**: matching, permitted records are appended to the
+  system instructions as a budgeted `<stored_memory>` section — never to the
+  transcript — with the delimiter neutralised in record content and the same
+  secret redaction as any other prompt content.
+- **Tools**: `memory.remember` and `memory.recall` are registered on the
+  container's registry and gated like any other tool.
+- **Session expiry**: `Session.expires_at` / `last_activity_at`;
+  `SessionService.expire_due` closes overdue sessions (reason `expired`,
+  event `session.expired`); `TaskService.create` refuses an expired session
+  and closes it on the spot; the worker sweeps every cycle.
+
+Persistence additions (migration v4 `memory_and_session_expiry`): table
+`memories` (partial unique index on active keys), `sessions.expires_at` and
+`sessions.last_activity_at`.
+
 ### Responsibility of each module
 
 | Module | Responsibility | Does **not** do |
 |---|---|---|
 | `agents/` | Register agents, fetch config, transition lifecycle, operator-only tool grants | Execute tasks |
-| `sessions/` | Session lifecycle bound to one agent; `ConversationService` for the persisted transcript (ordered, deduplicated, no system role) | Own tasks; call models |
+| `sessions/` | Session lifecycle bound to one agent (deadlines, `expire_due`); `ConversationService` for the persisted transcript (ordered, deduplicated, no system role) | Own tasks; call models; extend a deadline on activity |
+| `memory/` | Memory records: explicit access rules, retrieval ranking, store protocol, validation, conflict policies, expiry, retention, events | Store bytes (that is the store); inject itself into prompts (that is `runtime/`) |
 | `tasks/` | Task creation (input plan validation, scheduling metadata), lifecycle transitions, append-only transition log, history, approval lifecycle, attempts and retries, step checkpoints (`steps.py`), queue view (`queue.py`) | Run tools |
 | `context/` | Build a read-only `ExecutionContext` (identity, grants, schemas, budget) | Store state, call models |
-| `tools/` | Tool contract (`Spec`, `Result`, `ToolError`), registry, JSON-schema-subset validation, bounded execution (timeouts), safe built-ins | Decide permissions |
+| `tools/` | Tool contract (`Spec`, `Result`, `ToolError`), registry, JSON-schema-subset validation, bounded execution (timeouts), safe built-ins, memory tools (`memory.py`) | Decide permissions |
 | `permissions/` | Pure default-deny decision: grant required, approval required for sensitive tools | Persist approvals (that is `tasks/approvals.py`) |
 | `events/` | Typed event contracts, persisted append-only event log, subscriber fan-out | Business decisions |
-| `persistence/` | SQLite handle, ordered idempotent migrations, repository interfaces and implementations | Business rules |
+| `persistence/` | SQLite handle, ordered idempotent migrations, repository interfaces and implementations, SQLite memory store (`memory_store.py`) | Business rules |
 | `runtime/` | Execute a queued task: tool plans via `SequentialRuntime` (step checkpoints, attempts, deadlines); model tasks via `ModelTaskRunner` (context → route → call → normalize → persist → gate proposals); background dispatch via `TaskWorker` | Define provider protocols; store credentials |
 | `providers/` | `ModelProvider` protocol, request/response models, `MockProvider`, `AnthropicProvider`, `GeminiProvider` (Google AI Studio; both stdlib HTTP + SSE), `ProviderRegistry` with health, `ModelRouter` (deterministic selection, capabilities, explicit fallback, bounded retries), retry policy, HTTP transport abstraction | Contain agent/task business rules; decide permissions |
 | `context/` | Phase 1 structural `ExecutionContext` + Phase 2 `ModelContextBuilder` (token budget, truncation strategies, secret redaction) | Persist state; call providers |
@@ -182,9 +250,10 @@ task columns above, `task_attempts` and `task_steps`.
 `agent_core/bootstrap.py` is the only place that constructs objects. It
 builds a `Container` holding: `settings`, `db`, `uow`, `registry`, `events`,
 `tracer`, `logger`, `agents`, `sessions`, `approvals`, `tasks`, `runtime`,
-`clock`, in Phase 2 `providers`, `router`, `conversation`, `proposals`,
-`model_context_builder`, `model_runner`, and in Phase 3 `steps`, `queue`,
-`worker`. Services accept their collaborators as constructor arguments:
+`clock`, `memories`, `memory_store`, in Phase 2 `providers`, `router`,
+`conversation`, `proposals`, `model_context_builder`, `model_runner`, and in
+Phase 3 `steps`, `queue`, `worker`. Services accept their collaborators as
+constructor arguments:
 
 - repositories are Protocols (`AgentRepository`, `TaskRepository`, …) so the
   storage engine can be replaced;
@@ -197,7 +266,9 @@ builds a `Container` holding: `settings`, `db`, `uow`, `registry`, `events`,
 - `HttpTransport` is a Protocol (`providers/http.py`): production uses
   `UrllibTransport`, tests inject a deterministic fake (no network);
 - `ModelContextBuilder` (with its `ContextBudget` and `SecretRedactor`) is
-  constructed from `Settings` and can be replaced in the container.
+  constructed from `Settings` and can be replaced in the container;
+- `MemoryStore` can be injected into `build_container(memory_store=…)`; by
+  default `SqliteMemoryStore` shares the application database.
 
 ## Request → execution data flow
 
@@ -247,10 +318,16 @@ builds a `Container` holding: `settings`, `db`, `uow`, `registry`, `events`,
 5. **Model task flow** (Phase 2): `ModelTaskRunner.run_task`:
    - loads agent + session, appends the user prompt to the transcript exactly
      once (`dedupe_key = task:<id>:prompt`);
+   - retrieves memory: `MemoryService.search` as the agent inside the session
+     returns only permitted records that match the prompt; they are appended
+     to the system instructions as a budgeted `<stored_memory>` section
+     (never to the transcript; delimiter neutralised; a retrieval failure is
+     logged and the task continues);
    - builds `ModelContext` via `ModelContextBuilder`: agent `system_prompt`
-     (redacted, kept separate from messages), session transcript (redacted,
-     truncated to the token budget per the configured strategy), and tool
-     definitions only for tools the agent already has granted;
+     plus the memory section (redacted, kept separate from messages), session
+     transcript (redacted, truncated to the token budget per the configured
+     strategy), and tool definitions only for tools the agent already has
+     granted;
    - builds a `ModelRequest` with a fresh `request_id`, `provider`/`model`
      from the task input or the agent's preference, `max_output_tokens`, and
      `ModelRequirements` (streaming, tool calls, min context/output tokens);
@@ -291,7 +368,7 @@ SQLite (WAL mode, foreign keys ON, one connection guarded by a lock,
 Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
 `tool_executions`, `events`, `schema_migrations`, Phase 2 tables
 `messages`, `model_invocations`, `tool_proposals`, and Phase 3 tables
-`task_attempts`, `task_steps`.
+`task_attempts`, `task_steps`, `memories`.
 
 - `task_transitions` is an append-only history of every state change. Status
   writes are compare-and-set (`WHERE id = ? AND status = ?`), as are approval
@@ -320,6 +397,13 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
 - `tasks` gains `priority`, `depends_on` (JSON array), `timeout_seconds`,
   `max_attempts`, `attempt`, `next_attempt_at`, `not_before` (migration v3;
   legacy rows backfill to `normal` / `[]` / `1` / `0`).
+- `memories`: one row per memory record; `idx_memories_agent(agent_id, status)`,
+  `idx_memories_session(session_id)` and a partial unique index
+  `idx_memories_key(agent_id, key_namespace, key) WHERE key IS NOT NULL AND
+  status = 'active'`, so at most one active record owns a key while superseded
+  history stays. Writes are compare-and-set on `(version, status)`.
+- `sessions` gains `expires_at` and `last_activity_at` (migration v4; existing
+  sessions are `NULL` and never expire).
 
 ## Extensibility points
 
@@ -342,6 +426,12 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   implementation, configured with explicit grants and sensitivity flags — it
   is **not** built in this repository. Only safe mock tools exist today.
 - **Storage**: implement the repository Protocols for another database.
+- **Memory backend**: implement the `MemoryStore` Protocol (`add`, `get`,
+  `find_active_by_key`, compare-and-set `update`, `delete`, `list`, `count`,
+  `expire_due`, `transaction`, `close`) and pass it to `build_container`;
+  permissions, conflict policies, expiry, retention and ranking are unchanged.
+  A semantic (embedding) retriever would replace `memory/retrieval.py` behind
+  the same `MemoryService.search` contract.
 - **Multi-agent coordination**: task `depends_on` may cross agents, so one
   agent's task can wait for another agent's task to succeed. Delegation,
   agent-to-agent messaging and shared planning are still not implemented.

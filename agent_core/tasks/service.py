@@ -47,6 +47,7 @@ from ..models import (
     TaskTransition,
 )
 from ..persistence.repositories import UnitOfWork
+from ..sessions.service import SessionService
 from .approvals import ApprovalService
 from .plan import validate_task_input
 from .proposals import ProposalService
@@ -94,6 +95,7 @@ class TaskService:
         approvals: ApprovalService,
         proposals: ProposalService | None = None,
         steps: StepService | None = None,
+        sessions: SessionService | None = None,
         clock: Clock | None = None,
         retry_base_delay_seconds: float = DEFAULT_RETRY_BASE_DELAY_SECONDS,
         retry_max_delay_seconds: float = DEFAULT_RETRY_MAX_DELAY_SECONDS,
@@ -103,6 +105,7 @@ class TaskService:
         self._approvals = approvals
         self._proposals = proposals
         self._steps = steps
+        self._sessions = sessions
         self._clock = clock or SystemClock()
         self._retry_base_delay = max(0.0, float(retry_base_delay_seconds))
         self._retry_max_delay = max(self._retry_base_delay, float(retry_max_delay_seconds))
@@ -215,6 +218,20 @@ class TaskService:
                 f"agent {agent_id} is {agent.status.value}; cannot create tasks",
                 details={"agent_status": agent.status.value},
             )
+        now = self._clock.now()
+        if session.is_expired(now=now):
+            # Lazy expiry: close the session now so the refusal is visible in
+            # its history, then refuse the task.
+            if self._sessions is not None:
+                self._sessions.expire_due(now=now)
+            raise ConflictError(
+                f"session {session_id} has expired; cannot create tasks",
+                details={
+                    "session_id": session_id,
+                    "reason": "session_expired",
+                    "expired_at": format_iso(session.expires_at),
+                },
+            )
         if session.status in (SessionStatus.CLOSED, SessionStatus.FAILED):
             raise ConflictError(
                 f"session {session_id} is {session.status.value}; cannot create tasks",
@@ -234,7 +251,6 @@ class TaskService:
         parsed_timeout = self._parse_timeout(timeout_seconds)
         parsed_max_attempts = self._parse_max_attempts(max_attempts)
         parsed_not_before = self._parse_not_before(not_before)
-        now = self._clock.now()
         task = Task(
             id=new_task_id(),
             agent_id=agent_id,
@@ -281,6 +297,8 @@ class TaskService:
                 occurred_at=now,
             )
         )
+        if self._sessions is not None:
+            self._sessions.touch(session_id)
         return task
 
     # -- transitions --------------------------------------------------------

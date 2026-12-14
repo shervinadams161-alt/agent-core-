@@ -75,6 +75,25 @@ TERMINAL_STEP_STATUSES: frozenset[StepStatus] = frozenset(
 )
 
 
+class MemoryScope(StrEnum):
+    """Who may read a memory record.
+
+    ``AGENT``  — the owning agent, in any session.
+    ``SESSION``— the owning agent, only inside the record's session.
+    ``SHARED`` — every agent may read it; only an operator may write it.
+    """
+
+    AGENT = "agent"
+    SESSION = "session"
+    SHARED = "shared"
+
+
+class MemoryStatus(StrEnum):
+    ACTIVE = "active"
+    SUPERSEDED = "superseded"
+    EXPIRED = "expired"
+
+
 class ApprovalStatus(StrEnum):
     PENDING = "pending"
     APPROVED = "approved"
@@ -167,12 +186,30 @@ class Session:
     ended_at: datetime | None = None
     status_reason: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # ---- Phase 3: session expiry ----
+    expires_at: datetime | None = None
+    last_activity_at: datetime | None = None
 
     def with_status(
         self, status: SessionStatus, *, at: datetime, reason: str | None = None
     ) -> Session:
         ended_at = at if status in (SessionStatus.CLOSED, SessionStatus.FAILED) else self.ended_at
-        return replace(self, status=status, updated_at=at, ended_at=ended_at, status_reason=reason)
+        return replace(
+            self,
+            status=status,
+            updated_at=at,
+            ended_at=ended_at,
+            status_reason=reason,
+            last_activity_at=at,
+        )
+
+    def is_expired(self, *, now: datetime) -> bool:
+        """True when the session passed its expiry and is still open."""
+        return (
+            self.expires_at is not None
+            and self.expires_at <= now
+            and self.status not in (SessionStatus.CLOSED, SessionStatus.FAILED)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         from .clock import format_iso
@@ -187,7 +224,72 @@ class Session:
             "updated_at": format_iso(self.updated_at),
             "ended_at": format_iso(self.ended_at),
             "metadata": self.metadata,
+            "expires_at": format_iso(self.expires_at),
+            "last_activity_at": format_iso(self.last_activity_at),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryRecord:
+    """One durable memory record owned by an agent.
+
+    ``key`` makes a record addressable: at most one ``active`` record exists per
+    ``(agent_id, scope/session, key)``, and a write that collides is resolved by
+    an explicit conflict policy (see :mod:`agent_core.memory.service`).
+    ``version`` is the optimistic-concurrency token of the record.
+    """
+
+    id: str
+    agent_id: str
+    scope: MemoryScope
+    kind: str
+    content: str
+    data: dict[str, Any]
+    tags: tuple[str, ...]
+    importance: float
+    confidence: float
+    source: str
+    status: MemoryStatus
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    session_id: str | None = None
+    key: str | None = None
+    supersedes_id: str | None = None
+    expires_at: datetime | None = None
+
+    def key_namespace(self) -> str:
+        """Identity of the key space this record's ``key`` lives in."""
+        return memory_key_namespace(self.scope, self.session_id)
+
+    def to_dict(self) -> dict[str, Any]:
+        from .clock import format_iso
+
+        return {
+            "id": self.id,
+            "agent_id": self.agent_id,
+            "session_id": self.session_id,
+            "scope": self.scope.value,
+            "kind": self.kind,
+            "key": self.key,
+            "content": self.content,
+            "data": self.data,
+            "tags": list(self.tags),
+            "importance": self.importance,
+            "confidence": self.confidence,
+            "source": self.source,
+            "status": self.status.value,
+            "version": self.version,
+            "supersedes_id": self.supersedes_id,
+            "created_at": format_iso(self.created_at),
+            "updated_at": format_iso(self.updated_at),
+            "expires_at": format_iso(self.expires_at),
+        }
+
+
+def memory_key_namespace(scope: MemoryScope, session_id: str | None) -> str:
+    """Key space of a record: agent/shared keys are global, session keys per session."""
+    return f"{scope.value}:{session_id or ''}"
 
 
 @dataclass(frozen=True, slots=True)

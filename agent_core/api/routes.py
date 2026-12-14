@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from .. import __version__
 from ..clock import parse_iso
 from ..errors import AuthenticationError, NotFoundError, ValidationError
+from ..memory.permissions import MemoryActor
 from ..models import AgentStatus, ApprovalStatus, TaskStatus
 from ..tasks.service import TaskHistory
 from .router import Request, Response, Router
@@ -100,6 +101,13 @@ _ENDPOINT_INVENTORY: list[tuple[str, str, str]] = [
     ("GET", "/v1/models", "list models exposed by registered providers"),
     ("POST", "/v1/models/route", "explain the routing decision for a request"),
     ("GET", "/v1/sessions/{session_id}/messages", "session conversation transcript"),
+    ("POST", "/v1/sessions/expire", "operator only: close sessions past their expiry"),
+    ("POST", "/v1/memories", "create a memory record (acting agent or operator)"),
+    ("GET", "/v1/memories", "search memory records readable by the acting agent"),
+    ("GET", "/v1/memories/{memory_id}", "read a memory record"),
+    ("PATCH", "/v1/memories/{memory_id}", "update a memory record (expected_version)"),
+    ("DELETE", "/v1/memories/{memory_id}", "delete a memory record"),
+    ("GET", "/v1/agents/{agent_id}/memories", "memories visible to an agent (own + shared)"),
     ("GET", "/v1/events", "internal event log"),
     ("GET", "/v1/traces", "recent execution spans"),
 ]
@@ -347,8 +355,15 @@ def build_router(container: Container) -> Router:
             title=_body_str(body, "title", default="") or "",
             metadata=_body_dict(body, "metadata"),
             trace_id=request.header("x-trace-id"),
+            ttl_seconds=_body_int(body, "ttl_seconds"),
+            expires_at=_body_timestamp(body, "expires_at"),
         )
         return Response(status=201, body={"session": session.to_dict()})
+
+    def expire_sessions(request: Request) -> Response:
+        require_operator(ctx, request)
+        expired = [s.to_dict() for s in ctx.sessions.expire_due()]
+        return Response(status=200, body={"expired": expired, "count": len(expired)})
 
     def list_sessions(request: Request) -> Response:
         agent_id = request.query_one("agent_id")
@@ -720,6 +735,153 @@ def build_router(container: Container) -> Router:
         spans = ctx.tracer.export(limit)
         return Response(status=200, body={"spans": spans, "count": len(spans)})
 
+    # -- memories -----------------------------------------------------------
+    def _memory_actor(request: Request, body: dict[str, Any] | None = None) -> MemoryActor:
+        """Who is acting: the named agent, or an operator presenting the key."""
+        source = body or {}
+        agent_id = source.get("agent_id") or request.query_one("agent_id")
+        session_id = source.get("session_id") or request.query_one("session_id")
+        return MemoryActor(
+            agent_id=agent_id if isinstance(agent_id, str) and agent_id else None,
+            session_id=session_id if isinstance(session_id, str) and session_id else None,
+            is_operator=_has_operator_key(ctx, request),
+        )
+
+    def _require_actor(actor: MemoryActor) -> None:
+        if not actor.is_operator and not actor.agent_id:
+            raise ValidationError(
+                "agent_id is required: memory is accessed as an agent (or with the operator key)",
+                details={"field": "agent_id"},
+            )
+
+    def _memory_filters(request: Request) -> dict[str, Any]:
+        def _list(name: str) -> list[str] | None:
+            raw = request.query_one(name)
+            values = [item.strip() for item in raw.split(",") if item.strip()] if raw else []
+            return values or None
+
+        return {
+            "scopes": _list("scope"),
+            "kinds": _list("kind"),
+            "tags": _list("tags"),
+            "include_superseded": (request.query_one("include_superseded") or "").lower()
+            in ("1", "true", "yes"),
+        }
+
+    def _search_response(actor: MemoryActor, request: Request, owner: str | None) -> Response:
+        results = ctx.memories.search(
+            actor=actor,
+            query=request.query_one("q") or "",
+            owner_agent_id=owner,
+            limit=_query_limit(request, default=10, maximum=100),
+            **_memory_filters(request),
+        )
+        return Response(
+            status=200,
+            body={"memories": [item.to_dict() for item in results], "count": len(results)},
+        )
+
+    def create_memory(request: Request) -> Response:
+        body = request.json()
+        actor = _memory_actor(request, body)
+        owner = _body_str(body, "agent_id")
+        if not owner:
+            raise ValidationError("agent_id is required", details={"field": "agent_id"})
+        ctx.agents.get(owner)  # 404 for an unknown owner
+        session_id = _body_str(body, "session_id")
+        if session_id:
+            session = ctx.sessions.get(session_id)
+            if session.agent_id != owner:
+                raise ValidationError(
+                    "session does not belong to the given agent",
+                    details={"field": "session_id", "agent_id": owner},
+                )
+        importance = _body_number(body, "importance")
+        confidence = _body_number(body, "confidence")
+        result = ctx.memories.remember(
+            agent_id=owner,
+            content=body.get("content"),  # type: ignore[arg-type]
+            actor=actor,
+            kind=_body_str(body, "kind", default="fact") or "fact",
+            scope=_body_str(body, "scope", default="agent") or "agent",
+            session_id=session_id,
+            key=_body_str(body, "key"),
+            data=_body_dict(body, "data") if "data" in body else None,
+            tags=_body_str_list(body, "tags"),
+            importance=0.5 if importance is None else importance,
+            confidence=1.0 if confidence is None else confidence,
+            source=_body_str(body, "source", default="api") or "api",
+            expires_at=_body_timestamp(body, "expires_at"),
+            ttl_seconds=_body_int(body, "ttl_seconds"),
+            on_conflict=_body_str(body, "on_conflict", default="supersede") or "supersede",
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=201 if result.created else 200, body=result.to_dict())
+
+    def search_memories(request: Request) -> Response:
+        actor = _memory_actor(request)
+        _require_actor(actor)
+        return _search_response(actor, request, request.query_one("owner_agent_id"))
+
+    def agent_memories(request: Request) -> Response:
+        agent_id = request.params["agent_id"]
+        ctx.agents.get(agent_id)
+        actor = _memory_actor(request)
+        if not actor.is_operator:
+            # Without the operator key the caller acts as the agent itself.
+            actor = MemoryActor.agent(agent_id, session_id=actor.session_id)
+        return _search_response(actor, request, agent_id)
+
+    def get_memory(request: Request) -> Response:
+        actor = _memory_actor(request)
+        _require_actor(actor)
+        record = ctx.memories.get(
+            request.params["memory_id"], actor=actor, trace_id=request.header("x-trace-id")
+        )
+        return Response(status=200, body={"memory": record.to_dict()})
+
+    def update_memory(request: Request) -> Response:
+        body = request.json()
+        actor = _memory_actor(request, body)
+        _require_actor(actor)
+        expected_version = _body_int(body, "expected_version")
+        if expected_version is None:
+            raise ValidationError(
+                "expected_version is required", details={"field": "expected_version"}
+            )
+        changes: dict[str, Any] = {}
+        if "content" in body:
+            changes["content"] = body.get("content")
+        if "data" in body:
+            changes["data"] = _body_dict(body, "data")
+        if "tags" in body:
+            changes["tags"] = _body_str_list(body, "tags")
+        if "importance" in body:
+            changes["importance"] = _body_number(body, "importance")
+        if "confidence" in body:
+            changes["confidence"] = _body_number(body, "confidence")
+        if "source" in body:
+            changes["source"] = _body_str(body, "source")
+        if "expires_at" in body:
+            changes["expires_at"] = _body_timestamp(body, "expires_at")
+        if "ttl_seconds" in body:
+            changes["ttl_seconds"] = _body_int(body, "ttl_seconds")
+        record = ctx.memories.update(
+            request.params["memory_id"],
+            expected_version=expected_version,
+            actor=actor,
+            trace_id=request.header("x-trace-id"),
+            **changes,
+        )
+        return Response(status=200, body={"memory": record.to_dict()})
+
+    def delete_memory(request: Request) -> Response:
+        actor = _memory_actor(request)
+        _require_actor(actor)
+        memory_id = request.params["memory_id"]
+        ctx.memories.delete(memory_id, actor=actor, trace_id=request.header("x-trace-id"))
+        return Response(status=200, body={"deleted": True, "memory_id": memory_id})
+
     # -- registration ---------------------------------------------------------
     router.add("GET", "/", landing)
     router.add("GET", "/v1/health", health)
@@ -734,8 +896,10 @@ def build_router(container: Container) -> Router:
     router.add("POST", "/v1/agents/{agent_id}/status", transition_agent)
     router.add("PUT", "/v1/agents/{agent_id}/permissions", update_permissions)
     router.add("PUT", "/v1/agents/{agent_id}/model-config", update_model_config)
+    router.add("GET", "/v1/agents/{agent_id}/memories", agent_memories)
 
     router.add("POST", "/v1/sessions", create_session)
+    router.add("POST", "/v1/sessions/expire", expire_sessions)
     router.add("GET", "/v1/sessions", list_sessions)
     router.add("GET", "/v1/sessions/{session_id}", get_session)
     router.add("POST", "/v1/sessions/{session_id}/activate", _session_transition("activate"))
@@ -757,6 +921,12 @@ def build_router(container: Container) -> Router:
     router.add("POST", "/v1/tasks/{task_id}/retry", retry_task)
 
     router.add("GET", "/v1/queue", queue_view)
+    router.add("POST", "/v1/memories", create_memory)
+    router.add("GET", "/v1/memories", search_memories)
+    router.add("GET", "/v1/memories/{memory_id}", get_memory)
+    router.add("PATCH", "/v1/memories/{memory_id}", update_memory)
+    router.add("DELETE", "/v1/memories/{memory_id}", delete_memory)
+
     router.add("GET", "/v1/worker", worker_status)
     router.add("POST", "/v1/worker/start", worker_start)
     router.add("POST", "/v1/worker/stop", worker_stop)
@@ -775,6 +945,15 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/events", list_events)
     router.add("GET", "/v1/traces", list_traces)
     return router
+
+
+def _has_operator_key(container: Container, request: Request) -> bool:
+    """True when the request presents the configured operator key."""
+    configured = container.settings.operator_key
+    if not configured:
+        return False
+    supplied = request.header("x-operator-key") or ""
+    return hmac.compare_digest(supplied.encode(), configured.encode())
 
 
 def require_operator(container: Container, request: Request) -> None:

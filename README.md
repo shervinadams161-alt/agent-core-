@@ -44,14 +44,22 @@ priority, `not_before` scheduling, cross-agent task dependencies, step
 dependencies with `$from` output references, persisted step checkpoints,
 per-task and per-tool timeouts, bounded retries with backoff and attempt
 history, a queue view, an in-process worker and crash recovery — while the
-permission/approval gate is unchanged for every step.
+permission/approval gate is unchanged for every step. Increment 2 adds the
+**memory core and session expiry**: durable, permissioned memory records
+(`agent` / `session` / `shared` scope) with keyed conflict policies, optimistic
+concurrency, per-record expiry and a per-agent retention cap; lexical (BM25)
+retrieval combined with importance, confidence and recency; `memory.remember` /
+`memory.recall` tools behind the normal grant gate; a budgeted, delimited
+memory section in model tasks; and session deadlines that close expired
+sessions and refuse new tasks.
 
 Out of scope (deliberately not implemented): autonomous multi-agent
 orchestration, autonomous planning loops, browsers, shell/terminal access,
-arbitrary code execution, real external side-effect tools, long-term memory,
-multi-process workers, production deployment automation. The built-in tools
-remain safe mock tools (`echo`, `time.now`, `math.evaluate`,
-`text.summarize`, plus the sensitive `mock.publish_report`).
+arbitrary code execution, real external side-effect tools, semantic (embedding)
+memory retrieval, multi-process workers, production deployment automation. The
+built-in tools remain safe mock tools (`echo`, `time.now`, `math.evaluate`,
+`text.summarize`, plus the sensitive `mock.publish_report`), joined by the
+grant-gated `memory.remember` and `memory.recall`.
 
 ## Quick start
 
@@ -121,13 +129,15 @@ agent_core/
   agents/          agent definitions and lifecycle (register, get, configure, transition, grant)
   tasks/           task creation, plan/model-task validation, transitions, history, approvals, proposals,
                    attempts/retries, step checkpoints (steps.py), queue view (queue.py)
-  sessions/        session lifecycle bound to an agent + persisted conversation transcript
+  sessions/        session lifecycle bound to an agent (with expiry deadlines) + persisted transcript
+  memory/          memory records: permissions, retrieval ranking, store protocol, service
   context/         structural context AND model context (budget, truncation, secret redaction)
   providers/       ModelProvider interface, mock + Anthropic + Gemini providers, registry+health, router, retries, HTTP
-  tools/           tool contracts, registry, schema validation, safe built-in tools
+  tools/           tool contracts, registry, schema validation, safe built-in tools, memory tools
   permissions/     default-deny policy, sensitive-tool approval decisions
   events/          internal event contracts, persisted append-only event bus
-  persistence/     SQLite database, migrations, repository interfaces + implementations
+  persistence/     SQLite database, migrations, repository interfaces + implementations,
+                   SQLite memory store (memory_store.py)
   runtime/         executor (tool plans) + model task runner (proposal-gated model execution)
                    + background task worker (worker.py)
   observability/   structured JSON logging, trace contexts and spans
@@ -177,6 +187,24 @@ Dispatch tasks in the background instead of executing them inline:
 AGENT_CORE_WORKER_ENABLED=true .venv/bin/python -m agent_core serve
 ```
 
+Give an agent a durable memory and use it in a model task:
+
+```sh
+# store a keyed record (agent scope; an operator key is needed for shared scope)
+curl -s -X POST http://127.0.0.1:8430/v1/memories \
+  -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"agent_id":"agt_...","content":"The deploy window is Tuesday 02:00 UTC",
+       "key":"deploy.window","tags":["ops"],"importance":0.9}'
+# a model task for that agent retrieves matching records and receives them as a
+# budgeted <stored_memory> section of its system instructions (never the transcript)
+curl -s -X POST http://127.0.0.1:8430/v1/tasks \
+  -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"agent_id":"agt_...","session_id":"ses_...","title":"ask","input":{"prompt":"When is the deploy window?"}}'
+```
+
+See [`docs/MEMORY.md`](docs/MEMORY.md) for scopes, permissions, conflict
+policies, retrieval, expiry, retention and the memory tools.
+
 ## Documentation
 
 | Document | Contents |
@@ -184,6 +212,7 @@ AGENT_CORE_WORKER_ENABLED=true .venv/bin/python -m agent_core serve
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | module boundaries, dependency injection, data flow, provider layer |
 | [`docs/API.md`](docs/API.md) | HTTP API reference (including `/v1/providers`, `/v1/models`, `/v1/models/route`, messages) |
 | [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md) | state machines and transition rules |
+| [`docs/MEMORY.md`](docs/MEMORY.md) | memory records: scopes, permissions, conflict policies, retrieval, expiry, retention, tools |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | security model, trust boundaries, proposal gating, secret handling |
 | [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | known limitations and missing functionality (implemented vs planned) |
 | [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | local setup, tests, CI, conventions |

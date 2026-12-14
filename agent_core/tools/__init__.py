@@ -8,10 +8,13 @@ the same :class:`~agent_core.tools.base.Tool` interface.
 
 from .base import Tool, ToolContext, ToolError, ToolResult, ToolSpec
 from .builtin import make_default_registry, register_builtin_tools
+from .memory import MemoryRecallTool, MemoryRememberTool
 from .registry import ToolRegistry
 from .validation import validate_arguments
 
 __all__ = [
+    "MemoryRecallTool",
+    "MemoryRememberTool",
     "Tool",
     "ToolContext",
     "ToolError",

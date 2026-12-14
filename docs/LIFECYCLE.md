@@ -42,6 +42,25 @@ States: `created`, `active`, `idle`, `closed`, `failed`.
 
 Closed/failed sessions cannot receive new tasks (`409 conflict`).
 
+### Session expiry (Phase 3)
+
+A session may carry an absolute deadline (`expires_at`, set from
+`ttl_seconds` / `expires_at` on creation or `AGENT_CORE_SESSION_TTL_SECONDS`).
+Expiry is evaluated, not scheduled:
+
+* `SessionService.expire_due(now)` closes every open session whose deadline
+  has passed — `→ closed` with reason `expired`, actor `system`, event
+  `session.expired`. It runs in every worker cycle and on
+  `POST /v1/sessions/expire` (operator).
+* `TaskService.create` checks the deadline first: an expired session is closed
+  on the spot and the task is refused with `409 conflict`
+  (`details.reason = "session_expired"`).
+* `last_activity_at` is set on creation, on every transition and when a task
+  is created in the session. It is informational — activity never extends the
+  deadline.
+* Expiry closes the session only: tasks already created for it are not
+  cancelled, and their transcript is kept.
+
 ## Task
 
 States: `created`, `queued`, `running`, `waiting_approval`,
@@ -135,6 +154,24 @@ state is left alone).
   `interrupted`, unfinished steps are reset, the agent is released from
   `busy`, and the task is either scheduled for retry (attempts left) or failed
   with `error.code = interrupted`.
+
+### Memory record lifecycle (Phase 3)
+
+Memory records are not a state machine in `lifecycle/machines.py`; their
+status changes are compare-and-set writes in `MemoryService`.
+
+| From | To | When |
+|---|---|---|
+| — | `active` | `remember` creates a record (version 1, or the predecessor's version + 1 after a keyed `supersede`) |
+| `active` | `active` | `update` with a matching `expected_version` (version + 1), or a keyed `merge` (version + 1) |
+| `active` | `superseded` | a keyed write with `on_conflict = supersede` retires the record before the successor takes the key; the row stays as history |
+| `active` | `expired` | `expires_at` has passed — lazily on `get` / `search`, or in `expire_due()` |
+| any | deleted | `delete` (owner or operator), or retention eviction above the per-agent cap (`memory.evicted`) |
+
+`superseded` and `expired` records are readable as history (and with
+`include_superseded` in search) but cannot be edited (`409 conflict`). Every
+write is a compare-and-set on `(version, status)`, so two concurrent writers
+cannot both win: the loser gets `409 conflict` with `current_version`.
 
 ### Model task sequence (Phase 2)
 

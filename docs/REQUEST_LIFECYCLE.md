@@ -49,11 +49,19 @@ HTTP POST /v1/tasks/{id}/execute            (enqueue + execute)
    - the agent and session are loaded;
    - the user prompt is appended to the session transcript through
      `ConversationService.append` with `dedupe_key = task:<id>:prompt`
-     (re-running never duplicates it; `system` role is rejected here).
+     (re-running never duplicates it; `system` role is rejected here);
+   - memory: `MemoryService.search` as the agent inside the session returns
+     the permitted records that match the prompt (lexical BM25 + importance,
+     confidence and recency, at most `AGENT_CORE_MEMORY_RETRIEVAL_LIMIT`);
+     they are formatted as a budgeted `<stored_memory>` section and appended
+     to the system instructions — never to the transcript. A retrieval
+     failure logs `model.memory_retrieval_failed` and the task continues
+     without memory. See [`MEMORY.md`](MEMORY.md).
 
 5. **Build `ModelRequest`** — `ModelContextBuilder.build(system_prompt,
    history=transcript, tools=granted_tool_definitions, max_output_tokens)`:
-   - system prompt is redacted and kept separate from messages;
+   - the system prompt (with the memory section, when there is one) is
+     redacted and kept separate from messages;
    - transcript messages are redacted and ordered oldest→newest; invalid roles
      are skipped; tool-call arguments are redacted;
    - tool definitions are included **only** for tools already granted to the
@@ -65,7 +73,8 @@ HTTP POST /v1/tasks/{id}/execute            (enqueue + execute)
    - `ModelRequirements` capture streaming, tool-call support, and min
      context/output tokens.
    - `model.request_started` event + `model.context_built` log (metadata
-     counts/tokens, never prompt content).
+     counts/tokens, including `memory_records` / `memory_tokens`, never
+     prompt or memory content).
 
 6. **Route and call** — `ModelRouter.generate` (or `.stream` if streaming):
    deterministic candidate selection (see [`ROUTING.md`](ROUTING.md)), then
@@ -175,7 +184,9 @@ finished task is refused (`duplicate_execution`), so nothing executes twice.
 
 - No autonomous loop: the model is called once per task; tool results are
   stored in the transcript but not sent back to the model in the same task.
-- No long-term memory: only the session transcript (bounded by the context
-  budget) is used.
+- No semantic memory and no memory loop: memory records are retrieved
+  lexically for the prompt and injected as data; nothing summarises, embeds
+  or rewrites them, and the model is not asked to decide what to remember
+  (an agent can be granted the `memory.remember` tool for that).
 - No real side-effect tools: only safe mock tools exist; `mock.publish_report`
   is a sensitive mock gated by approval.

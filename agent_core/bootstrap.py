@@ -23,9 +23,12 @@ from .config import Settings
 from .context.model_context import ModelContextBuilder, SecretRedactor
 from .context.tokens import ContextBudget, TruncationStrategy
 from .events.bus import EventBus
+from .memory.service import MemoryService
+from .memory.store import MemoryStore
 from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
 from .observability.tracing import Tracer
 from .persistence.database import SqliteDatabase
+from .persistence.memory_store import SqliteMemoryStore
 from .persistence.migrations import apply_migrations
 from .persistence.repositories import SqliteUnitOfWork
 from .providers.anthropic import DEFAULT_ANTHROPIC_MODELS, AnthropicProvider
@@ -50,6 +53,7 @@ from .tasks.queue import TaskQueue
 from .tasks.service import TaskService
 from .tasks.steps import StepService
 from .tools.builtin import make_default_registry
+from .tools.memory import MemoryRecallTool, MemoryRememberTool
 from .tools.registry import ToolRegistry
 
 
@@ -70,6 +74,8 @@ class Container:
     tasks: TaskService
     runtime: SequentialRuntime
     clock: Clock
+    memories: MemoryService
+    memory_store: MemoryStore
     providers: ProviderRegistry | None = None
     router: ModelRouter | None = None
     conversation: ConversationService | None = None
@@ -257,6 +263,7 @@ def build_container(
     provider_registry: ProviderRegistry | None = None,
     router: ModelRouter | None = None,
     context_builder: ModelContextBuilder | None = None,
+    memory_store: MemoryStore | None = None,
 ) -> Container:
     settings = settings or Settings.from_env(env)
     settings.validate()
@@ -273,8 +280,22 @@ def build_container(
     tracer = Tracer()
 
     agents = AgentService(uow, tool_registry, events=events, clock=clock)
-    sessions = SessionService(uow, events=events, clock=clock)
+    sessions = SessionService(
+        uow, events=events, clock=clock, default_ttl_seconds=settings.session_ttl_seconds
+    )
     conversation = ConversationService(uow, events=events, clock=clock)
+    resolved_memory_store = memory_store or SqliteMemoryStore(db)
+    memories = MemoryService(
+        resolved_memory_store,
+        events=events,
+        clock=clock,
+        max_records_per_agent=settings.memory_max_records_per_agent,
+    )
+    # Memory tools need the service, so they are registered here rather than
+    # in the default registry; a caller-supplied registry gets them too.
+    for tool in (MemoryRememberTool(memories), MemoryRecallTool(memories)):
+        if not tool_registry.has(tool.spec.name):
+            tool_registry.register(tool)
     approvals = ApprovalService(
         uow,
         events=events,
@@ -289,6 +310,7 @@ def build_container(
         approvals=approvals,
         proposals=proposals,
         steps=steps,
+        sessions=sessions,
         clock=clock,
         retry_base_delay_seconds=settings.task_retry_base_delay_seconds,
         retry_max_delay_seconds=settings.task_retry_max_delay_seconds,
@@ -316,6 +338,9 @@ def build_container(
         events=events,
         tracer=tracer,
         options=model_options,
+        memories=memories,
+        memory_max_tokens=settings.memory_max_tokens,
+        memory_limit=settings.memory_retrieval_limit,
         logger=log,
         clock=clock,
     )
@@ -336,6 +361,7 @@ def build_container(
         queue=queue,
         tasks=tasks,
         runtime=runtime,
+        sessions=sessions,
         clock=clock,
         logger=log,
         poll_interval_seconds=settings.worker_poll_interval_seconds,
@@ -367,4 +393,6 @@ def build_container(
         worker=worker,
         model_context_builder=model_context_builder,
         model_runner=model_runner,
+        memories=memories,
+        memory_store=resolved_memory_store,
     )

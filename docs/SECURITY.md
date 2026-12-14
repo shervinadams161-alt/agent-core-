@@ -12,6 +12,7 @@ This document states what the runtime (Phase 1 + Phase 2 model router/providers)
 | Tool | pure in-process functions from the registry | shell, filesystem, network (none available) |
 | Model | context built by the runtime (system prompt, redacted transcript, granted tool schemas) | prompt/response content is **untrusted model output**; it may propose tool calls but never executes them |
 | Provider | HTTP client holding the API key (in-process) | external model API over TLS; credentials never leave the provider object |
+| Memory | records the acting agent owns, plus `shared` records | other agents' records; `shared` writes (operator only); record content is untrusted data even when the writer is trusted |
 | Persistence | SQLite file `var/agent_core.db` | — |
 
 The API is a **trusted-operator** surface by default: it binds `127.0.0.1`
@@ -156,6 +157,43 @@ bearer token can create agents, sessions and tasks; only a caller with the
   against the same database with recovery enabled can interrupt a live task;
   the documented setup is one executor per database.
 
+### Memory controls (Phase 3)
+
+- **Every access is an explicit decision** (`memory/permissions.py`): the
+  owning agent reads and writes its own `agent` and `session` records (a
+  `session` record only inside its session); `shared` records are readable by
+  every agent and writable only by an operator; an operator may read, write
+  and delete anything. A denial raises `permission_denied`, records
+  `memory.access_denied` and changes nothing.
+- **Search cannot leak.** The read rule is applied to every candidate before
+  scoring, so a record an actor may not read is never ranked or returned —
+  not even its score. Session-scoped records are invisible outside their
+  session.
+- **Memory tools are ordinary tools.** `memory.remember` / `memory.recall`
+  require an explicit grant and pass the same permission/approval gate as any
+  other tool. They act as the executing agent in the executing session and
+  cannot write `shared` records or another agent's records.
+- **Injected memory is data, not instruction.** Matching records are appended
+  to the system instructions inside a `<stored_memory>` section that states
+  they are reference data; the delimiter is neutralised inside record content,
+  so a record cannot close the section and pose as the system. The section is
+  redacted like any other prompt content, and a retrieval failure never fails
+  the task.
+- **Writes cannot silently clobber.** Updates are compare-and-set on
+  `(version, status)`; a keyed write resolves a conflict only through an
+  explicit policy (`supersede`, `keep_existing`, `merge`), and a superseded
+  record is kept as history.
+- **Events carry metadata only** — ids, scope, kind, key, version — never
+  record content or structured data.
+- **Expired sessions stop accepting work.** An expired session is closed and
+  refuses new tasks; expiry never cancels work that already exists.
+
+What memory does **not** guarantee: `shared` records are readable by every
+agent, so they must not hold secrets or personal data; record content is
+stored in the unencrypted SQLite file; and delimiting does not make a model
+immune to instructions hidden in record content — grant `memory.remember`
+only to agents whose input you trust. See [`MEMORY.md`](MEMORY.md).
+
 ### Model proposals and the security boundary (Phase 2)
 
 - **A model-generated tool call is only a proposal, never an execution.**
@@ -272,7 +310,12 @@ bearer token can create agents, sessions and tasks; only a caller with the
 - **SQLite file is unencrypted** — anyone who can read `var/agent_core.db`
   sees all state. Filesystem permissions are the protection.
 - **Lazy expiry** — approvals are enforced only when read
-  or evaluated; no background sweeper runs.
+  or evaluated; no background sweeper runs. Memory records and sessions
+  expire the same way (on use, on the worker sweep, or on the operator
+  endpoint), not on a timer.
+- **Memory is not a secret store** — records are stored in plaintext and
+  `shared` records are readable by every agent. Redaction of known secret
+  patterns before a model call is best-effort.
 - **Cooperative cancellation only** — cancelling a task stops it at the next
   step boundary. A tool step that is already executing is **not** interrupted
   (there is no kill/preemption signal in Phase 1), and its effects, if the

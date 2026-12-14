@@ -40,6 +40,11 @@ class Settings:
     worker_enabled: bool = False
     worker_poll_interval_seconds: float = 1.0
     worker_batch_size: int = 10
+    # ---- Phase 3: memory and session expiry ----
+    memory_max_records_per_agent: int = 500
+    memory_max_tokens: int = 1024
+    memory_retrieval_limit: int = 8
+    session_ttl_seconds: int = 0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -98,6 +103,10 @@ class Settings:
             ),
             worker_poll_interval_seconds=_float("AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS", "1"),
             worker_batch_size=_int("AGENT_CORE_WORKER_BATCH_SIZE", "10"),
+            memory_max_records_per_agent=_int("AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT", "500"),
+            memory_max_tokens=_int("AGENT_CORE_MEMORY_MAX_TOKENS", "1024"),
+            memory_retrieval_limit=_int("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT", "8"),
+            session_ttl_seconds=_int("AGENT_CORE_SESSION_TTL_SECONDS", "0"),
         )
         settings.validate()
         return settings
@@ -157,6 +166,16 @@ class Settings:
             raise ConfigError("AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS must be in (0, 60]")
         if not (1 <= self.worker_batch_size <= 100):
             raise ConfigError("AGENT_CORE_WORKER_BATCH_SIZE must be 1..100")
+        if not (1 <= self.memory_max_records_per_agent <= 100_000):
+            raise ConfigError("AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT must be 1..100000")
+        if not (0 <= self.memory_max_tokens <= 32000):
+            raise ConfigError(
+                "AGENT_CORE_MEMORY_MAX_TOKENS must be 0..32000 (0 disables injection)"
+            )
+        if not (1 <= self.memory_retrieval_limit <= 50):
+            raise ConfigError("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT must be 1..50")
+        if not (0 <= self.session_ttl_seconds <= 365 * 86400):
+            raise ConfigError("AGENT_CORE_SESSION_TTL_SECONDS must be 0..31536000 (0 = no expiry)")
 
     def to_public_dict(self) -> dict[str, object]:
         """Config snapshot safe to return over HTTP: secrets reduced to presence flags."""
@@ -191,6 +210,12 @@ class Settings:
                 "poll_interval_seconds": self.worker_poll_interval_seconds,
                 "batch_size": self.worker_batch_size,
             },
+            "memory": {
+                "max_records_per_agent": self.memory_max_records_per_agent,
+                "max_tokens": self.memory_max_tokens,
+                "retrieval_limit": self.memory_retrieval_limit,
+            },
+            "sessions": {"ttl_seconds": self.session_ttl_seconds},
         }
 
 

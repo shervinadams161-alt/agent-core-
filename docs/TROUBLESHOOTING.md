@@ -227,3 +227,51 @@ dependencies. A dependency must reach `succeeded`; a cancelled or failed
 dependency blocks the task permanently (create a new task instead).
 `task_not_runnable` means `not_before` (or a retry backoff) is still in the
 future.
+
+## A memory tool is denied or missing
+
+`memory.remember` and `memory.recall` are registered on the container's tool
+registry, not in `make_default_registry()`, and an agent must be granted them
+(`allowed_tools`). A denial shows up as `permission_denied` on the task and in
+`GET /v1/events?type=memory.access_denied` with a `reason`:
+`not_owner` (writing for another agent), `session_mismatch` (a session-scoped
+record outside its session), `shared_requires_operator` (`shared` records are
+writable only with the operator key), `no_agent_identity`. A tool call that
+fails with `memory_unavailable` means the tool was constructed without a
+memory service.
+
+## Memory is not injected into a model task
+
+The `model.context_built` log line reports `memory_records` and
+`memory_tokens`. Zero records usually means nothing matches the prompt:
+retrieval is lexical, so a record must share a term with the prompt (function
+words do not count). Also check `AGENT_CORE_MEMORY_MAX_TOKENS` (`0` disables
+injection; the section is also capped at a quarter of the prompt budget) and
+`AGENT_CORE_MEMORY_RETRIEVAL_LIMIT`. Session-scoped records are only visible
+inside their session, and other agents' records are never visible.
+
+## A memory write returns `409 conflict`
+
+`expected_version` did not match (`details.current_version` has the current
+one) — re-read the record and retry. A `superseded` or `expired` record
+cannot be edited. A keyed write without an explicit `on_conflict` supersedes
+the previous record, which is why the old version is gone; use
+`keep_existing` or `merge` when that is not wanted.
+
+## Memory records disappeared
+
+Retention: an agent keeps at most `AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT`
+non-shared active records; above the cap the lowest
+`importance × confidence × recency` records are deleted (`memory.evicted`
+events, reason `retention_cap`). Expired records become `expired` (visible in
+`GET /v1/memories/{id}` and with `include_superseded=true`, hidden from
+search).
+
+## A session refuses new tasks (`session_expired`)
+
+The session passed its `expires_at`. It is closed with reason `expired`
+(`session.expired` event) and `POST /v1/tasks` answers `409` with
+`details.reason = "session_expired"`. Create a new session. Expiry is lazy: it
+is evaluated when a task is created, in every worker cycle and on
+`POST /v1/sessions/expire` (operator key). Activity does not extend a
+deadline; existing tasks of the session are not cancelled.

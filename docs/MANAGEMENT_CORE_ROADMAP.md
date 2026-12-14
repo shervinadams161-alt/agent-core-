@@ -99,7 +99,7 @@ Deviations from the design above, recorded as limitations:
 * the worker executes one task at a time; per-agent serialization and
   concurrent multi-agent execution are Increment 5.
 
-## Increment 2 — Memory core and session expiry (`planned`)
+## Increment 2 — Memory core and session expiry (`done` — 2026-12-14)
 
 Closes D and the C expiration gap.
 
@@ -121,6 +121,77 @@ Migration: v4 `memory_and_session_expiry` (`memories`, session columns).
 Tests: store round-trip, ranking order, conflict policies, expiry, retention
 eviction, permission matrix (own/shared/foreign/operator), model-context
 injection and budget, memory tools, session expiry, restart persistence.
+
+### Delivered (what the code actually does)
+
+* `MemoryRecord` (frozen) with the fields above, `MemoryScope`,
+  `MemoryStatus` and `memory_key_namespace`; `Session.expires_at`,
+  `last_activity_at` and `is_expired`; `ids.memory_id()`. Migration v4
+  `memory_and_session_expiry` adds `memories` (with `idx_memories_agent`,
+  `idx_memories_session` and the partial unique index on active keys) and the
+  two session columns; existing sessions never expire.
+* `memory/store.py` (`MemoryStore` Protocol, `InMemoryMemoryStore`) and
+  `persistence/memory_store.py` (`SqliteMemoryStore`); one contract suite runs
+  against both backends.
+* `memory/service.py` (`MemoryService`): bounded validation, the three
+  conflict policies, optimistic concurrency by `version`, per-kind default
+  lifetimes, lazy expiry plus `expire_due`, the per-agent retention cap and an
+  event for every write and denial (metadata only, never content).
+* `memory/permissions.py`: explicit, total access decisions — the owner reads
+  and writes its own records (a `session` record only inside its session),
+  `shared` records are readable by every agent and writable only by an
+  operator, an operator may read, write, delete and create anything; search
+  applies the read rule before scoring.
+* `memory/retrieval.py`: BM25 over key, content, tags and flattened `data`
+  (function words ignored) combined with importance, confidence and recency;
+  deterministic ordering; a query with searchable terms returns only matches.
+* `tools/memory.py`: `memory.remember` and `memory.recall`, registered on the
+  container's registry (not in `make_default_registry()`), non-sensitive,
+  acting as the executing agent in the executing session.
+* Model integration in `ModelTaskRunner`: matching, permitted records are
+  appended to the system instructions as a budgeted `<stored_memory>` section
+  — never the transcript — with the delimiter neutralised in record content,
+  the usual secret redaction, and a retrieval failure that never fails the
+  task. `model.context_built` reports `memory_records` / `memory_tokens`.
+* API: `POST` / `GET /v1/memories`, `GET` / `PATCH` / `DELETE
+  /v1/memories/{memory_id}`, `GET /v1/agents/{agent_id}/memories`,
+  `POST /v1/sessions/expire` (operator) and `ttl_seconds` / `expires_at` on
+  `POST /v1/sessions`. A request acts as the agent named by `agent_id`, or as
+  an operator when it presents the operator key.
+* Session expiry: `SessionService.expire_due` closes overdue sessions (reason
+  `expired`, event `session.expired`) in every worker cycle and on the
+  operator endpoint; `TaskService.create` refuses an expired session (`409`,
+  `session_expired`) and closes it; `last_activity_at` is recorded on
+  creation, transitions and task creation.
+* Configuration: `AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT`,
+  `AGENT_CORE_MEMORY_MAX_TOKENS`, `AGENT_CORE_MEMORY_RETRIEVAL_LIMIT`,
+  `AGENT_CORE_SESSION_TTL_SECONDS`; `to_public_dict()` gains `memory` and
+  `sessions`.
+* Documentation: new `docs/MEMORY.md`; README, ARCHITECTURE, API, LIFECYCLE,
+  SECURITY, CONFIGURATION, LIMITATIONS, DEVELOPMENT and TROUBLESHOOTING
+  updated.
+
+Deviations from the design above, recorded as limitations:
+
+* memory is a standalone store (`MemoryStore`), not a `UnitOfWork`
+  repository: it shares the SQLite connection and takes part in
+  `db.transaction()`, but a memory write and a task write are separate
+  transactions;
+* the API adds `PATCH /v1/memories/{id}` (optimistic update) and
+  `POST /v1/sessions/expire` beyond the endpoints listed in the design;
+  a search with searchable terms returns only matching records;
+* the retention cap counts an agent's non-shared records only; `shared`
+  records are never evicted automatically, and eviction deletes rather than
+  archives;
+* an expiry cannot be cleared with `update` (delete and re-create the record,
+  or write it again under its key);
+* retrieval is lexical only — no embeddings or semantic similarity; BM25 is
+  computed in Python over the candidate set on every search;
+* session expiry is lazy and absolute: no idle timeout, activity does not
+  extend a deadline, and expiry does not cancel existing tasks;
+* injected memory is delimited and labelled as data, which does not make a
+  model immune to instructions hidden in record content; `shared` records are
+  readable by every agent.
 
 ## Increment 3 — Tool and permission hardening (`planned`)
 

@@ -143,9 +143,13 @@ grants or model preference.
 
 ### `POST /v1/sessions`
 
-`{"agent_id": "agt_…", "title": "optional ≤200 chars", "metadata": {}}` →
-`201 {"session": {...}}` with `status = "created"`.
-Unknown agent → 404. Suspended/archived agent → 409.
+`{"agent_id": "agt_…", "title": "optional ≤200 chars", "metadata": {},
+"ttl_seconds"?: int(1..31536000), "expires_at"?: ISO-8601}` →
+`201 {"session": {...}}` with `status = "created"`. `ttl_seconds` and
+`expires_at` are mutually exclusive and must be in the future; without either,
+`AGENT_CORE_SESSION_TTL_SECONDS` applies (default 0 = no expiry). The session
+carries `expires_at` and `last_activity_at` (`null` when there is no deadline).
+Unknown agent → 404. Suspended/archived agent → 409. Invalid deadline → `400`.
 
 ### `GET /v1/sessions?agent_id=…` · `GET /v1/sessions/{session_id}`
 
@@ -161,6 +165,60 @@ transcript (`user`/`assistant`/`tool`; no `system` role). `limit` clamps to
 1..2000 (default 500). Unknown session → `404 not_found`. Each message carries
 `id`, `session_id`, `task_id`, `role`, `content`, `tool_calls`, `metadata`,
 `dedupe_key`, `created_at`.
+
+### `POST /v1/sessions/expire` — operator only
+
+Closes every open session past its `expires_at` (reason `expired`, event
+`session.expired`) → `200 {"expired": [session, ...], "count": n}`. Requires
+`X-Operator-Key`. The worker runs the same sweep each cycle. Creating a task
+in an expired session → `409 conflict` with `details.reason =
+"session_expired"` (the session is closed on the spot).
+
+## Memories
+
+Memory records are owned by an agent and have a scope (`agent`, `session`,
+`shared`). A request acts as the agent named by `agent_id` (query parameter
+or body field); presenting `X-Operator-Key` acts as an operator (the only way
+to create, edit or delete `shared` records). See
+[`docs/MEMORY.md`](MEMORY.md) for the rules.
+
+### `POST /v1/memories`
+
+`{"agent_id": "agt_…", "content": "1..8000 chars", "scope"?: "agent" |
+"session" | "shared", "session_id"?: "ses_…", "kind"?: "fact", "key"?:
+"a-z0-9_.:-", "data"?: {…}, "tags"?: [..≤20], "importance"?: 0..1,
+"confidence"?: 0..1, "source"?: "api", "expires_at"?: ISO-8601,
+"ttl_seconds"?: int, "on_conflict"?: "supersede" | "keep_existing" |
+"merge"}` → `201 {"memory": {...}, "created": true, "superseded_id": …}`
+when a record was created; `200` with `"created": false` when
+`keep_existing` / `merge` kept the existing record. `scope: "session"`
+requires `session_id` of a session owned by `agent_id`. Unknown agent → 404,
+`shared` without the operator key → `403 permission_denied`.
+
+### `GET /v1/memories?agent_id=…&q=…`
+
+Search the records the acting agent may read (own + `shared`).
+Optional: `session_id`, `owner_agent_id`, `scope`, `kind`, `tags`
+(comma-separated; all listed tags must be present), `include_superseded=true`,
+`limit` (1..100, default 10) → `200 {"memories": [{…record…, "score": n,
+"score_components": {...}}], "count": n}`. A query with searchable terms
+returns only matching records; an empty `q` lists by importance, confidence
+and recency. Without `agent_id` and without the operator key → `400`.
+
+### `GET /v1/memories/{memory_id}` · `PATCH /v1/memories/{memory_id}` · `DELETE /v1/memories/{memory_id}`
+
+`GET` → `200 {"memory": {...}}`. `PATCH` requires `expected_version` and at
+least one of `content`, `data`, `tags`, `importance`, `confidence`, `source`,
+`expires_at`, `ttl_seconds` → `200 {"memory": {...}}` with `version + 1`; a
+stale `expected_version` → `409 conflict` (`details.current_version`).
+`DELETE` → `200 {"deleted": true, "memory_id": …}`. Foreign record → `403`;
+unknown id → `404`; a `superseded` or `expired` record cannot be edited
+(`409`).
+
+### `GET /v1/agents/{agent_id}/memories?q=…`
+
+The records visible to an agent (its own + `shared`), with the same filters as
+`GET /v1/memories`. Unknown agent → 404.
 
 ## Tasks
 
@@ -442,6 +500,13 @@ a required capability → `409 unsupported_capability`; both include
 | `math.evaluate` | no | `{expression: string(1..256)}` — `+ - * / // % **`, parentheses, numbers | `{result: number}` |
 | `text.summarize` | no | `{text: string(1..10000), max_words?: int(1..100)}` | `{words, characters, preview}` |
 | `mock.publish_report` | **yes** | `{title: string(1..200), body: string(1..5000), channel?: enum(mock-email, mock-slack, mock-webhook)}` | `{published, channel, title, body_length, simulated, task_id}` |
+| `memory.remember` | no | `{content: string(1..8000), kind?, key?, scope?: agent\|session, tags?, importance?, confidence?, data?, ttl_seconds?, on_conflict?}` | `{memory_id, created, superseded_id, key, scope, kind, version, expires_at}` |
+| `memory.recall` | no | `{query: string(1..2000), limit?: int(1..20), kind?, tags?, scope?}` | `{memories: [{id, scope, kind, key, content, data, tags, importance, confidence, score, updated_at}], count}` |
+
+`memory.remember` and `memory.recall` are registered on the container's tool
+registry (not in `make_default_registry()`) and act as the executing agent in
+the executing session; an agent must be granted them explicitly. See
+[`docs/MEMORY.md`](MEMORY.md).
 
 All schemas reject unknown properties. `math.evaluate` parses with `ast` and
 allows only numeric literals and arithmetic operators — no names, calls,

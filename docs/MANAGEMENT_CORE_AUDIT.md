@@ -312,3 +312,22 @@ Test status after Increment 1 (executed in this session, offline): 625 passed,
 task plan, scheduling/queue, step checkpoints, retries, timeouts, worker,
 migration v3, API orchestration, and a real process-kill crash-recovery
 integration test.
+
+## 8. Update after Increment 2 (2026-12-14)
+
+Sections 1–6 remain the baseline audit of PR #1 head `15621d9`. This section
+records what Increment 2 of the roadmap changed (see
+`docs/MANAGEMENT_CORE_ROADMAP.md` and `docs/MEMORY.md`).
+
+| Area | Baseline | After Increment 2 |
+|---|---|---|
+| C. Session management | Partial — no TTL, no idle expiry, no activity timestamp | `expires_at` / `last_activity_at` on sessions (migration v4), `SessionService.expire_due` (worker cycle, `POST /v1/sessions/expire`), expired sessions closed with `session.expired` and refusing new tasks. Still open: idle timeouts, sliding expiry |
+| D. Memory management | Missing — only the bounded per-session transcript | `MemoryRecord` with scopes, keys, kinds, tags, importance/confidence and expiry; `MemoryStore` with SQLite and in-memory backends; explicit permissions; conflict policies and optimistic concurrency; lazy expiry and a per-agent retention cap; BM25 + signal ranking; `memory.remember` / `memory.recall` tools; budgeted, delimited memory section in model tasks; `/v1/memories` endpoints. Still open: semantic retrieval, summarisation, a memory-specific audit view |
+| I. Configuration | Partial | Four validated settings for memory and session TTL; `to_public_dict()` reports `memory` and `sessions` |
+| K. API | Partial | Seven new endpoints; the endpoint inventory and the router are checked against each other by a test |
+
+Test status after Increment 2 (executed in this session, offline): 813
+passed, 19 skipped; `ruff format --check`, `ruff check` and `mypy` clean.
+New suites: memory store (both backends), retrieval, service, tools, model
+context, API, session expiry, migration v4, and the Phase 3 configuration
+settings (which also cover the Increment 1 retry/worker settings).
