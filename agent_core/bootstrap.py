@@ -29,12 +29,13 @@ from .persistence.database import SqliteDatabase
 from .persistence.migrations import apply_migrations
 from .persistence.repositories import SqliteUnitOfWork
 from .providers.anthropic import DEFAULT_ANTHROPIC_MODELS, AnthropicProvider
-from .providers.base import ModelProvider
+from .providers.base import ModelCapabilities, ModelProvider, ModelSpec
 from .providers.config import (
     ProviderConfig,
     parse_fallback_pairs,
     provider_configs_from_env,
 )
+from .providers.gemini import DEFAULT_GEMINI_MODELS, GeminiProvider
 from .providers.mock import MockProvider
 from .providers.registry import ProviderRegistry
 from .providers.router import FallbackPolicy, ModelRouter
@@ -77,6 +78,36 @@ class Container:
         self.uow.close()
 
 
+def _configured_models(
+    defaults: tuple[ModelSpec, ...],
+    requested: object,
+    *,
+    fallback_capabilities: ModelCapabilities,
+) -> tuple[ModelSpec, ...]:
+    """Resolve ``extra["models"]`` against a built-in catalogue.
+
+    Known names keep their declared capabilities; unknown names are exposed
+    with conservative ``fallback_capabilities`` so the operator's explicit
+    choice is never silently substituted.
+    """
+    if not isinstance(requested, list) or not requested:
+        return defaults
+    by_name = {spec.name: spec for spec in defaults}
+    selected: list[ModelSpec] = []
+    for name in (str(entry) for entry in requested):
+        if name in by_name:
+            selected.append(by_name[name])
+        else:
+            selected.append(
+                ModelSpec(
+                    name=name,
+                    description="configured model",
+                    capabilities=fallback_capabilities,
+                )
+            )
+    return tuple(selected)
+
+
 def build_provider_from_config(
     config: ProviderConfig,
     *,
@@ -92,38 +123,45 @@ def build_provider_from_config(
             clock=clock,
         )
     if config.kind == "anthropic":
-        models = DEFAULT_ANTHROPIC_MODELS
-        requested = config.extra.get("models")
-        if isinstance(requested, list) and requested:
-            wanted = [str(name) for name in requested]
-            by_name = {spec.name: spec for spec in DEFAULT_ANTHROPIC_MODELS}
-            from .providers.base import ModelCapabilities, ModelSpec
-
-            selected: list[ModelSpec] = []
-            for name in wanted:
-                if name in by_name:
-                    selected.append(by_name[name])
-                else:
-                    selected.append(
-                        ModelSpec(
-                            name=name,
-                            description="configured model",
-                            capabilities=ModelCapabilities(
-                                max_context_tokens=200_000,
-                                max_output_tokens=64_000,
-                                streaming=True,
-                                structured_output=True,
-                                tool_calls=True,
-                            ),
-                        )
-                    )
-            models = tuple(selected)
+        models = _configured_models(
+            DEFAULT_ANTHROPIC_MODELS,
+            config.extra.get("models"),
+            fallback_capabilities=ModelCapabilities(
+                max_context_tokens=200_000,
+                max_output_tokens=64_000,
+                streaming=True,
+                structured_output=True,
+                tool_calls=True,
+            ),
+        )
         return AnthropicProvider(
             name=config.name,
             api_key=config.api_key,
             base_url=config.base_url or "https://api.anthropic.com",
             models=models,
             timeout_seconds=config.timeout_seconds,
+            logger=logger,
+        )
+    if config.kind == "gemini":
+        models = _configured_models(
+            DEFAULT_GEMINI_MODELS,
+            config.extra.get("models"),
+            fallback_capabilities=ModelCapabilities(
+                max_context_tokens=1_048_576,
+                max_output_tokens=65_536,
+                streaming=True,
+                structured_output=True,
+                tool_calls=True,
+            ),
+        )
+        thinking_level = config.extra.get("thinking_level")
+        return GeminiProvider(
+            name=config.name,
+            api_key=config.api_key,
+            base_url=config.base_url or "https://generativelanguage.googleapis.com",
+            models=models,
+            timeout_seconds=config.timeout_seconds,
+            thinking_level=str(thinking_level) if thinking_level else None,
             logger=logger,
         )
     raise ValueError(f"unsupported provider kind: {config.kind}")  # pragma: no cover
@@ -190,9 +228,15 @@ def default_model_context_builder(
         ),
         strategy=TruncationStrategy.parse(settings.context_truncation),
     )
+    source: Mapping[str, str] = os.environ if env is None else env
     redactor = SecretRedactor.from_env(
         env,
-        extra_secrets=(settings.api_token, settings.operator_key),
+        extra_secrets=(
+            settings.api_token,
+            settings.operator_key,
+            source.get("GEMINI_API_KEY"),
+            source.get("AGENT_CORE_GEMINI_API_KEY"),
+        ),
     )
     return ModelContextBuilder(budget=budget, redactor=redactor)
 

@@ -27,6 +27,15 @@ Environment variables (all optional; safe defaults apply):
 * ``AGENT_CORE_ANTHROPIC_MODELS`` — comma-separated model overrides exposed
   by the Anthropic provider (default: the built-in model catalogue)
 * ``AGENT_CORE_ANTHROPIC_ENABLED`` — ``false`` to register the provider disabled
+* ``GEMINI_API_KEY`` — Google AI Studio Gemini API key (never logged). Also
+  accepted as ``AGENT_CORE_GEMINI_API_KEY``.
+* ``AGENT_CORE_GEMINI_BASE_URL`` (default ``https://generativelanguage.googleapis.com``)
+* ``AGENT_CORE_GEMINI_MODELS`` — comma-separated model overrides exposed by
+  the Gemini provider (default: the built-in model catalogue)
+* ``AGENT_CORE_GEMINI_ENABLED`` — ``false`` to register the Gemini provider
+  disabled
+* ``AGENT_CORE_GEMINI_THINKING_LEVEL`` — optional ``minimal``/``low``/
+  ``medium``/``high``/``xhigh`` sent as ``thinkingConfig.thinkingLevel``
 
 Validation happens at configuration time (:meth:`ProviderConfig.validate`), so
 a misconfigured provider fails loudly at startup with a ``ConfigError`` instead
@@ -40,8 +49,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import ConfigError
+from .gemini import THINKING_LEVELS as GEMINI_THINKING_LEVELS
 
-SUPPORTED_PROVIDER_KINDS = frozenset({"mock", "anthropic"})
+SUPPORTED_PROVIDER_KINDS = frozenset({"mock", "anthropic", "gemini"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +126,13 @@ class ProviderConfig:
             raise ConfigError("provider failure_threshold must be between 1 and 100")
         if self.cooldown_seconds < 0 or self.cooldown_seconds > 3600:
             raise ConfigError("provider cooldown_seconds must be between 0 and 3600")
+        if self.kind == "gemini" and "thinking_level" in self.extra:
+            level = self.extra.get("thinking_level")
+            if level is not None and str(level).strip().lower() not in GEMINI_THINKING_LEVELS:
+                raise ConfigError(
+                    "gemini thinking_level must be one of minimal, low, medium, high, xhigh",
+                    details={"field": "thinking_level"},
+                )
         RetryPolicy(
             max_attempts=self.max_retries + 1,
             base_delay_seconds=self.retry_base_delay_seconds,
@@ -232,6 +249,9 @@ def provider_configs_from_env(
 
     * If ``AGENT_CORE_ANTHROPIC_API_KEY`` is present, an ``anthropic`` provider
       is configured (enabled unless ``AGENT_CORE_ANTHROPIC_ENABLED=false``).
+    * If ``GEMINI_API_KEY`` (or ``AGENT_CORE_GEMINI_API_KEY``) is present, a
+      ``gemini`` provider is configured (enabled unless
+      ``AGENT_CORE_GEMINI_ENABLED=false``).
     * ``AGENT_CORE_MOCK_PROVIDERS`` (comma separated) registers mock providers
       under those names.
     * When neither is configured and ``include_mock_default`` is true, a
@@ -269,6 +289,33 @@ def provider_configs_from_env(
         )
         cfg.validate()
         configs.append(cfg)
+
+    gemini_key = _env_str(env, "GEMINI_API_KEY") or _env_str(env, "AGENT_CORE_GEMINI_API_KEY")
+    if gemini_key:
+        gemini_models = _env_str(env, "AGENT_CORE_GEMINI_MODELS")
+        gemini_extra: dict[str, Any] = {}
+        if gemini_models:
+            gemini_extra["models"] = [m.strip() for m in gemini_models.split(",") if m.strip()]
+        thinking_level = _env_str(env, "AGENT_CORE_GEMINI_THINKING_LEVEL")
+        if thinking_level:
+            gemini_extra["thinking_level"] = thinking_level.lower()
+        gcfg = ProviderConfig(
+            name="gemini",
+            kind="gemini",
+            api_key=gemini_key,
+            base_url=_env_str(
+                env, "AGENT_CORE_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com"
+            ),
+            timeout_seconds=timeout,
+            max_output_tokens=max_output,
+            default_model=default_model if default_provider in (None, "gemini") else None,
+            enabled=_env_bool(env, "AGENT_CORE_GEMINI_ENABLED", True),
+            max_retries=max_retries,
+            retry_base_delay_seconds=retry_base,
+            extra=gemini_extra,
+        )
+        gcfg.validate()
+        configs.append(gcfg)
 
     mock_names_raw = _env_str(env, "AGENT_CORE_MOCK_PROVIDERS")
     mock_names: list[str] = []

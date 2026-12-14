@@ -10,6 +10,7 @@ Modules
 * :mod:`.retry` — bounded retry + exponential backoff (idempotency-aware).
 * :mod:`.mock` — deterministic in-process provider (`MockProvider`).
 * :mod:`.anthropic` — the first real provider (Messages API over stdlib HTTP).
+* :mod:`.gemini` — Google Gemini API provider via Google AI Studio (stdlib HTTP).
 * :mod:`.registry` — `ProviderRegistry`: registration, lookup, health state.
 * :mod:`.router` — `ModelRouter`: deterministic routing with explanations,
   bounded retries and explicit fallback.
@@ -42,6 +43,7 @@ from .config import (
     provider_configs_from_env,
     validate_provider_config,
 )
+from .gemini import DEFAULT_GEMINI_MODELS, GeminiProvider
 from .http import HttpResponse, HttpTransport, UrllibTransport
 from .mock import MockProvider, MockScriptEntry
 from .registry import ProviderRegistry
@@ -57,10 +59,12 @@ from .router import (
 
 __all__ = [
     "DEFAULT_ANTHROPIC_MODELS",
+    "DEFAULT_GEMINI_MODELS",
     "SUPPORTED_PROVIDER_KINDS",
     "AnthropicProvider",
     "CandidateEvaluation",
     "FallbackPolicy",
+    "GeminiProvider",
     "HttpResponse",
     "HttpTransport",
     "MockProvider",

@@ -278,3 +278,155 @@ class TestContainerProviderWiring:
             assert "sk-ant-env-secret-value" not in redacted
         finally:
             c.close()
+
+
+class TestGeminiProviderConfigFromEnv:
+    def test_gemini_configured_when_gemini_api_key_present(self) -> None:
+        configs = provider_configs_from_env(
+            {
+                "GEMINI_API_KEY": "not-a-real-gemini-key-000000",
+                "AGENT_CORE_GEMINI_MODELS": "gemini-4-hydrogen,gemini-3.5-flash-lite",
+                "AGENT_CORE_MODEL_PROVIDER": "gemini",
+                "AGENT_CORE_MODEL": "gemini-4-hydrogen",
+            }
+        )
+        assert [c.name for c in configs] == ["gemini"]
+        gemini = configs[0]
+        assert gemini.kind == "gemini"
+        assert gemini.api_key == "not-a-real-gemini-key-000000"
+        assert gemini.base_url == "https://generativelanguage.googleapis.com"
+        assert gemini.default_model == "gemini-4-hydrogen"
+        assert gemini.extra["models"] == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+        public = gemini.to_public_dict()
+        assert "not-a-real-gemini-key-000000" not in str(public)
+        assert public["api_key_configured"] is True
+
+    def test_agent_core_prefixed_gemini_key_is_also_accepted(self) -> None:
+        configs = provider_configs_from_env(
+            {"AGENT_CORE_GEMINI_API_KEY": "not-a-real-gemini-key-111111"}
+        )
+        assert [c.name for c in configs] == ["gemini"]
+        assert configs[0].kind == "gemini"
+
+    def test_gemini_api_key_takes_precedence_over_prefixed_alias(self) -> None:
+        configs = provider_configs_from_env(
+            {
+                "GEMINI_API_KEY": "primary-key-value-000000",
+                "AGENT_CORE_GEMINI_API_KEY": "alias-key-value-111111",
+            }
+        )
+        assert configs[0].api_key == "primary-key-value-000000"
+
+    def test_gemini_disabled_flag(self) -> None:
+        configs = provider_configs_from_env(
+            {"GEMINI_API_KEY": "x", "AGENT_CORE_GEMINI_ENABLED": "false"}
+        )
+        assert configs[0].enabled is False
+
+    def test_gemini_custom_base_url(self) -> None:
+        configs = provider_configs_from_env(
+            {
+                "GEMINI_API_KEY": "x",
+                "AGENT_CORE_GEMINI_BASE_URL": "https://proxy.internal.example",
+            }
+        )
+        assert configs[0].base_url == "https://proxy.internal.example"
+
+    def test_gemini_thinking_level_env_is_validated(self) -> None:
+        configs = provider_configs_from_env(
+            {"GEMINI_API_KEY": "x", "AGENT_CORE_GEMINI_THINKING_LEVEL": "LOW"}
+        )
+        assert configs[0].extra["thinking_level"] == "low"
+        with pytest.raises(ConfigError):
+            provider_configs_from_env(
+                {"GEMINI_API_KEY": "x", "AGENT_CORE_GEMINI_THINKING_LEVEL": "extreme"}
+            )
+
+    def test_invalid_gemini_base_url_raises_config_error(self) -> None:
+        with pytest.raises(ConfigError):
+            provider_configs_from_env(
+                {"GEMINI_API_KEY": "x", "AGENT_CORE_GEMINI_BASE_URL": "not-a-url"}
+            )
+
+    def test_mock_and_gemini_can_coexist(self) -> None:
+        configs = provider_configs_from_env(
+            {"GEMINI_API_KEY": "x", "AGENT_CORE_MOCK_PROVIDERS": "mock, mock2"}
+        )
+        assert [c.name for c in configs] == ["gemini", "mock", "mock2"]
+
+    def test_no_gemini_provider_without_key_and_mock_default_applies(self) -> None:
+        configs = provider_configs_from_env({})
+        assert [c.name for c in configs] == ["mock"]
+        assert configs[0].kind == "mock"
+
+    def test_build_provider_from_config_gemini(self) -> None:
+        from agent_core.providers.gemini import DEFAULT_GEMINI_MODELS, GeminiProvider
+
+        provider = build_provider_from_config(
+            ProviderConfig(
+                name="gemini",
+                kind="gemini",
+                api_key="k",
+                base_url="https://generativelanguage.googleapis.com",
+                extra={
+                    "models": ["gemini-4-hydrogen", "custom-gemini-model"],
+                    "thinking_level": "low",
+                },
+            )
+        )
+        assert isinstance(provider, GeminiProvider)
+        model_names = [m.name for m in provider.models()]
+        assert model_names == ["gemini-4-hydrogen", "custom-gemini-model"]
+        # The known model keeps its documented capabilities; the configured
+        # unknown name gets conservative defaults instead of being dropped.
+        known = provider.capabilities("gemini-4-hydrogen")
+        custom = provider.capabilities("custom-gemini-model")
+        assert known is not None and custom is not None
+        assert known.max_context_tokens == DEFAULT_GEMINI_MODELS[0].capabilities.max_context_tokens
+        assert custom.max_context_tokens == 1_048_576
+
+    def test_gemini_env_builds_provider_in_container(self, tmp_path: Path) -> None:
+        from agent_core.providers.gemini import GeminiProvider
+
+        settings = Settings(
+            db_path=str(tmp_path / "c.db"),
+            api_token="t",
+            operator_key="o",
+            log_level="ERROR",
+            model_provider="gemini",
+            model="gemini-4-hydrogen",
+        )
+        secret = "not-a-real-gemini-key-222222"
+        c = build_container(settings, env={"GEMINI_API_KEY": secret})
+        try:
+            assert c.providers is not None
+            assert c.providers.names() == ["gemini"]
+            provider = c.providers.get("gemini")
+            assert isinstance(provider, GeminiProvider)
+            assert provider.kind == "gemini"
+            public = c.providers.config("gemini").to_public_dict()
+            assert secret not in str(public)
+            assert public["api_key_configured"] is True
+            # The key is also registered as an explicit redaction secret.
+            assert c.model_context_builder is not None
+            redacted = c.model_context_builder.redactor.redact_text(f"leak: {secret}")
+            assert secret not in redacted
+        finally:
+            c.close()
+
+    def test_gemini_provider_health_requires_credentials(self, tmp_path: Path) -> None:
+        from agent_core.providers.gemini import GeminiProvider
+        from agent_core.providers.registry import ProviderRegistry
+
+        registry = ProviderRegistry()
+        registry.register(
+            GeminiProvider(api_key=None),
+            ProviderConfig(
+                name="gemini",
+                kind="gemini",
+                base_url="https://generativelanguage.googleapis.com",
+            ),
+        )
+        health = registry.health("gemini")
+        assert health.status == "credentials_missing"
+        assert health.available is False

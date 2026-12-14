@@ -230,12 +230,22 @@ class TestSecretRedaction:
             "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
             "xoxb-123456789012-abcdefghij",
             "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            "AQ.Ab8RN6JxYz0123456789abcdefghij",
             "Authorization: Bearer abcdefghijklmnopqrstuvwx123456",
         ]
         for case in cases:
             redacted = redactor.redact_text(case)
             assert "[redacted]" in redacted, case
             assert case.split(":")[-1].strip() not in redacted
+
+    def test_gemini_api_key_env_var_value_is_redacted(self) -> None:
+        # A value that does not match a key-shape pattern is still redacted
+        # because the variable name contains API_KEY.
+        redactor = SecretRedactor.from_env({"GEMINI_API_KEY": "opaque-gemini-value-123456"})
+        redacted = redactor.redact_text("key is opaque-gemini-value-123456 here")
+        assert "opaque-gemini-value-123456" not in redacted
+        assert "[redacted]" in redacted
 
     def test_redact_arguments_recurses_into_containers(self) -> None:
         redactor = SecretRedactor(secrets=("super-secret-value",))
