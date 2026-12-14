@@ -1,0 +1,712 @@
+"""Repository interfaces (Protocols) and their SQLite implementations.
+
+Services depend only on the Protocols, so the storage engine is replaceable
+and tests can use either the real SQLite implementation (on a temp file) or a
+fake.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any, Protocol
+
+from ..clock import format_iso, parse_iso
+from ..errors import ConflictError
+from ..models import (
+    Agent,
+    AgentStatus,
+    Approval,
+    ApprovalStatus,
+    EventRecord,
+    Session,
+    SessionStatus,
+    Task,
+    TaskStatus,
+    TaskTransition,
+    ToolExecution,
+)
+from .database import SqliteDatabase
+
+TaskTransitionList = list[TaskTransition]
+TaskList = list[Task]
+
+# --- Repository interfaces ---------------------------------------------------
+
+
+class Repository(Protocol):
+    def close(self) -> None: ...
+
+
+class AgentRepository(Protocol):
+    def add(self, agent: Agent) -> None: ...
+
+    def get(self, agent_id: str) -> Agent | None: ...
+
+    def get_by_name(self, name: str) -> Agent | None: ...
+
+    def update(self, agent: Agent) -> None: ...
+
+    def list(self) -> list[Agent]: ...
+
+
+class SessionRepository(Protocol):
+    def add(self, session: Session) -> None: ...
+
+    def get(self, session_id: str) -> Session | None: ...
+
+    def update(self, session: Session) -> None: ...
+
+    def list(self, *, agent_id: str | None = None) -> list[Session]: ...
+
+
+class TaskRepository(Protocol):
+    def add(self, task: Task) -> None: ...
+
+    def get(self, task_id: str) -> Task | None: ...
+
+    def update(self, task: Task) -> None: ...
+
+    def list(self, *, agent_id: str | None = None, session_id: str | None = None) -> list[Task]: ...
+
+    def add_transition(self, transition: TaskTransition) -> TaskTransition: ...
+
+    def list_transitions(self, task_id: str) -> TaskTransitionList: ...
+
+    def claim(self, task_id: str, *, started_at: str, now: str) -> bool: ...
+
+    def reclaim_for_resume(self, task_id: str, *, now: str) -> bool: ...
+
+
+class ApprovalRepository(Protocol):
+    def add(self, approval: Approval) -> None: ...
+
+    def get(self, approval_id: str) -> Approval | None: ...
+
+    def update(self, approval: Approval) -> None: ...
+
+    def list(
+        self, *, task_id: str | None = None, status: ApprovalStatus | None = None
+    ) -> list[Approval]: ...
+
+
+class ToolExecutionRepository(Protocol):
+    def add(self, execution: ToolExecution) -> None: ...
+
+    def list(
+        self, *, task_id: str | None = None, agent_id: str | None = None
+    ) -> list[ToolExecution]: ...
+
+
+class EventRepository(Protocol):
+    def add(self, event: EventRecord) -> EventRecord: ...
+
+    def list(
+        self, *, aggregate_id: str | None = None, event_type: str | None = None, limit: int = 1000
+    ) -> list[EventRecord]: ...
+
+
+# --- Row helpers --------------------------------------------------------------
+
+
+def _json(value: str | None) -> Any:
+    return None if value is None else json.loads(value)
+
+
+def _row_to_agent(row: sqlite3.Row) -> Agent:
+    return Agent(
+        id=row["id"],
+        name=row["name"],
+        description=row["description"],
+        version=row["version"],
+        status=AgentStatus(row["status"]),
+        status_reason=row["status_reason"],
+        capabilities=tuple(json.loads(row["capabilities"])),
+        allowed_tools=frozenset(json.loads(row["allowed_tools"])),
+        max_tool_calls_per_task=int(row["max_tool_calls_per_task"]),
+        metadata=json.loads(row["metadata"]),
+        created_at=parse_iso(row["created_at"]),
+        updated_at=parse_iso(row["updated_at"]),
+    )
+
+
+def _row_to_session(row: sqlite3.Row) -> Session:
+    return Session(
+        id=row["id"],
+        agent_id=row["agent_id"],
+        status=SessionStatus(row["status"]),
+        status_reason=row["status_reason"],
+        title=row["title"],
+        metadata=json.loads(row["metadata"]),
+        created_at=parse_iso(row["created_at"]),
+        updated_at=parse_iso(row["updated_at"]),
+        ended_at=parse_iso(row["ended_at"]) if row["ended_at"] else None,
+    )
+
+
+def _row_to_task(row: sqlite3.Row) -> Task:
+    return Task(
+        id=row["id"],
+        agent_id=row["agent_id"],
+        session_id=row["session_id"],
+        title=row["title"],
+        input=json.loads(row["input"]),
+        status=TaskStatus(row["status"]),
+        status_reason=row["status_reason"],
+        result=_json(row["result"]),
+        error=_json(row["error"]),
+        tool_calls=int(row["tool_calls"]),
+        metadata=json.loads(row["metadata"]),
+        created_at=parse_iso(row["created_at"]),
+        updated_at=parse_iso(row["updated_at"]),
+        started_at=parse_iso(row["started_at"]) if row["started_at"] else None,
+        ended_at=parse_iso(row["ended_at"]) if row["ended_at"] else None,
+    )
+
+
+def _row_to_transition(row: sqlite3.Row) -> TaskTransition:
+    return TaskTransition(
+        id=int(row["id"]),
+        task_id=row["task_id"],
+        from_status=TaskStatus(row["from_status"]) if row["from_status"] else None,
+        to_status=TaskStatus(row["to_status"]),
+        reason=row["reason"],
+        actor=row["actor"],
+        trace_id=row["trace_id"],
+        occurred_at=parse_iso(row["occurred_at"]),
+    )
+
+
+def _row_to_approval(row: sqlite3.Row) -> Approval:
+    return Approval(
+        id=row["id"],
+        agent_id=row["agent_id"],
+        task_id=row["task_id"],
+        session_id=row["session_id"],
+        tool_name=row["tool_name"],
+        arguments=json.loads(row["arguments"]),
+        status=ApprovalStatus(row["status"]),
+        reason=row["reason"],
+        requested_at=parse_iso(row["requested_at"]),
+        expires_at=parse_iso(row["expires_at"]),
+        decided_at=parse_iso(row["decided_at"]) if row["decided_at"] else None,
+        decided_by=row["decided_by"],
+        decision_reason=row["decision_reason"],
+    )
+
+
+def _row_to_tool_execution(row: sqlite3.Row) -> ToolExecution:
+    return ToolExecution(
+        id=row["id"],
+        task_id=row["task_id"],
+        agent_id=row["agent_id"],
+        tool_name=row["tool_name"],
+        arguments=json.loads(row["arguments"]),
+        ok=bool(row["ok"]),
+        output=_json(row["output"]),
+        error=_json(row["error"]),
+        duration_ms=float(row["duration_ms"]),
+        approval_id=row["approval_id"],
+        trace_id=row["trace_id"],
+        created_at=parse_iso(row["created_at"]),
+    )
+
+
+def _row_to_event(row: sqlite3.Row) -> EventRecord:
+    return EventRecord(
+        id=int(row["id"]),
+        event_type=row["event_type"],
+        aggregate_type=row["aggregate_type"],
+        aggregate_id=row["aggregate_id"],
+        payload=json.loads(row["payload"]),
+        trace_id=row["trace_id"],
+        occurred_at=parse_iso(row["occurred_at"]),
+    )
+
+
+# --- SQLite implementations ---------------------------------------------------
+
+
+class SqliteAgentRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, agent: Agent) -> None:
+        try:
+            self._db.execute(
+                """
+                INSERT INTO agents (id, name, description, version, status, status_reason,
+                                    capabilities, allowed_tools, max_tool_calls_per_task,
+                                    metadata, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    agent.id,
+                    agent.name,
+                    agent.description,
+                    agent.version,
+                    agent.status.value,
+                    agent.status_reason,
+                    json.dumps(list(agent.capabilities)),
+                    json.dumps(sorted(agent.allowed_tools)),
+                    agent.max_tool_calls_per_task,
+                    json.dumps(agent.metadata),
+                    format_iso(agent.created_at),
+                    format_iso(agent.updated_at),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError(
+                f"agent already exists: name={agent.name!r} or id={agent.id!r}"
+            ) from exc
+
+    def get(self, agent_id: str) -> Agent | None:
+        row = self._db.query_one("SELECT * FROM agents WHERE id = ?", (agent_id,))
+        return _row_to_agent(row) if row else None
+
+    def get_by_name(self, name: str) -> Agent | None:
+        row = self._db.query_one("SELECT * FROM agents WHERE name = ?", (name,))
+        return _row_to_agent(row) if row else None
+
+    def update(self, agent: Agent) -> None:
+        cursor = self._db.execute(
+            """
+            UPDATE agents SET name = ?, description = ?, version = ?, status = ?,
+                   status_reason = ?, capabilities = ?, allowed_tools = ?,
+                   max_tool_calls_per_task = ?, metadata = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                agent.name,
+                agent.description,
+                agent.version,
+                agent.status.value,
+                agent.status_reason,
+                json.dumps(list(agent.capabilities)),
+                json.dumps(sorted(agent.allowed_tools)),
+                agent.max_tool_calls_per_task,
+                json.dumps(agent.metadata),
+                format_iso(agent.updated_at),
+                agent.id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            raise ConflictError(f"agent not found for update: {agent.id}")
+
+    def list(self) -> list[Agent]:
+        rows = self._db.query_all("SELECT * FROM agents ORDER BY created_at, id")
+        return [_row_to_agent(r) for r in rows]
+
+
+class SqliteSessionRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, session: Session) -> None:
+        try:
+            self._db.execute(
+                """
+                INSERT INTO sessions (id, agent_id, status, status_reason, title, metadata,
+                                      created_at, updated_at, ended_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session.id,
+                    session.agent_id,
+                    session.status.value,
+                    session.status_reason,
+                    session.title,
+                    json.dumps(session.metadata),
+                    format_iso(session.created_at),
+                    format_iso(session.updated_at),
+                    format_iso(session.ended_at),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError(f"session already exists or invalid agent: {session.id}") from exc
+
+    def get(self, session_id: str) -> Session | None:
+        row = self._db.query_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
+        return _row_to_session(row) if row else None
+
+    def update(self, session: Session) -> None:
+        cursor = self._db.execute(
+            """
+            UPDATE sessions SET status = ?, status_reason = ?, title = ?, metadata = ?,
+                   updated_at = ?, ended_at = ?
+            WHERE id = ?
+            """,
+            (
+                session.status.value,
+                session.status_reason,
+                session.title,
+                json.dumps(session.metadata),
+                format_iso(session.updated_at),
+                format_iso(session.ended_at),
+                session.id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            raise ConflictError(f"session not found for update: {session.id}")
+
+    def list(self, *, agent_id: str | None = None) -> list[Session]:
+        if agent_id is None:
+            rows = self._db.query_all("SELECT * FROM sessions ORDER BY created_at, id")
+        else:
+            rows = self._db.query_all(
+                "SELECT * FROM sessions WHERE agent_id = ? ORDER BY created_at, id", (agent_id,)
+            )
+        return [_row_to_session(r) for r in rows]
+
+
+class SqliteTaskRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, task: Task) -> None:
+        try:
+            self._db.execute(
+                """
+                INSERT INTO tasks (id, agent_id, session_id, title, input, status, status_reason,
+                                   result, error, tool_calls, metadata, created_at, updated_at,
+                                   started_at, ended_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task.id,
+                    task.agent_id,
+                    task.session_id,
+                    task.title,
+                    json.dumps(task.input),
+                    task.status.value,
+                    task.status_reason,
+                    json.dumps(task.result) if task.result is not None else None,
+                    json.dumps(task.error) if task.error is not None else None,
+                    task.tool_calls,
+                    json.dumps(task.metadata),
+                    format_iso(task.created_at),
+                    format_iso(task.updated_at),
+                    format_iso(task.started_at),
+                    format_iso(task.ended_at),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError(
+                f"task already exists or references unknown agent/session: {task.id}"
+            ) from exc
+
+    def get(self, task_id: str) -> Task | None:
+        row = self._db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
+        return _row_to_task(row) if row else None
+
+    def update(self, task: Task) -> None:
+        cursor = self._db.execute(
+            """
+            UPDATE tasks SET status = ?, status_reason = ?, result = ?, error = ?,
+                   tool_calls = ?, metadata = ?, updated_at = ?, started_at = ?, ended_at = ?
+            WHERE id = ?
+            """,
+            (
+                task.status.value,
+                task.status_reason,
+                json.dumps(task.result) if task.result is not None else None,
+                json.dumps(task.error) if task.error is not None else None,
+                task.tool_calls,
+                json.dumps(task.metadata),
+                format_iso(task.updated_at),
+                format_iso(task.started_at),
+                format_iso(task.ended_at),
+                task.id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            raise ConflictError(f"task not found for update: {task.id}")
+
+    def list(self, *, agent_id: str | None = None, session_id: str | None = None) -> list[Task]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if agent_id is not None:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._db.query_all(
+            f"SELECT * FROM tasks{where} ORDER BY created_at, id", tuple(params)
+        )
+        return [_row_to_task(r) for r in rows]
+
+    def add_transition(self, transition: TaskTransition) -> TaskTransition:
+        cursor = self._db.execute(
+            """
+            INSERT INTO task_transitions (task_id, from_status, to_status, reason, actor,
+                                          trace_id, occurred_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                transition.task_id,
+                transition.from_status.value if transition.from_status else None,
+                transition.to_status.value,
+                transition.reason,
+                transition.actor,
+                transition.trace_id,
+                format_iso(transition.occurred_at),
+            ),
+        )
+        return TaskTransition(
+            id=int(cursor.lastrowid) if cursor.lastrowid is not None else None,
+            task_id=transition.task_id,
+            from_status=transition.from_status,
+            to_status=transition.to_status,
+            reason=transition.reason,
+            actor=transition.actor,
+            trace_id=transition.trace_id,
+            occurred_at=transition.occurred_at,
+        )
+
+    def list_transitions(self, task_id: str) -> TaskTransitionList:
+        rows = self._db.query_all(
+            "SELECT * FROM task_transitions WHERE task_id = ? ORDER BY id", (task_id,)
+        )
+        return [_row_to_transition(r) for r in rows]
+
+    def claim(self, task_id: str, *, started_at: str, now: str) -> bool:
+        """Atomically move a task QUEUED -> RUNNING for execution.
+
+        Returns True when this caller won the claim; False when the task was
+        not in ``queued`` (already claimed, running, or terminal).  The single
+        conditional UPDATE is what prevents duplicated execution even with
+        multiple runtime instances sharing the database.
+        """
+        cursor = self._db.execute(
+            """
+            UPDATE tasks
+               SET status = 'running',
+                   started_at = COALESCE(started_at, ?),
+                   updated_at = ?
+             WHERE id = ? AND status = 'queued'
+            """,
+            (started_at, now, task_id),
+        )
+        return cursor.rowcount == 1
+
+    def reclaim_for_resume(self, task_id: str, *, now: str) -> bool:
+        """Atomically move a WAITING_APPROVAL task back to RUNNING."""
+        cursor = self._db.execute(
+            """
+            UPDATE tasks
+               SET status = 'running', updated_at = ?
+             WHERE id = ? AND status = 'waiting_approval'
+            """,
+            (now, task_id),
+        )
+        return cursor.rowcount == 1
+
+
+class SqliteApprovalRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, approval: Approval) -> None:
+        try:
+            self._db.execute(
+                """
+                INSERT INTO approvals (id, agent_id, task_id, session_id, tool_name, arguments,
+                                       status, reason, requested_at, expires_at, decided_at,
+                                       decided_by, decision_reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    approval.id,
+                    approval.agent_id,
+                    approval.task_id,
+                    approval.session_id,
+                    approval.tool_name,
+                    json.dumps(approval.arguments),
+                    approval.status.value,
+                    approval.reason,
+                    format_iso(approval.requested_at),
+                    format_iso(approval.expires_at),
+                    format_iso(approval.decided_at),
+                    approval.decided_by,
+                    approval.decision_reason,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError(f"approval already exists: {approval.id}") from exc
+
+    def get(self, approval_id: str) -> Approval | None:
+        row = self._db.query_one("SELECT * FROM approvals WHERE id = ?", (approval_id,))
+        return _row_to_approval(row) if row else None
+
+    def update(self, approval: Approval) -> None:
+        cursor = self._db.execute(
+            """
+            UPDATE approvals SET status = ?, decided_at = ?, decided_by = ?, decision_reason = ?
+            WHERE id = ?
+            """,
+            (
+                approval.status.value,
+                format_iso(approval.decided_at),
+                approval.decided_by,
+                approval.decision_reason,
+                approval.id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            raise ConflictError(f"approval not found for update: {approval.id}")
+
+    def list(
+        self, *, task_id: str | None = None, status: ApprovalStatus | None = None
+    ) -> list[Approval]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status.value)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._db.query_all(
+            f"SELECT * FROM approvals{where} ORDER BY requested_at, id", tuple(params)
+        )
+        return [_row_to_approval(r) for r in rows]
+
+
+class SqliteToolExecutionRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, execution: ToolExecution) -> None:
+        self._db.execute(
+            """
+            INSERT INTO tool_executions (id, task_id, agent_id, tool_name, arguments, ok, output,
+                                         error, duration_ms, approval_id, trace_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                execution.id,
+                execution.task_id,
+                execution.agent_id,
+                execution.tool_name,
+                json.dumps(execution.arguments),
+                1 if execution.ok else 0,
+                json.dumps(execution.output) if execution.output is not None else None,
+                json.dumps(execution.error) if execution.error is not None else None,
+                execution.duration_ms,
+                execution.approval_id,
+                execution.trace_id,
+                format_iso(execution.created_at),
+            ),
+        )
+
+    def list(
+        self, *, task_id: str | None = None, agent_id: str | None = None
+    ) -> list[ToolExecution]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if agent_id is not None:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._db.query_all(
+            f"SELECT * FROM tool_executions{where} ORDER BY created_at, id", tuple(params)
+        )
+        return [_row_to_tool_execution(r) for r in rows]
+
+
+class SqliteEventRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, event: EventRecord) -> EventRecord:
+        cursor = self._db.execute(
+            """
+            INSERT INTO events (event_type, aggregate_type, aggregate_id, payload, trace_id,
+                                occurred_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.event_type,
+                event.aggregate_type,
+                event.aggregate_id,
+                json.dumps(event.payload),
+                event.trace_id,
+                format_iso(event.occurred_at),
+            ),
+        )
+        return EventRecord(
+            id=int(cursor.lastrowid) if cursor.lastrowid is not None else None,
+            event_type=event.event_type,
+            aggregate_type=event.aggregate_type,
+            aggregate_id=event.aggregate_id,
+            payload=event.payload,
+            trace_id=event.trace_id,
+            occurred_at=event.occurred_at,
+        )
+
+    def list(
+        self,
+        *,
+        aggregate_id: str | None = None,
+        event_type: str | None = None,
+        limit: int = 1000,
+    ) -> list[EventRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if aggregate_id is not None:
+            clauses.append("aggregate_id = ?")
+            params.append(aggregate_id)
+        if event_type is not None:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        rows = self._db.query_all(f"SELECT * FROM events{where} ORDER BY id LIMIT ?", tuple(params))
+        return [_row_to_event(r) for r in rows]
+
+
+class SqliteUnitOfWork:
+    """Groups the repositories; offers a transaction context for multi-write operations."""
+
+    def __init__(self, db: SqliteDatabase) -> None:
+        self.db = db
+        self.agents: SqliteAgentRepository = SqliteAgentRepository(db)
+        self.sessions: SqliteSessionRepository = SqliteSessionRepository(db)
+        self.tasks: SqliteTaskRepository = SqliteTaskRepository(db)
+        self.approvals: SqliteApprovalRepository = SqliteApprovalRepository(db)
+        self.executions: SqliteToolExecutionRepository = SqliteToolExecutionRepository(db)
+        self.events: SqliteEventRepository = SqliteEventRepository(db)
+
+    def transaction(self) -> Any:
+        return self.db.transaction()
+
+    def close(self) -> None:
+        self.db.close()
+
+
+class UnitOfWork(Protocol):
+    @property
+    def agents(self) -> AgentRepository: ...
+
+    @property
+    def sessions(self) -> SessionRepository: ...
+
+    @property
+    def tasks(self) -> TaskRepository: ...
+
+    @property
+    def approvals(self) -> ApprovalRepository: ...
+
+    @property
+    def executions(self) -> ToolExecutionRepository: ...
+
+    @property
+    def events(self) -> EventRepository: ...
+
+    def close(self) -> None: ...

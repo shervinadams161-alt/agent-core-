@@ -1,0 +1,204 @@
+"""Ordered, idempotent schema migrations.
+
+Migrations are append-only: never edit a shipped migration, add a new one.
+``apply_migrations`` records each version in ``schema_migrations`` and applies
+only the missing ones, so startup is safe to repeat and upgrades are auditable.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    sql: tuple[str, ...]
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        version=1,
+        name="initial_schema",
+        sql=(
+            """
+            CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL,
+                version TEXT NOT NULL,
+                status TEXT NOT NULL,
+                status_reason TEXT,
+                capabilities TEXT NOT NULL,
+                allowed_tools TEXT NOT NULL,
+                max_tool_calls_per_task INTEGER NOT NULL,
+                metadata TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                status TEXT NOT NULL,
+                status_reason TEXT,
+                title TEXT NOT NULL,
+                metadata TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                ended_at TEXT
+            )
+            """,
+            """
+            CREATE INDEX idx_sessions_agent ON sessions(agent_id)
+            """,
+            """
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                title TEXT NOT NULL,
+                input TEXT NOT NULL,
+                status TEXT NOT NULL,
+                status_reason TEXT,
+                result TEXT,
+                error TEXT,
+                tool_calls INTEGER NOT NULL DEFAULT 0,
+                metadata TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                started_at TEXT,
+                ended_at TEXT
+            )
+            """,
+            """
+            CREATE INDEX idx_tasks_agent ON tasks(agent_id)
+            """,
+            """
+            CREATE INDEX idx_tasks_session ON tasks(session_id)
+            """,
+            """
+            CREATE INDEX idx_tasks_status ON tasks(status)
+            """,
+            """
+            CREATE TABLE task_transitions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                from_status TEXT,
+                to_status TEXT NOT NULL,
+                reason TEXT,
+                actor TEXT NOT NULL,
+                trace_id TEXT,
+                occurred_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_task_transitions_task ON task_transitions(task_id)
+            """,
+            """
+            CREATE TABLE approvals (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                tool_name TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                requested_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                decided_at TEXT,
+                decided_by TEXT,
+                decision_reason TEXT
+            )
+            """,
+            """
+            CREATE INDEX idx_approvals_task ON approvals(task_id)
+            """,
+            """
+            CREATE TABLE tool_executions (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                tool_name TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                output TEXT,
+                error TEXT,
+                duration_ms REAL NOT NULL,
+                approval_id TEXT,
+                trace_id TEXT,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_tool_executions_task ON tool_executions(task_id)
+            """,
+            """
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                aggregate_type TEXT NOT NULL,
+                aggregate_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                trace_id TEXT,
+                occurred_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_events_aggregate ON events(aggregate_type, aggregate_id)
+            """,
+            """
+            CREATE INDEX idx_events_type ON events(event_type)
+            """,
+        ),
+    ),
+)
+
+
+def current_schema_version(db: object) -> int:
+    """Return the highest applied migration version (0 when none applied).
+
+    ``db`` is duck-typed to avoid an import cycle with :mod:`.database`.
+    """
+    row = db.query_one(  # type: ignore[attr-defined]
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    )
+    if row is None:
+        return 0
+    version_row = db.query_one("SELECT MAX(version) AS v FROM schema_migrations")  # type: ignore[attr-defined]
+    if version_row is None or version_row["v"] is None:
+        return 0
+    return int(version_row["v"])
+
+
+def apply_migrations(db: object) -> int:
+    """Apply every pending migration in order. Returns the resulting version.
+
+    Idempotent: running this on an up-to-date database applies nothing.
+    """
+    db.execute(  # type: ignore[attr-defined]
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )
+        """
+    )
+    applied: set[int] = {
+        int(row["version"])
+        for row in db.query_all("SELECT version FROM schema_migrations")  # type: ignore[attr-defined]
+    }
+    for migration in sorted(MIGRATIONS, key=lambda m: m.version):
+        if migration.version in applied:
+            continue
+        for statement in migration.sql:
+            db.execute(statement)  # type: ignore[attr-defined]
+        db.execute(  # type: ignore[attr-defined]
+            "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
+            (migration.version, migration.name),
+        )
+    return current_schema_version(db)

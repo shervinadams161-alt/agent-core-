@@ -1,0 +1,3 @@
+# Runtime dependencies for SELF Agent Core.
+# The runtime is intentionally stdlib-only (Python 3.11+): SQLite via sqlite3, HTTP via http.server.
+# CI (.github/workflows/security.yml) fails if anything is added here without an explicit decision.
