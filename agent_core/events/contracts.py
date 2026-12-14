@@ -37,6 +37,18 @@ class EventType:
     PROPOSAL_REJECTED = "proposal.rejected"
     PROPOSAL_DENIED = "proposal.denied"
     PROPOSAL_CANCELLED = "proposal.cancelled"
+    # ---- Phase 3: task orchestration (attempts, retries, step checkpoints) ----
+    TASK_ATTEMPT_STARTED = "task.attempt_started"
+    TASK_ATTEMPT_FINISHED = "task.attempt_finished"
+    TASK_RETRY_SCHEDULED = "task.retry_scheduled"
+    TASK_RECOVERED = "task.recovered"
+    TASK_STEPS_CREATED = "task.steps_created"
+    TASK_STEP_STARTED = "task.step_started"
+    TASK_STEP_SUCCEEDED = "task.step_succeeded"
+    TASK_STEP_FAILED = "task.step_failed"
+    TASK_STEP_AWAITING_APPROVAL = "task.step_awaiting_approval"
+    TASK_STEP_CANCELLED = "task.step_cancelled"
+    TASK_STEP_RESET = "task.step_reset"
 
 
 def proposal_event(status: Any) -> str:

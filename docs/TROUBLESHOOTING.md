@@ -188,3 +188,42 @@ intentional scope, not a bug.
 By design: prompt content is never logged by default, and invocation metadata
 never stores prompt/response text or credentials. Routing/context logs contain
 ids, counts, token estimates, provider/model names and explanations only.
+
+## Task is `retry_scheduled` and not running
+
+The last attempt failed with a retryable error and `max_attempts` allows
+another attempt. `GET /v1/tasks/{id}` shows `attempt`, `max_attempts`,
+`next_attempt_at` and the error; `GET /v1/tasks/{id}/attempts` shows every
+attempt. The worker releases it when `next_attempt_at` is due
+(`GET /v1/queue` → `due_retries`); `POST /v1/tasks/{id}/retry` releases it
+now. If nothing picks it up, no worker is running: start
+`python -m agent_core worker`, or `POST /v1/worker/start` with the operator
+key. Only `task_timeout`, `tool_timeout`, `internal_tool_error`,
+`runtime_error`, `interrupted`, `provider_rate_limited`, `provider_timeout`,
+`provider_unavailable` and tool errors with `details.retryable = true` are
+retried; a permission denial or a deterministic tool error never is.
+
+## Task is `timed_out` or failed with `tool_timeout`
+
+`timeout_seconds` on the task bounds the active execution time of one attempt;
+`ToolSpec.timeout_seconds` bounds a single tool. A timed-out tool is contained,
+not killed: it keeps running on a daemon thread and its late result is
+discarded, so the tool must tolerate that (no unbounded writes). Raise the
+timeout, or make the tool itself return promptly.
+
+## Task stays `running` after a crash
+
+The executor was terminated before finalizing. Start the dedicated worker
+(`python -m agent_core worker`), which recovers orphans on its first cycle, or
+call `POST /v1/tasks/recover` with the operator key and `{"confirm": true}`
+after making sure no other executor is running against the database. Recovery
+closes the attempt as `interrupted`, resets unfinished steps (succeeded steps
+are kept), releases the agent and retries or fails the task.
+
+## Execution is refused with `dependencies_unsatisfied` / `task_not_runnable`
+
+`GET /v1/queue` lists blocked tasks with the reason and the unmet
+dependencies. A dependency must reach `succeeded`; a cancelled or failed
+dependency blocks the task permanently (create a new task instead).
+`task_not_runnable` means `not_before` (or a retry backoff) is still in the
+future.

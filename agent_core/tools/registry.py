@@ -18,9 +18,17 @@ from .validation import validate_arguments
 
 
 class ToolRegistry:
-    def __init__(self) -> None:
+    """Thread-safe tool registry with bounded execution.
+
+    ``default_timeout_seconds`` applies to every tool that does not declare its
+    own ``spec.timeout_seconds``; ``None`` (the default) disables the registry
+    default so existing callers keep unbounded behaviour.
+    """
+
+    def __init__(self, *, default_timeout_seconds: float | None = None) -> None:
         self._tools: dict[str, Tool] = {}
         self._lock = threading.RLock()
+        self.default_timeout_seconds = default_timeout_seconds
 
     def register(self, tool: Tool) -> ToolSpec:
         """Register a tool; the spec name must be unique."""
@@ -59,8 +67,22 @@ class ToolRegistry:
             spec.input_schema, dict(arguments) if not isinstance(arguments, dict) else arguments
         )
 
+    def effective_timeout(self, name: str) -> float | None:
+        """Tool-declared timeout, else the registry default, else ``None``."""
+        spec = self.spec(name)
+        if spec.timeout_seconds is not None:
+            return float(spec.timeout_seconds)
+        if self.default_timeout_seconds is not None:
+            return float(self.default_timeout_seconds)
+        return None
+
     def execute(
-        self, name: str, arguments: Mapping[str, Any], context: ToolContext
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        context: ToolContext,
+        *,
+        timeout_seconds: float | None = None,
     ) -> tuple[ToolResult, float]:
         """Validate and execute a tool.
 
@@ -68,6 +90,13 @@ class ToolRegistry:
         tool-raised :class:`ToolError` become structured failure results;
         unexpected exceptions become ``internal_tool_error``.  The registry
         never raises for tool-level failures, so every execution is recordable.
+
+        With ``timeout_seconds`` (or a registry ``default_timeout_seconds``)
+        the call runs on a dedicated daemon thread and a call that outlives the
+        deadline returns a ``tool_timeout`` failure.  Python cannot preempt a
+        thread: the late result is discarded, and the tool must be written to
+        tolerate that.  Without any timeout the tool runs inline on the calling
+        thread.
         """
         tool = self.get(name)
         spec = tool.spec
@@ -83,26 +112,85 @@ class ToolRegistry:
                 )
             raise
 
+        if timeout_seconds is None:
+            timeout_seconds = self.default_timeout_seconds
         started = time.perf_counter()
-        try:
-            result = tool.execute(arguments, context)
-        except ToolError as exc:
+        if timeout_seconds is None:
+            outcome: tuple[ToolResult, float] | None = None
+            try:
+                result = tool.execute(arguments, context)
+            except ToolError as exc:
+                duration = (time.perf_counter() - started) * 1000.0
+                outcome = (ToolResult.failure(exc.code, exc.message, **exc.details), duration)
+            except Exception as exc:
+                duration = (time.perf_counter() - started) * 1000.0
+                outcome = (
+                    ToolResult.failure(
+                        "internal_tool_error",
+                        f"tool {name} raised an unexpected error",
+                        error_type=type(exc).__name__,
+                    ),
+                    duration,
+                )
+            if outcome is not None:
+                return outcome
             duration = (time.perf_counter() - started) * 1000.0
-            return ToolResult.failure(exc.code, exc.message, **exc.details), duration
-        except Exception as exc:
-            duration = (time.perf_counter() - started) * 1000.0
-            return (
-                ToolResult.failure(
-                    "internal_tool_error",
-                    f"tool {name} raised an unexpected error",
-                    error_type=type(exc).__name__,
-                ),
-                duration,
+        else:
+            result, duration = self._execute_bounded(
+                tool, name, arguments, context, timeout_seconds
             )
-        duration = (time.perf_counter() - started) * 1000.0
+
         if not isinstance(result, ToolResult):
             raise ToolExecutionError(
                 f"tool {name} returned a non-ToolResult value",
                 details={"tool": name},
             )
         return result, duration
+
+    def _execute_bounded(
+        self,
+        tool: Tool,
+        name: str,
+        arguments: Mapping[str, Any],
+        context: ToolContext,
+        timeout_seconds: float,
+    ) -> tuple[Any, float]:
+        """Run ``tool.execute`` on a daemon thread and wait at most ``timeout_seconds``."""
+        started = time.perf_counter()
+        deadline = max(0.0, float(timeout_seconds))
+        box: dict[str, Any] = {}
+
+        def runner() -> None:
+            try:
+                box["result"] = tool.execute(arguments, context)
+            except BaseException as exc:  # re-raised / normalized on the caller thread
+                box["error"] = exc
+
+        thread = threading.Thread(target=runner, name=f"tool:{name}", daemon=True)
+        thread.start()
+        thread.join(deadline)
+        duration = (time.perf_counter() - started) * 1000.0
+        if thread.is_alive():
+            return (
+                ToolResult.failure(
+                    "tool_timeout",
+                    f"tool {name} exceeded its {deadline:.3f}s timeout",
+                    timeout_seconds=deadline,
+                ),
+                duration,
+            )
+        if "error" in box:
+            exc = box["error"]
+            if isinstance(exc, ToolError):
+                return ToolResult.failure(exc.code, exc.message, **exc.details), duration
+            if isinstance(exc, Exception):
+                return (
+                    ToolResult.failure(
+                        "internal_tool_error",
+                        f"tool {name} raised an unexpected error",
+                        error_type=type(exc).__name__,
+                    ),
+                    duration,
+                )
+            raise exc
+        return box.get("result"), duration

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import AbstractContextManager
 from typing import Any, Protocol
 
 from ..clock import format_iso, parse_iso
@@ -25,8 +26,12 @@ from ..models import (
     ProposalStatus,
     Session,
     SessionStatus,
+    StepStatus,
     Task,
+    TaskAttempt,
+    TaskPriority,
     TaskStatus,
+    TaskStep,
     TaskTransition,
     ToolExecution,
     ToolProposal,
@@ -35,6 +40,8 @@ from .database import SqliteDatabase
 
 TaskTransitionList = list[TaskTransition]
 TaskList = list[Task]
+TaskAttemptList = list[TaskAttempt]
+TaskStepList = list[TaskStep]
 MessageList = list[Message]
 ToolProposalList = list[ToolProposal]
 ModelInvocationList = list[ModelInvocation]
@@ -54,6 +61,10 @@ class AgentRepository(Protocol):
     def get_by_name(self, name: str) -> Agent | None: ...
 
     def update(self, agent: Agent) -> None: ...
+
+    def update_status(self, agent: Agent, *, expected_status: AgentStatus) -> bool:
+        """Compare-and-set status write; True only when the stored status matched."""
+        ...
 
     def list(self) -> list[Agent]: ...
 
@@ -85,7 +96,22 @@ class TaskRepository(Protocol):
         """Atomically add ``delta`` to ``tool_calls`` without touching status."""
         ...
 
-    def list(self, *, agent_id: str | None = None, session_id: str | None = None) -> list[Task]: ...
+    def list(
+        self,
+        *,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        status: TaskStatus | None = None,
+        limit: int | None = None,
+    ) -> list[Task]: ...
+
+    def list_queued(self, *, limit: int) -> TaskList:
+        """Queued tasks in dispatch order: priority, then schedule, then age."""
+        ...
+
+    def begin_attempt(self, task_id: str, *, now: str) -> int:
+        """Atomically increment the attempt counter and return the new value."""
+        ...
 
     def add_transition(self, transition: TaskTransition) -> TaskTransition: ...
 
@@ -94,6 +120,38 @@ class TaskRepository(Protocol):
     def claim(self, task_id: str, *, started_at: str, now: str) -> bool: ...
 
     def reclaim_for_resume(self, task_id: str, *, now: str) -> bool: ...
+
+
+class TaskAttemptRepository(Protocol):
+    def add(self, attempt: TaskAttempt) -> TaskAttempt: ...
+
+    def finish(
+        self,
+        task_id: str,
+        attempt: int,
+        *,
+        status: str,
+        ended_at: str,
+        reason: str | None = None,
+        error: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> bool: ...
+
+    def list(self, task_id: str) -> TaskAttemptList: ...
+
+    def latest(self, task_id: str) -> TaskAttempt | None: ...
+
+
+class TaskStepRepository(Protocol):
+    def add_many(self, steps: list[TaskStep]) -> None: ...
+
+    def list(self, task_id: str) -> TaskStepList: ...
+
+    def get(self, task_id: str, position: int) -> TaskStep | None: ...
+
+    def update(self, step: TaskStep, *, expected_status: StepStatus) -> bool:
+        """Compare-and-set step write; True only when the stored status matched."""
+        ...
 
 
 class ApprovalRepository(Protocol):
@@ -238,6 +296,48 @@ def _row_to_task(row: sqlite3.Row) -> Task:
         updated_at=parse_iso(row["updated_at"]),
         started_at=parse_iso(row["started_at"]) if row["started_at"] else None,
         ended_at=parse_iso(row["ended_at"]) if row["ended_at"] else None,
+        priority=TaskPriority(row["priority"]),
+        depends_on=tuple(json.loads(row["depends_on"])),
+        timeout_seconds=float(row["timeout_seconds"]) if row["timeout_seconds"] else None,
+        max_attempts=int(row["max_attempts"]),
+        attempt=int(row["attempt"]),
+        next_attempt_at=parse_iso(row["next_attempt_at"]) if row["next_attempt_at"] else None,
+        not_before=parse_iso(row["not_before"]) if row["not_before"] else None,
+    )
+
+
+def _row_to_attempt(row: sqlite3.Row) -> TaskAttempt:
+    return TaskAttempt(
+        id=int(row["id"]),
+        task_id=row["task_id"],
+        attempt=int(row["attempt"]),
+        status=row["status"],
+        reason=row["reason"],
+        error=_json(row["error"]),
+        result=_json(row["result"]),
+        started_at=parse_iso(row["started_at"]),
+        ended_at=parse_iso(row["ended_at"]) if row["ended_at"] else None,
+    )
+
+
+def _row_to_step(row: sqlite3.Row) -> TaskStep:
+    return TaskStep(
+        id=row["id"],
+        task_id=row["task_id"],
+        position=int(row["position"]),
+        step_id=row["step_id"],
+        tool=row["tool"],
+        arguments=json.loads(row["arguments"]),
+        depends_on=tuple(json.loads(row["depends_on"])),
+        status=StepStatus(row["status"]),
+        attempt=int(row["attempt"]),
+        approval_id=row["approval_id"],
+        execution_id=row["execution_id"],
+        output=_json(row["output"]),
+        error=_json(row["error"]),
+        started_at=parse_iso(row["started_at"]) if row["started_at"] else None,
+        ended_at=parse_iso(row["ended_at"]) if row["ended_at"] else None,
+        updated_at=parse_iso(row["updated_at"]),
     )
 
 
@@ -437,6 +537,28 @@ class SqliteAgentRepository:
         if cursor.rowcount == 0:
             raise ConflictError(f"agent not found for update: {agent.id}")
 
+    def update_status(self, agent: Agent, *, expected_status: AgentStatus) -> bool:
+        """Compare-and-set status write.
+
+        Agent status is read-modify-written by several actors (operator
+        transitions and the runtime releasing ``busy``), so the write is
+        conditional on the status the caller validated against.
+        """
+        cursor = self._db.execute(
+            """
+            UPDATE agents SET status = ?, status_reason = ?, updated_at = ?
+            WHERE id = ? AND status = ?
+            """,
+            (
+                agent.status.value,
+                agent.status_reason,
+                format_iso(agent.updated_at),
+                agent.id,
+                expected_status.value,
+            ),
+        )
+        return cursor.rowcount == 1
+
     def list(self) -> list[Agent]:
         rows = self._db.query_all("SELECT * FROM agents ORDER BY created_at, id")
         return [_row_to_agent(r) for r in rows]
@@ -513,8 +635,9 @@ class SqliteTaskRepository:
                 """
                 INSERT INTO tasks (id, agent_id, session_id, title, input, status, status_reason,
                                    result, error, tool_calls, metadata, created_at, updated_at,
-                                   started_at, ended_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   started_at, ended_at, priority, depends_on, timeout_seconds,
+                                   max_attempts, attempt, next_attempt_at, not_before)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task.id,
@@ -532,6 +655,13 @@ class SqliteTaskRepository:
                     format_iso(task.updated_at),
                     format_iso(task.started_at),
                     format_iso(task.ended_at),
+                    task.priority.value,
+                    json.dumps(list(task.depends_on)),
+                    task.timeout_seconds,
+                    task.max_attempts,
+                    task.attempt,
+                    format_iso(task.next_attempt_at),
+                    format_iso(task.not_before),
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -553,7 +683,8 @@ class SqliteTaskRepository:
         cursor = self._db.execute(
             """
             UPDATE tasks SET status = ?, status_reason = ?, result = ?, error = ?,
-                   metadata = ?, updated_at = ?, started_at = ?, ended_at = ?
+                   metadata = ?, updated_at = ?, started_at = ?, ended_at = ?,
+                   next_attempt_at = ?
             WHERE id = ? AND status = ?
             """,
             (
@@ -565,6 +696,7 @@ class SqliteTaskRepository:
                 format_iso(task.updated_at),
                 format_iso(task.started_at),
                 format_iso(task.ended_at),
+                format_iso(task.next_attempt_at),
                 task.id,
                 expected_status.value,
             ),
@@ -580,7 +712,14 @@ class SqliteTaskRepository:
         row = self._db.query_one("SELECT tool_calls FROM tasks WHERE id = ?", (task_id,))
         return int(row["tool_calls"]) if row else 0
 
-    def list(self, *, agent_id: str | None = None, session_id: str | None = None) -> list[Task]:
+    def list(
+        self,
+        *,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        status: TaskStatus | None = None,
+        limit: int | None = None,
+    ) -> list[Task]:
         clauses: list[str] = []
         params: list[Any] = []
         if agent_id is not None:
@@ -589,11 +728,44 @@ class SqliteTaskRepository:
         if session_id is not None:
             clauses.append("session_id = ?")
             params.append(session_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status.value)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        tail = " LIMIT ?" if limit is not None else ""
+        if limit is not None:
+            params.append(limit)
         rows = self._db.query_all(
-            f"SELECT * FROM tasks{where} ORDER BY created_at, id", tuple(params)
+            f"SELECT * FROM tasks{where} ORDER BY created_at, id{tail}", tuple(params)
         )
         return [_row_to_task(r) for r in rows]
+
+    def list_queued(self, *, limit: int) -> TaskList:
+        rows = self._db.query_all(
+            """
+            SELECT * FROM tasks WHERE status = 'queued'
+             ORDER BY CASE priority
+                          WHEN 'urgent' THEN 0
+                          WHEN 'high' THEN 1
+                          WHEN 'normal' THEN 2
+                          ELSE 3
+                      END,
+                      COALESCE(not_before, created_at),
+                      created_at, id
+             LIMIT ?
+            """,
+            (limit,),
+        )
+        return [_row_to_task(r) for r in rows]
+
+    def begin_attempt(self, task_id: str, *, now: str) -> int:
+        with self._db.transaction():
+            self._db.execute(
+                "UPDATE tasks SET attempt = attempt + 1, updated_at = ? WHERE id = ?",
+                (now, task_id),
+            )
+            row = self._db.query_one("SELECT attempt FROM tasks WHERE id = ?", (task_id,))
+        return int(row["attempt"]) if row else 0
 
     def add_transition(self, transition: TaskTransition) -> TaskTransition:
         cursor = self._db.execute(
@@ -658,6 +830,164 @@ class SqliteTaskRepository:
              WHERE id = ? AND status = 'waiting_approval'
             """,
             (now, task_id),
+        )
+        return cursor.rowcount == 1
+
+
+class SqliteTaskAttemptRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add(self, attempt: TaskAttempt) -> TaskAttempt:
+        try:
+            cursor = self._db.execute(
+                """
+                INSERT INTO task_attempts (task_id, attempt, status, reason, error, result,
+                                           started_at, ended_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attempt.task_id,
+                    attempt.attempt,
+                    attempt.status,
+                    attempt.reason,
+                    json.dumps(attempt.error) if attempt.error is not None else None,
+                    json.dumps(attempt.result) if attempt.result is not None else None,
+                    format_iso(attempt.started_at),
+                    format_iso(attempt.ended_at),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError(
+                f"attempt {attempt.attempt} already recorded for task {attempt.task_id}"
+            ) from exc
+        return TaskAttempt(
+            id=int(cursor.lastrowid) if cursor.lastrowid is not None else None,
+            task_id=attempt.task_id,
+            attempt=attempt.attempt,
+            status=attempt.status,
+            reason=attempt.reason,
+            error=attempt.error,
+            result=attempt.result,
+            started_at=attempt.started_at,
+            ended_at=attempt.ended_at,
+        )
+
+    def finish(
+        self,
+        task_id: str,
+        attempt: int,
+        *,
+        status: str,
+        ended_at: str,
+        reason: str | None = None,
+        error: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> bool:
+        """Close an attempt row.  Only an attempt still ``running`` can be closed."""
+        cursor = self._db.execute(
+            """
+            UPDATE task_attempts
+               SET status = ?, reason = ?, error = ?, result = ?, ended_at = ?
+             WHERE task_id = ? AND attempt = ? AND status = 'running'
+            """,
+            (
+                status,
+                reason,
+                json.dumps(error) if error is not None else None,
+                json.dumps(result) if result is not None else None,
+                ended_at,
+                task_id,
+                attempt,
+            ),
+        )
+        return cursor.rowcount == 1
+
+    def list(self, task_id: str) -> TaskAttemptList:
+        rows = self._db.query_all(
+            "SELECT * FROM task_attempts WHERE task_id = ? ORDER BY attempt", (task_id,)
+        )
+        return [_row_to_attempt(r) for r in rows]
+
+    def latest(self, task_id: str) -> TaskAttempt | None:
+        row = self._db.query_one(
+            "SELECT * FROM task_attempts WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
+            (task_id,),
+        )
+        return _row_to_attempt(row) if row else None
+
+
+class SqliteTaskStepRepository:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def add_many(self, steps: list[TaskStep]) -> None:
+        if not steps:
+            return
+        with self._db.transaction():
+            self._db.executemany(
+                """
+                INSERT INTO task_steps (id, task_id, position, step_id, tool, arguments,
+                                        depends_on, status, attempt, approval_id, execution_id,
+                                        output, error, started_at, ended_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        step.id,
+                        step.task_id,
+                        step.position,
+                        step.step_id,
+                        step.tool,
+                        json.dumps(step.arguments),
+                        json.dumps(list(step.depends_on)),
+                        step.status.value,
+                        step.attempt,
+                        step.approval_id,
+                        step.execution_id,
+                        json.dumps(step.output) if step.output is not None else None,
+                        json.dumps(step.error) if step.error is not None else None,
+                        format_iso(step.started_at),
+                        format_iso(step.ended_at),
+                        format_iso(step.updated_at),
+                    )
+                    for step in steps
+                ],
+            )
+
+    def list(self, task_id: str) -> TaskStepList:
+        rows = self._db.query_all(
+            "SELECT * FROM task_steps WHERE task_id = ? ORDER BY position", (task_id,)
+        )
+        return [_row_to_step(r) for r in rows]
+
+    def get(self, task_id: str, position: int) -> TaskStep | None:
+        row = self._db.query_one(
+            "SELECT * FROM task_steps WHERE task_id = ? AND position = ?", (task_id, position)
+        )
+        return _row_to_step(row) if row else None
+
+    def update(self, step: TaskStep, *, expected_status: StepStatus) -> bool:
+        cursor = self._db.execute(
+            """
+            UPDATE task_steps
+               SET status = ?, attempt = ?, approval_id = ?, execution_id = ?, output = ?,
+                   error = ?, started_at = ?, ended_at = ?, updated_at = ?
+             WHERE id = ? AND status = ?
+            """,
+            (
+                step.status.value,
+                step.attempt,
+                step.approval_id,
+                step.execution_id,
+                json.dumps(step.output) if step.output is not None else None,
+                json.dumps(step.error) if step.error is not None else None,
+                format_iso(step.started_at),
+                format_iso(step.ended_at),
+                format_iso(step.updated_at),
+                step.id,
+                expected_status.value,
+            ),
         )
         return cursor.rowcount == 1
 
@@ -784,8 +1114,9 @@ class SqliteToolExecutionRepository:
             clauses.append("agent_id = ?")
             params.append(agent_id)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        # rowid breaks ties by insertion order when timestamps are equal
         rows = self._db.query_all(
-            f"SELECT * FROM tool_executions{where} ORDER BY created_at, id", tuple(params)
+            f"SELECT * FROM tool_executions{where} ORDER BY created_at, rowid", tuple(params)
         )
         return [_row_to_tool_execution(r) for r in rows]
 
@@ -1053,6 +1384,8 @@ class SqliteUnitOfWork:
         self.agents: SqliteAgentRepository = SqliteAgentRepository(db)
         self.sessions: SqliteSessionRepository = SqliteSessionRepository(db)
         self.tasks: SqliteTaskRepository = SqliteTaskRepository(db)
+        self.attempts: SqliteTaskAttemptRepository = SqliteTaskAttemptRepository(db)
+        self.steps: SqliteTaskStepRepository = SqliteTaskStepRepository(db)
         self.approvals: SqliteApprovalRepository = SqliteApprovalRepository(db)
         self.executions: SqliteToolExecutionRepository = SqliteToolExecutionRepository(db)
         self.events: SqliteEventRepository = SqliteEventRepository(db)
@@ -1080,6 +1413,12 @@ class UnitOfWork(Protocol):
     def tasks(self) -> TaskRepository: ...
 
     @property
+    def attempts(self) -> TaskAttemptRepository: ...
+
+    @property
+    def steps(self) -> TaskStepRepository: ...
+
+    @property
     def approvals(self) -> ApprovalRepository: ...
 
     @property
@@ -1096,5 +1435,9 @@ class UnitOfWork(Protocol):
 
     @property
     def proposals(self) -> ToolProposalRepository: ...
+
+    def transaction(self) -> AbstractContextManager[Any]:
+        """Unit of work for multi-write operations (rolls back on error)."""
+        ...
 
     def close(self) -> None: ...

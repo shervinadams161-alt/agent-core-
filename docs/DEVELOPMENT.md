@@ -22,6 +22,10 @@ python3 -m venv .venv
 
 # HTTP API on 127.0.0.1:8430 (override with --host/--port/--db or env vars)
 .venv/bin/python -m agent_core serve --port 8430
+
+# Background task worker as the sole executor for a database
+# (--once runs a single cycle; --no-recover skips orphan recovery)
+.venv/bin/python -m agent_core worker --db var/agent_core.db
 ```
 
 Environment variables (see `.env.example` and `docs/CONFIGURATION.md`):

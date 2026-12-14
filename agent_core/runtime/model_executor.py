@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
 from ..clock import Clock, SystemClock, format_iso
@@ -179,11 +180,21 @@ class ModelTaskRunner(RuntimeSupport):
         if agent is None or session is None:
             raise ConflictError("agent or session vanished during execution")
 
+        deadline = self._deadline_for(task)
+        remaining = self._remaining_seconds(deadline)
+        if remaining is not None and remaining <= 0:
+            return self._finish_timeout(
+                task,
+                [],
+                trace_id=trace.trace_id,
+                reason=f"task exceeded its {task.timeout_seconds}s timeout before the model call",
+            )
+
         # Already produced proposals (e.g. after a resume): continue gating
         # without calling the model a second time.
         existing = self._proposals.list_for_task(task_id)
         if existing:
-            return self._process_proposals(task, agent, session, trace)
+            return self._process_proposals(task, agent, session, trace, deadline)
 
         # Append the user prompt to the transcript exactly once (dedupe key).
         self._conversation.append(
@@ -230,7 +241,7 @@ class ModelTaskRunner(RuntimeSupport):
             provider=plan.provider or agent.preferred_provider,
             model=plan.model or agent.preferred_model,
             max_output_tokens=max_output_tokens,
-            timeout_seconds=self._options.timeout_seconds,
+            timeout_seconds=_bounded_timeout(self._options.timeout_seconds, remaining),
             stream=streaming,
             requirements=ModelRequirements(
                 streaming=streaming,
@@ -333,7 +344,7 @@ class ModelTaskRunner(RuntimeSupport):
             proposals=proposals,
             trace_id=trace.trace_id,
         )
-        return self._process_proposals(task, agent, session, trace)
+        return self._process_proposals(task, agent, session, trace, deadline)
 
     def continue_task(self, task_id: str, trace: TraceContext) -> ExecutionReport:
         """Resume a model task after an approval decision (called on resume)."""
@@ -351,7 +362,7 @@ class ModelTaskRunner(RuntimeSupport):
                 f"model task {task_id} has no proposals to resume",
                 details={"task_id": task_id},
             )
-        return self._process_proposals(task, agent, session, trace)
+        return self._process_proposals(task, agent, session, trace, self._deadline_for(task))
 
     # -- model invocation --------------------------------------------------------
     def _invoke_model(
@@ -614,6 +625,7 @@ class ModelTaskRunner(RuntimeSupport):
         agent: Agent,
         session: Session,
         trace: TraceContext,
+        deadline: datetime | None = None,
     ) -> ExecutionReport:
         trace_id = trace.trace_id
         executed: list[dict[str, Any]] = []
@@ -623,6 +635,15 @@ class ModelTaskRunner(RuntimeSupport):
                 if task.status in TERMINAL_TASK_STATUSES:
                     self._release_agent_after_task(task, trace_id=trace_id)
                 return ExecutionReport(task=task, completed=False, tool_executions=executed)
+
+            remaining = self._remaining_seconds(deadline)
+            if remaining is not None and remaining <= 0:
+                return self._finish_timeout(
+                    task,
+                    executed,
+                    trace_id=trace_id,
+                    reason=f"task exceeded its {task.timeout_seconds}s timeout",
+                )
 
             proposal = self._proposals.next_pending_task_id(task.id)
             if proposal is None:
@@ -642,6 +663,7 @@ class ModelTaskRunner(RuntimeSupport):
                 proposal=proposal,
                 trace=trace,
                 executed=executed,
+                remaining_seconds=remaining,
             )
             if isinstance(outcome, ExecutionReport):
                 return outcome
@@ -655,6 +677,7 @@ class ModelTaskRunner(RuntimeSupport):
         proposal: ToolProposal,
         trace: TraceContext,
         executed: list[dict[str, Any]],
+        remaining_seconds: float | None = None,
     ) -> ExecutionReport | None:
         trace_id = trace.trace_id
         current_status = proposal.status
@@ -756,9 +779,20 @@ class ModelTaskRunner(RuntimeSupport):
             session_id=session.id,
             trace_id=trace_id,
         )
+        timeouts = [
+            value
+            for value in (
+                self._registry.effective_timeout(proposal.tool_name),
+                remaining_seconds,
+            )
+            if value is not None
+        ]
         with trace.span("tool.execute", tool=proposal.tool_name, step=proposal.position):
             result, duration_ms = self._registry.execute(
-                proposal.tool_name, proposal.arguments, tool_context
+                proposal.tool_name,
+                proposal.arguments,
+                tool_context,
+                timeout_seconds=min(timeouts) if timeouts else None,
             )
         approval_id = (
             approval.id
@@ -1002,6 +1036,12 @@ class ModelTaskRunner(RuntimeSupport):
             error=None,
             trace_id=trace_id,
         )
+
+
+def _bounded_timeout(configured: float | None, remaining: float | None) -> float | None:
+    """The tighter of the configured request timeout and the task deadline."""
+    values = [float(value) for value in (configured, remaining) if value is not None]
+    return min(values) if values else None
 
 
 def _response_status_for(exc: ProviderError) -> str:

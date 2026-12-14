@@ -44,19 +44,20 @@ Closed/failed sessions cannot receive new tasks (`409 conflict`).
 
 ## Task
 
-States: `created`, `queued`, `running`, `waiting_approval`, `succeeded`,
-`failed`, `cancelled`, `timed_out`.
+States: `created`, `queued`, `running`, `waiting_approval`,
+`retry_scheduled`, `succeeded`, `failed`, `cancelled`, `timed_out`.
 
 | From | Allowed to | Notes |
 |---|---|---|
 | `created` | `queued`, `cancelled` | task creation records the `created` transition (from `null`) |
-| `queued` | `running`, `cancelled`, `waiting_approval` | `running` is set by the atomic claim (`UPDATE … WHERE status='queued'`) |
-| `running` | `waiting_approval`, `succeeded`, `failed`, `cancelled`, `timed_out` | |
+| `queued` | `running`, `cancelled`, `waiting_approval` | `running` is set by the atomic claim (`UPDATE … WHERE status='queued'`); the claim also requires every `depends_on` task to be `succeeded` and `not_before <= now` |
+| `running` | `waiting_approval`, `retry_scheduled`, `succeeded`, `failed`, `cancelled`, `timed_out` | `retry_scheduled` only for a retryable failure with attempts left |
 | `waiting_approval` | `running`, `cancelled`, `failed` | `running` on resume after an approval decision |
+| `retry_scheduled` | `queued`, `cancelled` | `queued` when `next_attempt_at` is due (worker) or an operator forces it; the task keeps the error of the last attempt |
 | `succeeded` | — | terminal |
 | `failed` | — | terminal; `error = {code, message}` |
-| `cancelled` | — | terminal; pending approvals are cancelled |
-| `timed_out` | — | terminal (reserved; no wall-clock timeout enforced in Phase 1) |
+| `cancelled` | — | terminal; pending approvals and unstarted steps are cancelled |
+| `timed_out` | — | terminal; produced when the task deadline expires (a retryable failure when attempts remain) |
 
 ### Task execution sequence (happy path)
 
@@ -99,9 +100,41 @@ created ▶ queued ▶ running ▶ waiting_approval ──approved+resume──�
 | tool budget exceeded | `failed`, `error.code = tool_budget_exceeded` |
 | unexpected runtime exception | `failed`, `error.code = runtime_error`; logged server-side; agent released |
 | planner corrupted after creation | `failed`, `error.code = invalid_task_plan` |
+| step argument reference cannot be resolved at run time | `failed`, `error.code = unresolved_reference` (the dependent step never runs) |
+| task deadline expired before or during a step | `timed_out`, `error.code = task_timeout` |
+| tool exceeded its own timeout | `failed`, `error.code = tool_timeout` |
+| retryable failure with attempts left (`task_timeout`, `tool_timeout`, `internal_tool_error`, `runtime_error`, `interrupted`, `provider_rate_limited`, `provider_timeout`, `provider_unavailable`, or a tool error with `details.retryable = true`) | `retry_scheduled` with `next_attempt_at` (exponential backoff); the attempt is closed as `failed`/`timed_out`, unfinished steps return to `pending`, succeeded steps are kept |
 
-In all terminal cases the agent is returned from `busy` to `ready` (unless it
-was suspended, in which case its state is left alone).
+In all terminal cases — and while parked as `retry_scheduled` — the agent is
+returned from `busy` to `ready` (unless it was suspended, in which case its
+state is left alone).
+
+### Attempts, checkpoints and recovery (Phase 3)
+
+* **Attempts.** Claiming a task opens an attempt (`task_attempts`, 1-based);
+  the counter and the row commit together. An attempt stays open while the
+  task waits for an approval and is closed exactly once as `succeeded`,
+  `failed`, `timed_out`, `cancelled` or `interrupted`.
+* **Step checkpoints.** Every tool-plan task owns one `task_steps` row per
+  plan step: `pending → running → succeeded | failed`, `pending → awaiting_approval`,
+  `awaiting_approval → running | failed | cancelled`, `pending → failed`
+  (denied before start), `pending → cancelled`. Every write is a
+  compare-and-set on the status the caller read. A step runs only when every
+  step in its `depends_on` has `succeeded`. A `running` step is not cancelled
+  (its tool call is not interrupted), and a step left `running` by a dead
+  executor is never picked up again until recovery resets it — the plan then
+  ends as `incomplete_plan` instead of re-running a tool that may already
+  have run.
+* **Resume** (`waiting_approval → running`) continues from the first
+  unfinished step; a `succeeded` step is never re-run.
+* **Retry** (`retry_scheduled → queued → running`) resets `failed`,
+  `awaiting_approval` and — during crash recovery — `running` steps to
+  `pending`; succeeded checkpoints are reused.
+* **Crash recovery.** A `running` task whose executor was terminated is
+  recovered by the dedicated worker on start: the open attempt is closed as
+  `interrupted`, unfinished steps are reset, the agent is released from
+  `busy`, and the task is either scheduled for retry (attempts left) or failed
+  with `error.code = interrupted`.
 
 ### Model task sequence (Phase 2)
 
@@ -166,7 +199,7 @@ supported behavior is deliberately narrow and fully tested
 
 | Question | Answer |
 |---|---|
-| Is an active tool step interrupted? | **No.** A tool step that has already started runs to completion; its result is recorded (`tool_executions`) and counted (`tool_calls`). Running tool code is not preempted — there is no sandbox kill in Phase 1. |
+| Is an active tool step interrupted? | **No.** A tool step that has already started runs to completion; its result is recorded (`tool_executions`) and counted (`tool_calls`). Running tool code is not preempted. A step that exceeds a timeout is *contained* instead: it runs on a daemon thread whose late result is discarded and the task finalizes as `timed_out`/`tool_timeout`. |
 | Do subsequent steps start after cancellation? | **No.** After each step (and before each step) the runtime re-reads the task. A `cancelled` task stops the plan immediately; no further tool runs. |
 | What happens to a `cancelled` task when the runtime finishes? | The concurrent `cancelled` state **wins**. The runtime never overwrites it with `succeeded`/`failed` (`_finalize` tolerates the conflict) and returns `completed = false`. |
 | How is the agent restored? | From `busy` back to `ready` when the runtime observes the task is terminal. If the operator suspended the agent while the task ran, the suspension is preserved (release only acts on a `busy` agent). |
@@ -221,5 +254,5 @@ rewritten.
 | `pending` | `approved` / `rejected` | operator decision (atomic CAS) |
 | `pending` | `expired` | lazy expiry at `now >= expires_at` |
 | `pending` | `cancelled` | task cancelled |
-| `approved` | `consumed` | successful sensitive execution (atomic CAS, single consumer) |
+| `approved` | `consumed` | the sensitive tool was invoked (atomic CAS, single consumer); an approval is spent by the invocation whether the tool succeeded or failed, so a retry needs a fresh approval |
 | `rejected` / `cancelled` / `expired` / `consumed` | — | terminal, immutable |

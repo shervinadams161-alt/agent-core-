@@ -10,7 +10,7 @@ served at `GET /v1/docs`.
 |---|---|
 | `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
-| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/approvals/{id}/decision` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/approvals/{id}/decision`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
 If no token is configured the server refuses to bind any non-loopback address
 (`ConfigError`). Tokens are compared in constant time and never logged or
@@ -32,7 +32,7 @@ returned (config output exposes only `*_configured` booleans).
 | 403 | `permission_denied` | agent not granted the tool |
 | 404 | `not_found`, `tool_not_found`, `approval_not_found` | unknown entity or route |
 | 405 | `method_not_allowed` | wrong verb for an existing path |
-| 409 | `conflict`, `invalid_transition`, `duplicate_execution`, `approval_required`, `approval_rejected`, `approval_expired`, `no_compatible_provider`, `unsupported_capability` | state conflicts; concurrent decision/transition races surface as `409 conflict`; routing errors |
+| 409 | `conflict`, `invalid_transition`, `duplicate_execution`, `approval_required`, `approval_rejected`, `approval_expired`, `no_compatible_provider`, `unsupported_capability`, `dependencies_unsatisfied`, `task_not_runnable` | state conflicts; concurrent decision/transition races surface as `409 conflict`; routing errors; a task whose dependencies have not succeeded or whose schedule/backoff is in the future |
 | 413 | `body_too_large` | body exceeds `AGENT_CORE_MAX_BODY_BYTES` (256 KiB default) |
 | 500 | `internal_error` | unexpected; details logged server-side only, never returned |
 | 502 | `tool_execution_failed` | reserved for tool runtime errors surfaced as exceptions |
@@ -58,8 +58,9 @@ any check is failing:
 `GET /v1/version` → `{"name": "self-agent-core", "version": "0.1.0", "api": "v1"}`.
 `GET /v1/docs` → endpoint inventory. `GET /v1/config` → effective config with
 secrets reduced to presence flags; includes `model` (defaults, fallbacks,
-timeout, retries, streaming, max output tokens) and `context` (max tokens,
-truncation strategy) blocks.
+timeout, retries, streaming, max output tokens), `context` (max tokens,
+truncation strategy), `tasks` (retry backoff base/cap) and `worker` (enabled,
+poll interval, batch size) blocks.
 
 ### Error taxonomy additions (Phase 2)
 
@@ -168,8 +169,23 @@ transcript (`user`/`assistant`/`tool`; no `system` role). `limit` clamps to
 ```json
 {"agent_id": "agt_…", "session_id": "ses_…", "title": "≤200 chars",
  "input": {"tool": "echo", "arguments": {"message": "hi"}},
- "metadata": {}}
+ "metadata": {},
+ "priority": "normal",
+ "depends_on": [],
+ "not_before": null,
+ "timeout_seconds": null,
+ "max_attempts": 1}
 ```
+
+**Scheduling fields** (all optional):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `priority` | `low` \| `normal` \| `high` \| `urgent` | queue order; default `normal` |
+| `depends_on` | array of task ids | the task is runnable only when every listed task has `succeeded` (ids may belong to other agents); unknown ids → 400; at most 50 |
+| `not_before` | ISO-8601 timestamp | earliest time the task may be claimed |
+| `timeout_seconds` | number in `(0, 86400]` | bounds the active execution time of one attempt (approval waits do not count) |
+| `max_attempts` | integer `1..10` | how many attempts may start; default `1` (no retry) |
 
 **Task input contract** (validated at creation; malformed → 400):
 
@@ -177,6 +193,14 @@ transcript (`user`/`assistant`/`tool`; no `system` role). `limit` clamps to
   - single step: `{"tool": "<name>", "arguments": {...}}` (`arguments` defaults to `{}`)
   - multi step: `{"steps": [{"tool": "...", "arguments": {...}}, ...]}` — 1..20 steps
   - unknown keys at either level → 400; `tool` must be a non-empty string.
+  - a step may declare `"id"` (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, unique) and
+    `"depends_on": ["<id of an earlier step>", ...]`; a step runs only after its
+    dependencies succeeded. An argument value of the form
+    `{"$from": "<step id>", "path": "a.b[0]"}` is a reference to the
+    checkpointed output of a declared dependency, resolved immediately before
+    the permission/approval gate (so the approval is bound to the resolved
+    value). References to undeclared or later steps → 400; a reference that
+    cannot be resolved at run time fails the task with `unresolved_reference`.
 - **model task** (executed by the model runtime):
   - `{"prompt": "non-empty <= 32000 chars", "provider"?: "name", "model"?: "name",
     "max_output_tokens"?: 1..32000}` — unknown keys are ignored.
@@ -189,7 +213,12 @@ and the creation transition is recorded.
 
 → `201 {"task": {...}}`.
 
-### `GET /v1/tasks?agent_id=…&session_id=…` · `GET /v1/tasks/{task_id}`
+### `GET /v1/tasks?agent_id=…&session_id=…&status=…&limit=…` · `GET /v1/tasks/{task_id}`
+
+`status` filters by task state (unknown value → 400); `limit` clamps to
+1..5000 (default 500). Every task carries `priority`, `depends_on`,
+`timeout_seconds`, `max_attempts`, `attempt`, `next_attempt_at` and
+`not_before`.
 
 ### `GET /v1/tasks/{task_id}/history`
 
@@ -213,11 +242,27 @@ and the creation transition is recorded.
                                     "source": "requested", "explanation": "...",
                                     "candidates": [...]}}],
  "proposals": [{"id": "prp_…", "position": 0, "tool_name": "echo", "arguments": {...},
-                "status": "executed", "approval_id": null, "execution_id": "exe_…", ...}]}
+                "status": "executed", "approval_id": null, "execution_id": "exe_…", ...}],
+ "attempts": [{"id": 1, "task_id": "tsk_…", "attempt": 1, "status": "succeeded",
+               "reason": "all steps completed", "error": null, "result": {...},
+               "started_at": "…Z", "ended_at": "…Z"}],
+ "steps": [{"id": "stp_…", "task_id": "tsk_…", "position": 0, "step_id": "fetch",
+            "tool": "echo", "arguments": {...unresolved template...},
+            "depends_on": [], "status": "succeeded", "attempt": 1,
+            "approval_id": null, "execution_id": "exe_…", "output": {...},
+            "error": null, "started_at": "…Z", "ended_at": "…Z", "updated_at": "…Z"}]}
 ```
 
 For tool-plan tasks `model_invocations` and `proposals` are empty lists.
 Invocation metadata never contains prompt or response text or credentials.
+Attempt `status` is one of `running`, `succeeded`, `failed`, `timed_out`,
+`cancelled`, `interrupted`. Step `status` is one of `pending`, `running`,
+`awaiting_approval`, `succeeded`, `failed`, `cancelled`.
+
+### `GET /v1/tasks/{task_id}/steps` · `GET /v1/tasks/{task_id}/attempts`
+
+→ `200 {"steps": [...], "count": n}` · `200 {"attempts": [...], "count": n}`.
+Unknown task → `404`.
 
 ### `POST /v1/tasks/{task_id}/execute`
 
@@ -231,8 +276,17 @@ Enqueues the task if it is `created`, then executes it. Idempotent for
 {"task": {"status": "succeeded", "result": {"steps_executed": 1, "outputs": [{"message": "hi"}]}, ...},
  "completed": true,
  "tool_executions": [...],
- "pending_approval_id": null}
+ "pending_approval_id": null,
+ "attempt": 1,
+ "steps": [...],
+ "next_attempt_at": null}
 ```
+
+`tool_executions` lists the executions performed by **this** call; `steps` is
+the full persisted checkpoint state; `next_attempt_at` is set when the task
+was parked as `retry_scheduled`. Execution is refused with `409
+dependencies_unsatisfied` while a dependency has not succeeded and with `409
+task_not_runnable` before `not_before`.
 
 For a **model task**, `task.result` is the normalized model payload:
 `{"type": "model", "text": "...", "provider": "...", "model": "...",
@@ -275,6 +329,46 @@ already running is allowed to finish and is recorded; no further step starts;
 the task stays `cancelled` even if the runtime reaches the end of the plan; and
 the agent is restored from `busy` to `ready` (a suspension is preserved). See
 [cancellation in LIFECYCLE.md](LIFECYCLE.md#cancellation).
+
+### `POST /v1/tasks/{task_id}/retry`
+
+Releases a `retry_scheduled` task immediately (`→ queued`) instead of waiting
+for its backoff. → `200 {"task": {...}}`. A task in any other state → `409
+conflict`. This never bypasses the approval gate: a retry re-runs the
+permission/approval check and a sensitive step whose approval was spent asks
+again. Terminal tasks are not re-runnable.
+
+### `POST /v1/tasks/recover` — operator only
+
+Header `X-Operator-Key` required and body `{"confirm": true}`. Recovers tasks
+left `running` by a terminated executor: the open attempt is closed as
+`interrupted`, unfinished steps return to `pending`, the agent is released and
+the task is scheduled for retry or failed. → `200 {"recovered": [...],
+"count": n}`. **Only call this when no executor is running against the
+database** (stop the worker first); it cannot distinguish an orphan from a
+task that is executing in another process.
+
+## Queue and worker
+
+### `GET /v1/queue?limit=…` (`limit` 1..500, default 100)
+
+→ `200 {"stats": {"counts": {<status>: n, ...}, "runnable": n, "blocked": n,
+"due_retries": n}, "runnable": [task, ...], "blocked": [{"task_id", "reason",
+"unmet_dependencies", "not_before"}], "due_retries": [task, ...]}`. Dispatch
+order is priority (`urgent`, `high`, `normal`, `low`), then schedule, then age.
+Blocked reasons: `dependencies_unsatisfied`, `scheduled_for_later`.
+
+### `GET /v1/worker`
+
+→ `200 {"worker": {"running": bool, "recover_on_start": bool,
+"poll_interval_seconds": n, "batch_size": n, "cycles": n, "started_at": …,
+"last_report": {...} | null, "totals": {...}}}`.
+
+### `POST /v1/worker/start` · `POST /v1/worker/stop` — operator only
+
+Start/stop the in-process dispatch loop (it shares the runtime and database
+with the API). The embedded worker never auto-recovers orphaned tasks.
+`AGENT_CORE_WORKER_ENABLED=true` starts it with `python -m agent_core serve`.
 
 ## Approvals
 
@@ -363,4 +457,9 @@ bounded; division by zero is a structured error.
 
 Tools never raise across the interface. Failure codes emitted by the registry:
 `invalid_arguments` (schema validation), `internal_tool_error` (unexpected
-exception; message not leaked), plus any `ToolError` code a tool raises.
+exception; message not leaked), `tool_timeout` (the call outlived its
+`ToolSpec.timeout_seconds`, the registry default, or the remaining task
+deadline; the late result is discarded), plus any `ToolError` code a tool
+raises. A tool may mark a failure transient with
+`ToolError(code, message, retryable=True)`; the task then retries when
+attempts remain.

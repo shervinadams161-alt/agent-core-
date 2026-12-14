@@ -1,10 +1,19 @@
-"""CLI entry point: ``python -m agent_core serve`` and ``python -m agent_core demo``."""
+"""CLI entry points: ``serve``, ``worker`` and ``demo``.
+
+``serve``  runs the HTTP API (and the embedded worker when
+``AGENT_CORE_WORKER_ENABLED`` is set).
+``worker`` runs the background task worker as the sole executor for a
+database; it recovers tasks orphaned by a terminated executor on start.
+``demo``   runs the vertical slice end-to-end and prints a JSON report.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
+import threading
 
 from .. import __version__
 from ..bootstrap import build_container
@@ -25,9 +34,24 @@ def main(argv: list[str] | None = None) -> int:
     demo_p = sub.add_parser("demo", help="run the vertical slice end-to-end and print JSON")
     demo_p.add_argument("--db", default=None)
 
+    worker_p = sub.add_parser("worker", help="run the background task worker")
+    worker_p.add_argument("--db", default=None)
+    worker_p.add_argument("--poll-interval", type=float, default=None)
+    worker_p.add_argument("--batch-size", type=int, default=None)
+    worker_p.add_argument(
+        "--once", action="store_true", help="run a single dispatch cycle and exit"
+    )
+    worker_p.add_argument(
+        "--no-recover",
+        action="store_true",
+        help="do not recover tasks left running by a terminated executor",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "serve":
         return _serve(args)
+    if args.command == "worker":
+        return _worker(args)
     if args.command == "demo":
         return _demo(args)
     parser.print_help()
@@ -59,6 +83,8 @@ def _serve(args: argparse.Namespace) -> int:
     container = build(settings)
     server = create_server(container)
     host, port = server.address
+    if settings.worker_enabled and container.worker is not None:
+        container.worker.start()
     print(
         json.dumps(
             {
@@ -68,6 +94,7 @@ def _serve(args: argparse.Namespace) -> int:
                 "db": settings.db_path,
                 "auth_enforced": bool(settings.api_token),
                 "operator_actions_enabled": bool(settings.operator_key),
+                "worker_enabled": bool(settings.worker_enabled),
             }
         ),
         flush=True,
@@ -77,9 +104,78 @@ def _serve(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print(json.dumps({"event": "server.stopping"}), flush=True)
     finally:
+        if container.worker is not None:
+            container.worker.stop()
         server.shutdown()
         container.close()
     return 0
+
+
+def _worker(args: argparse.Namespace) -> int:
+    """Run the dispatch loop as the sole executor for the database."""
+    from ..runtime.worker import TaskWorker
+
+    settings = _settings_from_args(args)
+    changes: dict[str, object] = {}
+    if getattr(args, "poll_interval", None) is not None:
+        changes["worker_poll_interval_seconds"] = args.poll_interval
+    if getattr(args, "batch_size", None) is not None:
+        changes["worker_batch_size"] = args.batch_size
+    if changes:
+        settings = settings.with_overrides(**changes)
+    try:
+        settings.validate()
+    except AgentCoreError as exc:
+        print(f"error: {exc.message}", file=sys.stderr)
+        return 2
+    container = build_container(settings)
+    if container.queue is None:  # pragma: no cover - always wired by build_container
+        print("error: task queue is not configured", file=sys.stderr)
+        container.close()
+        return 2
+    worker = TaskWorker(
+        queue=container.queue,
+        tasks=container.tasks,
+        runtime=container.runtime,
+        clock=container.clock,
+        logger=container.logger,
+        poll_interval_seconds=settings.worker_poll_interval_seconds,
+        batch_size=settings.worker_batch_size,
+        recover_on_start=not args.no_recover,
+    )
+    try:
+        if args.once:
+            recovered = 0 if args.no_recover else worker.recover()
+            report = worker.run_once()
+            print(json.dumps({"recovered": recovered, "report": report.to_dict()}), flush=True)
+            return 0
+        stop = threading.Event()
+
+        def _request_stop(signum: int, _frame: object) -> None:
+            print(json.dumps({"event": "worker.stopping", "signal": signum}), flush=True)
+            stop.set()
+
+        signal.signal(signal.SIGTERM, _request_stop)
+        signal.signal(signal.SIGINT, _request_stop)
+        worker.start()
+        print(
+            json.dumps(
+                {
+                    "event": "worker.starting",
+                    "db": settings.db_path,
+                    "poll_interval_seconds": settings.worker_poll_interval_seconds,
+                    "batch_size": settings.worker_batch_size,
+                    "recover_on_start": not args.no_recover,
+                }
+            ),
+            flush=True,
+        )
+        while not stop.wait(0.5):
+            pass
+        return 0
+    finally:
+        worker.stop()
+        container.close()
 
 
 def _demo(args: argparse.Namespace) -> int:

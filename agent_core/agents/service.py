@@ -174,7 +174,20 @@ class AgentService:
         agent_machine().require(agent.status, target)
         now = self._clock.now()
         updated = agent.with_status(target, at=now, reason=reason)
-        self._uow.agents.update(updated)
+        # Compare-and-set on the status that was validated: the runtime may be
+        # restoring the agent from ``busy`` at the same moment, and neither
+        # write may silently overwrite the other.
+        if not self._uow.agents.update_status(updated, expected_status=agent.status):
+            current = self.get(agent.id)
+            raise ConflictError(
+                f"agent {agent.id} changed concurrently "
+                f"(expected {agent.status.value}, found {current.status.value})",
+                details={
+                    "agent_id": agent.id,
+                    "expected_status": agent.status.value,
+                    "current_status": current.status.value,
+                },
+            )
         self._events.emit(
             Event(
                 event_type=EventType.AGENT_STATUS_CHANGED,

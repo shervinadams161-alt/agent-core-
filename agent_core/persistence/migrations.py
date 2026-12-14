@@ -241,6 +241,67 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=3,
+        name="task_scheduling_and_orchestration",
+        sql=(
+            # Scheduling / dependency / timeout / retry columns.  Existing rows
+            # keep working: normal priority, no dependencies, one attempt.
+            "ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'",
+            "ALTER TABLE tasks ADD COLUMN depends_on TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE tasks ADD COLUMN timeout_seconds REAL",
+            "ALTER TABLE tasks ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE tasks ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN next_attempt_at TEXT",
+            "ALTER TABLE tasks ADD COLUMN not_before TEXT",
+            """
+            CREATE INDEX idx_tasks_queue ON tasks(status, priority, created_at)
+            """,
+            # One row per execution attempt (retry history).
+            """
+            CREATE TABLE task_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                attempt INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT,
+                error TEXT,
+                result TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                UNIQUE(task_id, attempt)
+            )
+            """,
+            """
+            CREATE INDEX idx_task_attempts_task ON task_attempts(task_id)
+            """,
+            # One row per plan step: the orchestration checkpoint.
+            """
+            CREATE TABLE task_steps (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                step_id TEXT,
+                tool TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                depends_on TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL,
+                attempt INTEGER NOT NULL DEFAULT 0,
+                approval_id TEXT,
+                execution_id TEXT,
+                output TEXT,
+                error TEXT,
+                started_at TEXT,
+                ended_at TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE(task_id, position)
+            )
+            """,
+            """
+            CREATE INDEX idx_task_steps_task ON task_steps(task_id)
+            """,
+        ),
+    ),
 )
 
 

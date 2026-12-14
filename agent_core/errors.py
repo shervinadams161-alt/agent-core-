@@ -103,6 +103,18 @@ class ApprovalExpiredError(AgentCoreError):
     http_status = 409
 
 
+class DependenciesUnsatisfiedError(ConflictError):
+    """The task cannot run because a task it depends on has not succeeded."""
+
+    code = "dependencies_unsatisfied"
+
+
+class TaskNotRunnableError(ConflictError):
+    """The task is not runnable yet (for example scheduled for a later time)."""
+
+    code = "task_not_runnable"
+
+
 class ToolExecutionError(AgentCoreError):
     """The tool executed and failed; details hold the structured tool error contract."""
 

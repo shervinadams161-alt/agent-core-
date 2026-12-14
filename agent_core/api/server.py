@@ -73,6 +73,11 @@ class ApiServer:
         """Dispatch a parsed request. Exposed for tests without a socket."""
         try:
             path = urlsplit(request.path).path.rstrip("/") or "/"
+            if not request.query:
+                # Callers that build a Request directly (tests, embedders) may
+                # leave the query string in the path; parse it like the
+                # socket handler does.
+                request.query = parse_query(request.path)
             if self.container.settings.api_token and path not in PUBLIC_PATHS:
                 self._require_bearer(request)
             try:

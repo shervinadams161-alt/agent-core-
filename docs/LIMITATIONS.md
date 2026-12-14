@@ -28,6 +28,20 @@ a deliberate scope boundary or a gap to close in a later phase.
   plus revisions to README/ARCHITECTURE/SECURITY/LIMITATIONS/DEVELOPMENT/API/
   LIFECYCLE.
 
+## Implemented in Phase 3 Increment 1 (task orchestration)
+
+- Task priority, `not_before` scheduling, cross-agent task dependencies,
+  per-task timeout, bounded retries with exponential backoff
+  (`retry_scheduled`), attempt history, queue view and in-process worker,
+  crash recovery of interrupted executions.
+- Tool plans with step ids, step dependencies, `$from` argument references
+  and persisted step checkpoints; resume and retry continue from the
+  checkpoint and never re-run a completed step.
+- Tool timeouts (`ToolSpec.timeout_seconds`, registry default, task deadline).
+- See `docs/MANAGEMENT_CORE_ROADMAP.md` for the remaining increments
+  (memory, tool/permission hardening, observability/API hardening, agent
+  lifecycle completion).
+
 ## Deliberately out of scope (not implemented)
 
 - **Autonomous multi-agent orchestration** — no orchestration, delegation,
@@ -50,8 +64,8 @@ a deliberate scope boundary or a gap to close in a later phase.
 - **dev-environment integration** — the repository was audited read-only; no
   client or adapter is implemented and this repository makes no dev-environment
   calls.
-- **Production deployment automation / multi-process worker pools** — single
-  process, inline synchronous execution.
+- **Production deployment automation / multi-process worker pools** — one
+  in-process worker; no leases, heartbeats or distributed queue.
 
 ## Provider and routing limitations
 
@@ -80,13 +94,14 @@ a deliberate scope boundary or a gap to close in a later phase.
 - **No streaming model-task resumption mid-stream** — a streamed response is
   assembled in memory and normalized to a single `ModelResponse` before
   persistence.
-- **Retries are per provider call only** — no task-level retry policy; a
-  failed model task is terminal (only approval hand-off resumes a task).
+- **Retries are per provider call, plus task-level retries** — the router's
+  bounded retries are per call; a model task that fails with a retryable
+  provider error is retried only when the task sets `max_attempts > 1`.
 - **Provider health is in-memory** — failure counters and cooldowns reset on
   restart (no persistence of health state).
-- **Timeouts are per provider request** — enforced by the HTTP client/socket
-  timeout; there is no separate overall task wall-clock deadline
-  (`timed_out` remains a defined-but-unproduced state).
+- **Timeouts** — a task deadline and per-tool timeouts exist. A timed-out
+  call is contained (late result discarded), not killed, and an approval
+  wait does not count against the deadline.
 
 ## Context limitations
 
@@ -121,12 +136,19 @@ a deliberate scope boundary or a gap to close in a later phase.
   connection behind a lock; duplicate-execution prevention uses a conditional
   `UPDATE`, safe across threads sharing a database, not designed for a fleet.
 - **Synchronous execution** — `POST /v1/tasks/{id}/execute` runs the task
-  inline; no task queue, worker pool, scheduler, or background resume loop.
+  inline; the worker dispatches one task at a time in a single process.
+- **Crash recovery assumes a single executor** — a dedicated worker recovers
+  orphaned `running` tasks on start; the worker embedded next to the API does
+  not, and the operator-triggered recovery cannot tell an orphan from a task
+  executing elsewhere.
+- **Terminal tasks cannot be re-run** — `POST /v1/tasks/{id}/retry` only
+  releases a `retry_scheduled` task.
+- **No per-agent serialization** — two tasks of the same agent can run
+  concurrently if they are executed from two API calls.
 - **Cancellation is cooperative, not preemptive** — a running tool call runs
   to completion and is recorded; only subsequent steps are skipped. No
   interrupt/rollback of an in-flight tool (tolerable: tools are safe
   in-process mocks).
-- **No retries at the task level** — a failed task is terminal.
 - **In-memory tracing** — bounded deque, lost on restart; no exporter.
 - **No pagination** on list endpoints beyond internal limits (`limit` on
   events/traces/messages).
@@ -156,10 +178,15 @@ a deliberate scope boundary or a gap to close in a later phase.
   bounds, `items`, `maxItems`, `maxProperties`). Not supported: `oneOf`/`anyOf`/
   `allOf`, `pattern`/format, `$ref`, nested `required` beyond the subset.
 - Tool-plan tasks: one tool or up to 20 steps; no conditional/branching plan.
+  Step dependencies may only point at earlier steps. A step may reference the
+  output of an earlier step with a single `{"$from": ..., "path": ...}`
+  object; the whole argument value is the reference (no interpolation, no
+  arithmetic).
 - Model-task input: `prompt` (<= 32000 chars), optional `provider`, `model`,
   `max_output_tokens` (1..32000); unknown keys ignored.
-- Schema migrations are append-only (v1 Phase 1, v2 Phase 2); no
-  down-migrations.
+- Schema migrations are append-only (v1 Phase 1, v2 Phase 2, v3 Phase 3
+  Increment 1); no down-migrations. Tasks created before v3 are backfilled
+  with one attempt and `normal` priority.
 
 ## Testing scope
 
@@ -176,6 +203,23 @@ a deliberate scope boundary or a gap to close in a later phase.
 - No load/performance test, no chaos/fault-injection beyond exploding
   tools/providers, no cross-platform test (Linux/macOS CI only), no coverage
   gate.
+
+## Task orchestration limitations (Phase 3 Increment 1)
+
+- **A single in-process worker** — dispatch order is priority, then schedule,
+  then age, computed from the database; there are no leases, heartbeats or
+  multi-process workers.
+- **Retry is a blunt instrument** — a retry re-runs every unfinished step of
+  the plan. There is no per-step retry policy, no idempotency key and no
+  result cache, so a tool with side effects that succeeded in a later step of
+  a failed attempt is not repeated (it is checkpointed), but an external
+  effect started by a timed-out tool may still happen.
+- **Backoff is not jittered** and retries are released only by the worker or
+  by an explicit `POST /v1/tasks/{id}/retry`.
+- **Dependencies are static** — they cannot be changed after creation, and a
+  failed or cancelled dependency blocks the dependent task permanently.
+- **No dead-letter queue** — after `max_attempts` the task is `failed` and
+  stays in the task list.
 
 ## Operational
 

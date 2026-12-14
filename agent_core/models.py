@@ -38,6 +38,41 @@ class TaskStatus(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     TIMED_OUT = "timed_out"
+    RETRY_SCHEDULED = "retry_scheduled"
+
+
+class TaskPriority(StrEnum):
+    """Scheduling priority.  ``URGENT`` is dequeued first, ``LOW`` last."""
+
+    LOW = "low"
+    NORMAL = "normal"
+    HIGH = "high"
+    URGENT = "urgent"
+
+
+#: Sort rank for queue ordering (lower value = dequeued earlier).
+PRIORITY_RANK: dict[TaskPriority, int] = {
+    TaskPriority.URGENT: 0,
+    TaskPriority.HIGH: 1,
+    TaskPriority.NORMAL: 2,
+    TaskPriority.LOW: 3,
+}
+
+
+class StepStatus(StrEnum):
+    """Lifecycle of one persisted plan step (an orchestration checkpoint)."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    AWAITING_APPROVAL = "awaiting_approval"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+TERMINAL_STEP_STATUSES: frozenset[StepStatus] = frozenset(
+    {StepStatus.SUCCEEDED, StepStatus.FAILED, StepStatus.CANCELLED}
+)
 
 
 class ApprovalStatus(StrEnum):
@@ -172,6 +207,14 @@ class Task:
     error: dict[str, Any] | None = None
     tool_calls: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
+    # ---- Phase 3: scheduling, dependencies, timeouts, retries ----
+    priority: TaskPriority = TaskPriority.NORMAL
+    depends_on: tuple[str, ...] = ()
+    timeout_seconds: float | None = None
+    max_attempts: int = 1
+    attempt: int = 0
+    next_attempt_at: datetime | None = None
+    not_before: datetime | None = None
 
     def with_status(
         self,
@@ -181,6 +224,8 @@ class Task:
         reason: str | None = None,
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
+        clear_error: bool = False,
+        next_attempt_at: datetime | None = None,
     ) -> Task:
         started_at = self.started_at
         if status is TaskStatus.RUNNING and started_at is None:
@@ -192,6 +237,7 @@ class Task:
             TaskStatus.TIMED_OUT,
         )
         ended_at = at if terminal else self.ended_at
+        new_error = None if clear_error else (error if error is not None else self.error)
         return replace(
             self,
             status=status,
@@ -200,7 +246,8 @@ class Task:
             ended_at=ended_at,
             status_reason=reason,
             result=result if result is not None else self.result,
-            error=error if error is not None else self.error,
+            error=new_error,
+            next_attempt_at=next_attempt_at,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -222,6 +269,13 @@ class Task:
             "error": self.error,
             "tool_calls": self.tool_calls,
             "metadata": self.metadata,
+            "priority": self.priority.value,
+            "depends_on": list(self.depends_on),
+            "timeout_seconds": self.timeout_seconds,
+            "max_attempts": self.max_attempts,
+            "attempt": self.attempt,
+            "next_attempt_at": format_iso(self.next_attempt_at),
+            "not_before": format_iso(self.not_before),
         }
 
 
@@ -248,6 +302,84 @@ class TaskTransition:
             "actor": self.actor,
             "trace_id": self.trace_id,
             "occurred_at": format_iso(self.occurred_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TaskAttempt:
+    """One execution attempt of a task (``attempt`` is 1-based)."""
+
+    task_id: str
+    attempt: int
+    status: str  # running | succeeded | failed | timed_out | cancelled | interrupted
+    started_at: datetime
+    ended_at: datetime | None = None
+    reason: str | None = None
+    error: dict[str, Any] | None = None
+    result: dict[str, Any] | None = None
+    id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        from .clock import format_iso
+
+        return {
+            "id": self.id,
+            "task_id": self.task_id,
+            "attempt": self.attempt,
+            "status": self.status,
+            "reason": self.reason,
+            "error": self.error,
+            "result": self.result,
+            "started_at": format_iso(self.started_at),
+            "ended_at": format_iso(self.ended_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TaskStep:
+    """Persisted state of one plan step — the orchestration checkpoint.
+
+    A step is the unit of recovery: a resumed or retried task continues from
+    the first non-terminal step and never re-runs a ``succeeded`` one.
+    """
+
+    id: str
+    task_id: str
+    position: int
+    tool: str
+    arguments: dict[str, Any]
+    depends_on: tuple[str, ...]
+    status: StepStatus
+    updated_at: datetime
+    attempt: int = 0
+    step_id: str | None = None
+    approval_id: str | None = None
+    execution_id: str | None = None
+    output: dict[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        from .clock import format_iso
+
+        return {
+            "id": self.id,
+            "task_id": self.task_id,
+            "position": self.position,
+            "step_id": self.step_id,
+            "tool": self.tool,
+            "arguments": self.arguments,
+            "depends_on": list(self.depends_on),
+            "status": self.status.value,
+            "attempt": self.attempt,
+            "approval_id": self.approval_id,
+            "execution_id": self.execution_id,
+            "output": self.output,
+            "error": self.error,
+            "started_at": format_iso(self.started_at),
+            "ended_at": format_iso(self.ended_at),
+            "updated_at": format_iso(self.updated_at),
         }
 
 

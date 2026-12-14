@@ -126,6 +126,36 @@ bearer token can create agents, sessions and tasks; only a caller with the
   winning state (runtime). A cancellation is observed at the next step
   boundary; an already-running tool step is not interrupted (see below).
 
+### Task orchestration controls (Phase 3)
+
+- **Step references cannot smuggle calls.** A `{"$from": ...}` argument is
+  resolved from a checkpointed output of a step the plan itself declared as a
+  dependency, immediately before the permission gate. The gate, the approval
+  request and the recorded execution all see the resolved value; an approval
+  is therefore bound to what actually runs. A reference that cannot be
+  resolved fails the task (`unresolved_reference`) — it is never executed as
+  a literal.
+- **Retries cannot widen permissions.** A retry re-uses only `succeeded` step
+  checkpoints; every re-run step passes the permission/approval gate again.
+  An approval is spent by the invocation even when the tool failed, so a retry
+  of a sensitive step asks for a fresh approval. Permission denials,
+  ungranted tools, rejected approvals and invalid plans are never retried.
+- **Timeouts contain, they do not kill.** A call that outlives its deadline
+  runs on a daemon thread whose late result is discarded. Timeouts are a
+  liveness control, not a security boundary: the approval gate is.
+- **Dependencies are explicit.** A task whose `depends_on` list contains a
+  task that has not `succeeded` cannot be claimed (`409
+  dependencies_unsatisfied`). A cancelled or failed dependency blocks the
+  dependent task instead of being ignored.
+- **Recovery is an operator action.** `POST /v1/tasks/recover` and worker
+  start/stop require the operator key, and recovery requires an explicit
+  `{"confirm": true}`. Recovery only resets unfinished steps of tasks that
+  are `running`; it never touches terminal tasks or succeeded checkpoints.
+- **Single executor assumption.** Crash recovery cannot distinguish an orphan
+  from a task executing in another process. Running the worker and the API
+  against the same database with recovery enabled can interrupt a live task;
+  the documented setup is one executor per database.
+
 ### Model proposals and the security boundary (Phase 2)
 
 - **A model-generated tool call is only a proposal, never an execution.**
@@ -251,8 +281,8 @@ bearer token can create agents, sessions and tasks; only a caller with the
 - **No rate limiting** on the HTTP API (unlike dev-environment's 600 req/min).
 - **No TLS** — the server speaks plain HTTP on loopback; deploy behind a TLS
   terminator if exposed.
-- **Timed-out task state is defined but not produced** — no wall-clock task
-  timeout is enforced in Phase 1.
+- **Timeouts do not preempt tool code** — a timed-out call is abandoned (its
+  late result is discarded) but its thread continues until the tool returns.
 - **In-memory traces** — spans are bounded in memory and lost on restart.
 - **No multi-tenancy / no authz per route beyond bearer + operator key.**
 - **Model output is untrusted and not audited for content** — there is no
@@ -275,8 +305,8 @@ bearer token can create agents, sessions and tasks; only a caller with the
 - **No pricing-based cost optimization** — cost metadata (when a model
   declares it) is reported per invocation but the router does not select
   models by cost and makes no cost-optimization claim.
-- **Tools are synchronous** — no concurrency limit or queue; `execute` runs
-  the plan inline in the request thread.
+- **Tools are synchronous** — `execute` runs the plan inline in the calling
+  thread; the background worker dispatches one task at a time.
 - See [`LIMITATIONS.md`](LIMITATIONS.md) for the full list of missing
   functionality.
 

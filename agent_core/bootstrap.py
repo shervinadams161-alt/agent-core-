@@ -41,11 +41,14 @@ from .providers.registry import ProviderRegistry
 from .providers.router import FallbackPolicy, ModelRouter
 from .runtime.executor import SequentialRuntime
 from .runtime.model_executor import ModelTaskOptions, ModelTaskRunner
+from .runtime.worker import TaskWorker
 from .sessions.conversation import ConversationService
 from .sessions.service import SessionService
 from .tasks.approvals import ApprovalService
 from .tasks.proposals import ProposalService
+from .tasks.queue import TaskQueue
 from .tasks.service import TaskService
+from .tasks.steps import StepService
 from .tools.builtin import make_default_registry
 from .tools.registry import ToolRegistry
 
@@ -71,6 +74,9 @@ class Container:
     router: ModelRouter | None = None
     conversation: ConversationService | None = None
     proposals: ProposalService | None = None
+    steps: StepService | None = None
+    queue: TaskQueue | None = None
+    worker: TaskWorker | None = None
     model_context_builder: ModelContextBuilder | None = None
     model_runner: ModelTaskRunner | None = None
 
@@ -276,7 +282,17 @@ def build_container(
         default_ttl_seconds=settings.approval_ttl_seconds,
     )
     proposals = ProposalService(uow, events=events, clock=clock)
-    tasks = TaskService(uow, events=events, approvals=approvals, proposals=proposals, clock=clock)
+    steps = StepService(uow, events=events, clock=clock)
+    tasks = TaskService(
+        uow,
+        events=events,
+        approvals=approvals,
+        proposals=proposals,
+        steps=steps,
+        clock=clock,
+        retry_base_delay_seconds=settings.task_retry_base_delay_seconds,
+        retry_max_delay_seconds=settings.task_retry_max_delay_seconds,
+    )
 
     providers = provider_registry or default_provider_registry(
         settings, env=env, clock=clock, logger=log
@@ -313,6 +329,20 @@ def build_container(
         logger=log,
         clock=clock,
         model_runner=model_runner,
+        steps=steps,
+    )
+    queue = TaskQueue(tasks, clock=clock)
+    worker = TaskWorker(
+        queue=queue,
+        tasks=tasks,
+        runtime=runtime,
+        clock=clock,
+        logger=log,
+        poll_interval_seconds=settings.worker_poll_interval_seconds,
+        batch_size=settings.worker_batch_size,
+        # Embedded next to an API that can execute tasks directly, so a
+        # running task is not necessarily an orphan.
+        recover_on_start=False,
     )
     return Container(
         settings=settings,
@@ -332,6 +362,9 @@ def build_container(
         router=model_router,
         conversation=conversation,
         proposals=proposals,
+        steps=steps,
+        queue=queue,
+        worker=worker,
         model_context_builder=model_context_builder,
         model_runner=model_runner,
     )

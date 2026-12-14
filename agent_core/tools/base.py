@@ -19,6 +19,11 @@ class ToolSpec:
 
     ``sensitive`` tools always require an explicit operator approval before
     execution, on top of the agent permission grant.
+
+    ``timeout_seconds`` bounds one invocation.  ``None`` means "no tool-level
+    limit"; the registry default and the remaining task deadline still apply.
+    A timed-out call is *contained* (its result is discarded), not preempted —
+    see :meth:`agent_core.tools.registry.ToolRegistry.execute`.
     """
 
     name: str
@@ -28,6 +33,7 @@ class ToolSpec:
     sensitive: bool = False
     version: str = "1.0"
     tags: tuple[str, ...] = ()
+    timeout_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -38,6 +44,7 @@ class ToolSpec:
             "sensitive": self.sensitive,
             "version": self.version,
             "tags": list(self.tags),
+            "timeout_seconds": self.timeout_seconds,
         }
 
 

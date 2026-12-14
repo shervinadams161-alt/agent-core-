@@ -55,3 +55,11 @@ def model_invocation_id() -> str:
 
 def proposal_id() -> str:
     return new_id("prp")
+
+
+def step_id() -> str:
+    return new_id("stp")
+
+
+def memory_id() -> str:
+    return new_id("mem")

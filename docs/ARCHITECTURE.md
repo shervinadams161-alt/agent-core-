@@ -4,7 +4,9 @@
 > architecture that this branch builds on. The management-core audit
 > (`docs/MANAGEMENT_CORE_AUDIT.md`) and the Phase 3 roadmap
 > (`docs/MANAGEMENT_CORE_ROADMAP.md`) record what is being added on top of it;
-> the sections below are updated as each increment lands.
+> the sections below are updated as each increment lands. Increment 1 (task
+> orchestration core) has landed — see
+> [Phase 3 layer](#phase-3-layer-task-orchestration-increment-1).
 
 SELF Agent Core is a layered, dependency-injected runtime. Every boundary is
 a typed Protocol so implementations can be replaced (and tests can inject
@@ -94,19 +96,80 @@ Persistence additions (migration v2 `model_router_and_providers`): `messages`
 (model-generated tool calls awaiting the permission/approval gate), plus
 `system_prompt` / `preferred_provider` / `preferred_model` columns on `agents`.
 
+### Phase 3 layer: task orchestration (Increment 1)
+
+```
+                    ┌────────────────────────────────────────────────┐
+                    │  runtime/worker.py — TaskWorker                 │
+                    │  loop: release due retries → execute runnable   │
+                    │  (TaskQueue order) → sleep                      │
+                    └───────────────┬────────────────────────────────┘
+                                    │
+            ┌───────────────────────▼────────────────────────┐
+            │ tasks/queue.py — TaskQueue                      │
+            │ runnable / blocked / due_retries / stats        │
+            │ (priority → schedule → age; no in-memory state) │
+            └───────────────────────┬────────────────────────┘
+                                    │
+┌───────────────────────────────────▼─────────────────────────────────────┐
+│ tasks/service.py — TaskService                                          │
+│ create (scheduling metadata) · transition (CAS + history, atomic)       │
+│ claim_for_execution (dependencies + schedule + atomic claim)             │
+│ begin_attempt / finish_attempt · schedule_retry / release_retry / retry │
+│ recover_interrupted_tasks                                               │
+├───────────────────────────────────┬─────────────────────────────────────┤
+│ tasks/steps.py — StepService      │ tasks/plan.py                       │
+│ task_steps checkpoints (CAS)      │ step id / depends_on / $from refs   │
+│ next_ready · outputs · reset      │ resolve_arguments (before the gate) │
+└───────────────────────────────────┴─────────────────────────────────────┘
+```
+
+- **Scheduling metadata** on `Task`: `priority`, `depends_on`, `not_before`,
+  `timeout_seconds`, `max_attempts`, `attempt`, `next_attempt_at`.
+- **Task state machine** gains `retry_scheduled` (non-terminal):
+  `running → retry_scheduled → queued` (when the backoff is due or an operator
+  forces it) and `retry_scheduled → cancelled`. `timed_out` is now produced.
+- **Step checkpoints** (`task_steps`): one row per plan step with `status`,
+  `attempt`, `approval_id`, `execution_id`, `output`, `error` and timing. The
+  executor asks `StepService.next_ready` for the first non-terminal step whose
+  dependencies all succeeded, resolves `$from` references against checkpointed
+  outputs, then runs the unchanged permission/approval gate on the **resolved**
+  arguments. Resume and retry never re-run a `succeeded` step.
+- **Attempts** (`task_attempts`): one row per execution attempt
+  (`running`, `waiting_approval` is implicit while parked, `succeeded`,
+  `failed`, `timed_out`, `cancelled`, `interrupted`). The counter and the row
+  commit in one transaction.
+- **Timeouts**: `timeout_seconds` bounds the active execution time of one
+  attempt (approval waits do not count). The deadline is checked before every
+  step and bounds every tool call; `ToolSpec.timeout_seconds` and a registry
+  default can be tighter. A call that outlives its deadline runs on a daemon
+  thread whose late result is discarded.
+- **Queue and worker**: `TaskQueue` is a read view over persisted rows (the
+  database is the queue). `TaskWorker` is an in-process loop
+  (`python -m agent_core worker`); claiming stays an atomic compare-and-set, so
+  a task is never executed twice.
+- **Crash recovery**: a task left `running` by a terminated executor is
+  recovered by the dedicated worker on start (attempt closed as `interrupted`,
+  unfinished steps reset, agent released, then retry or failure). The worker
+  embedded next to the API does not auto-recover, because an API call may be
+  executing a task; `POST /v1/tasks/recover` is an explicit operator action.
+
+Persistence additions (migration v3 `task_scheduling_and_orchestration`): the
+task columns above, `task_attempts` and `task_steps`.
+
 ### Responsibility of each module
 
 | Module | Responsibility | Does **not** do |
 |---|---|---|
 | `agents/` | Register agents, fetch config, transition lifecycle, operator-only tool grants | Execute tasks |
 | `sessions/` | Session lifecycle bound to one agent; `ConversationService` for the persisted transcript (ordered, deduplicated, no system role) | Own tasks; call models |
-| `tasks/` | Task creation (input plan validation), lifecycle transitions, append-only transition log, history, approval lifecycle | Run tools |
+| `tasks/` | Task creation (input plan validation, scheduling metadata), lifecycle transitions, append-only transition log, history, approval lifecycle, attempts and retries, step checkpoints (`steps.py`), queue view (`queue.py`) | Run tools |
 | `context/` | Build a read-only `ExecutionContext` (identity, grants, schemas, budget) | Store state, call models |
-| `tools/` | Tool contract (`Spec`, `Result`, `ToolError`), registry, JSON-schema-subset validation, safe built-ins | Decide permissions |
+| `tools/` | Tool contract (`Spec`, `Result`, `ToolError`), registry, JSON-schema-subset validation, bounded execution (timeouts), safe built-ins | Decide permissions |
 | `permissions/` | Pure default-deny decision: grant required, approval required for sensitive tools | Persist approvals (that is `tasks/approvals.py`) |
 | `events/` | Typed event contracts, persisted append-only event log, subscriber fan-out | Business decisions |
 | `persistence/` | SQLite handle, ordered idempotent migrations, repository interfaces and implementations | Business rules |
-| `runtime/` | Execute a queued task: tool plans via `SequentialRuntime`; model tasks via `ModelTaskRunner` (context → route → call → normalize → persist → gate proposals) | Define provider protocols; store credentials |
+| `runtime/` | Execute a queued task: tool plans via `SequentialRuntime` (step checkpoints, attempts, deadlines); model tasks via `ModelTaskRunner` (context → route → call → normalize → persist → gate proposals); background dispatch via `TaskWorker` | Define provider protocols; store credentials |
 | `providers/` | `ModelProvider` protocol, request/response models, `MockProvider`, `AnthropicProvider`, `GeminiProvider` (Google AI Studio; both stdlib HTTP + SSE), `ProviderRegistry` with health, `ModelRouter` (deterministic selection, capabilities, explicit fallback, bounded retries), retry policy, HTTP transport abstraction | Contain agent/task business rules; decide permissions |
 | `context/` | Phase 1 structural `ExecutionContext` + Phase 2 `ModelContextBuilder` (token budget, truncation strategies, secret redaction) | Persist state; call providers |
 | `tasks/proposals.py` | Persist model tool-call proposals, ordered per task, CAS status transitions, cancellation | Execute proposals |
@@ -119,9 +182,9 @@ Persistence additions (migration v2 `model_router_and_providers`): `messages`
 `agent_core/bootstrap.py` is the only place that constructs objects. It
 builds a `Container` holding: `settings`, `db`, `uow`, `registry`, `events`,
 `tracer`, `logger`, `agents`, `sessions`, `approvals`, `tasks`, `runtime`,
-`clock`, and in Phase 2 `providers`, `router`, `conversation`, `proposals`,
-`model_context_builder`, `model_runner`. Services accept their collaborators as
-constructor arguments:
+`clock`, in Phase 2 `providers`, `router`, `conversation`, `proposals`,
+`model_context_builder`, `model_runner`, and in Phase 3 `steps`, `queue`,
+`worker`. Services accept their collaborators as constructor arguments:
 
 - repositories are Protocols (`AgentRepository`, `TaskRepository`, …) so the
   storage engine can be replaced;
@@ -170,6 +233,17 @@ constructor arguments:
      updates in `tasks/approvals.py` (see [`LIFECYCLE.md`](LIFECYCLE.md#approvals));
    - wraps everything in `try/except` to fail the task with
      `runtime_error` instead of leaving it stuck in `running`.
+   - **Phase 3 additions**: the claim checks task dependencies and the
+     `not_before` schedule, then opens an attempt (`begin_attempt`); the plan
+     is materialised into `task_steps` checkpoints and each iteration picks
+     `StepService.next_ready`; `$from` argument references are resolved from
+     checkpointed outputs before the gate; a deadline is checked before every
+     step and bounds every tool call; finalization closes the attempt and,
+     for a retryable failure with attempts left, resets unfinished steps and
+     parks the task as `retry_scheduled` instead of failing it.
+   - The background worker (`TaskWorker.run_once`) runs the same
+     `runtime.execute` for every runnable task in queue order, after releasing
+     retries whose backoff is due.
 5. **Model task flow** (Phase 2): `ModelTaskRunner.run_task`:
    - loads agent + session, appends the user prompt to the transcript exactly
      once (`dedupe_key = task:<id>:prompt`);
@@ -215,8 +289,9 @@ SQLite (WAL mode, foreign keys ON, one connection guarded by a lock,
 `persistence/migrations.py` and a `schema_migrations` table.
 
 Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
-`tool_executions`, `events`, `schema_migrations`, and Phase 2 tables
-`messages`, `model_invocations`, `tool_proposals`.
+`tool_executions`, `events`, `schema_migrations`, Phase 2 tables
+`messages`, `model_invocations`, `tool_proposals`, and Phase 3 tables
+`task_attempts`, `task_steps`.
 
 - `task_transitions` is an append-only history of every state change. Status
   writes are compare-and-set (`WHERE id = ? AND status = ?`), as are approval
@@ -235,6 +310,16 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
 - `tool_proposals`: ordered per task (`position`), `status` in
   `{pending, awaiting_approval, executed, rejected, denied, cancelled}`, CAS
   writes via `from_status`; terminal rows can never transition again.
+- `task_attempts`: one row per execution attempt, unique on
+  `(task_id, attempt)`; the row is opened with the counter increment in one
+  transaction and closed exactly once (`WHERE status = 'running'`).
+- `task_steps`: one row per plan step, unique on `(task_id, position)`; every
+  write is a compare-and-set on the status the caller read. The row keeps the
+  unresolved argument template, while the `tool_executions` row keeps the
+  resolved arguments that were actually gated and executed.
+- `tasks` gains `priority`, `depends_on` (JSON array), `timeout_seconds`,
+  `max_attempts`, `attempt`, `next_attempt_at`, `not_before` (migration v3;
+  legacy rows backfill to `normal` / `[]` / `1` / `0`).
 
 ## Extensibility points
 
@@ -257,5 +342,6 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   implementation, configured with explicit grants and sensitivity flags — it
   is **not** built in this repository. Only safe mock tools exist today.
 - **Storage**: implement the repository Protocols for another database.
-- **Multi-agent orchestration**: not in this repository yet; the agent/task/
-  session model is the substrate it will build on.
+- **Multi-agent coordination**: task `depends_on` may cross agents, so one
+  agent's task can wait for another agent's task to succeed. Delegation,
+  agent-to-agent messaging and shared planning are still not implemented.

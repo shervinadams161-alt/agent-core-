@@ -16,7 +16,7 @@ Guiding rules for every increment:
 * no placeholder implementations — a feature is either implemented and tested
   or not claimed.
 
-## Increment 1 — Task orchestration core (`in progress`)
+## Increment 1 — Task orchestration core (`done` — 2026-12-14)
 
 Closes B and F from the audit.
 
@@ -42,6 +42,62 @@ from their plan and recorded executions.
 Tests: plan validation (ids, dependencies, references), dependency gating,
 priority ordering, scheduling, timeout, retry and backoff, checkpoint resume,
 crash recovery, queue claim under concurrency, multi-agent dependency chain.
+
+### Delivered (what the code actually does)
+
+* `TaskPriority`, `not_before`, task `depends_on`, `timeout_seconds`,
+  `max_attempts`, `attempt` and `next_attempt_at` on `Task`; migration v3
+  `task_scheduling_and_orchestration` adds the columns, `task_attempts` and
+  `task_steps`, and backfills legacy rows (`normal`, no dependencies, one
+  attempt).
+* `tasks/plan.py`: step `id` / `depends_on` (earlier steps only, so the plan
+  is acyclic by construction) and `{"$from": "<step id>", "path": "a.b[0]"}`
+  argument references. References are resolved from checkpointed outputs
+  immediately before the permission/approval gate, so the gate and the
+  approval always see the resolved arguments.
+* `tasks/steps.py` (`StepService`): one checkpoint row per plan step with
+  compare-and-set writes. Resume and retry continue from persisted state; a
+  `succeeded` step is never re-run. Tasks created before checkpoints existed
+  are backfilled from `tool_calls` and their recorded executions.
+* `tasks/service.py`: attempts (counter + history row commit together),
+  `retry_scheduled` with exponential backoff (base and cap configurable),
+  `release_retry` / operator `retry`, dependency and schedule checks on claim,
+  and `recover_interrupted_tasks`.
+* Retryable failures: `task_timeout`, `tool_timeout`, `internal_tool_error`,
+  `runtime_error`, `interrupted`, `provider_rate_limited`, `provider_timeout`,
+  `provider_unavailable`, plus any tool error that declares
+  `details.retryable = true`. Everything else stays terminal. An attempt that
+  invoked a sensitive tool spends its approval even when the tool failed, so a
+  retry must be approved again.
+* Timeouts: a task deadline bounds each tool call (and is checked before every
+  step); a tool may declare its own `ToolSpec.timeout_seconds`; the registry
+  also accepts a default. A call that outlives its deadline runs on a daemon
+  thread whose late result is discarded — containment, not preemption.
+* `tasks/queue.py` (`TaskQueue`): dispatch order (priority, schedule, age),
+  runnable / blocked / due-retry queries and statistics over persisted rows.
+* `runtime/worker.py` (`TaskWorker`): in-process loop; `python -m agent_core
+  worker [--once] [--no-recover]`; the API can start/stop an embedded worker
+  (operator key) or enable it with `AGENT_CORE_WORKER_ENABLED`.
+* `ExecutionReport` and task history expose `attempt`, `steps` and
+  `next_attempt_at`; new endpoints `GET /v1/tasks/{id}/steps`,
+  `GET /v1/tasks/{id}/attempts`, `POST /v1/tasks/{id}/retry`,
+  `POST /v1/tasks/recover` (operator, explicit confirmation), `GET /v1/queue`,
+  `GET /v1/worker`, `POST /v1/worker/{start|stop}` (operator).
+* Also fixed from the audit: duplicated `TERMINAL_TASK_STATUSES`,
+  non-atomic task/transition/attempt writes (re-entrant transactions), agent
+  status writes are now compare-and-set, tool-execution history is ordered by
+  insertion when timestamps tie.
+
+Deviations from the design above, recorded as limitations:
+
+* crash recovery assumes a **single** executor: the dedicated CLI worker
+  recovers on start; the worker embedded next to the API does not, because an
+  API call may be executing a task at that moment. Multi-process workers need
+  a lease/heartbeat (not implemented).
+* a terminal task cannot be re-run; "retry" only releases a
+  `retry_scheduled` task.
+* the worker executes one task at a time; per-agent serialization and
+  concurrent multi-agent execution are Increment 5.
 
 ## Increment 2 — Memory core and session expiry (`planned`)
 

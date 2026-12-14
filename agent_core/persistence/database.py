@@ -39,6 +39,7 @@ class SqliteDatabase:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._depth = 0
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -64,9 +65,23 @@ class SqliteDatabase:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Run a block inside BEGIN IMMEDIATE ... COMMIT, rolling back on error."""
+        """Run a block inside BEGIN IMMEDIATE ... COMMIT, rolling back on error.
+
+        Re-entrant: a nested ``with`` joins the outer transaction (it does not
+        open a savepoint), so a failure anywhere inside rolls the whole unit of
+        work back.  The connection lock is held for the duration, which keeps
+        other threads from writing in the middle of the unit of work.
+        """
         with self._lock:
+            if self._depth > 0:
+                self._depth += 1
+                try:
+                    yield self._conn
+                finally:
+                    self._depth -= 1
+                return
             self._conn.execute("BEGIN IMMEDIATE")
+            self._depth = 1
             try:
                 yield self._conn
             except BaseException:
@@ -74,6 +89,8 @@ class SqliteDatabase:
                 raise
             else:
                 self._conn.execute("COMMIT")
+            finally:
+                self._depth = 0
 
     def close(self) -> None:
         with self._lock:

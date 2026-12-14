@@ -1,36 +1,64 @@
-"""Task creation and lifecycle transitions.
+"""Task creation, scheduling metadata and lifecycle transitions.
 
 Every state change goes through :meth:`TaskService.transition`, which:
 
 1. validates the transition against the task state machine,
-2. persists the task,
+2. persists the task with a compare-and-set on the status it validated against,
 3. appends an immutable ``task_transitions`` row,
 4. emits an internal event.
 
 Execution-time transitions (queue, claim) use atomic conditional updates so
 two concurrent workers cannot both execute the same task.
+
+Phase 3 adds the scheduling and reliability metadata a queue needs: priority,
+task dependencies, a ``not_before`` schedule, a per-attempt timeout, a bounded
+retry policy with attempt history, and recovery of executions interrupted by
+a terminated process.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..clock import Clock, SystemClock, format_iso
-from ..errors import ConflictError, DuplicateExecutionError, NotFoundError, ValidationError
+from ..errors import (
+    ConflictError,
+    DependenciesUnsatisfiedError,
+    DuplicateExecutionError,
+    NotFoundError,
+    TaskNotRunnableError,
+    ValidationError,
+)
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..ids import task_id as new_task_id
+from ..lifecycle.machines import TERMINAL_TASK_STATES as TERMINAL_TASK_STATUSES
 from ..lifecycle.machines import task_machine
-from ..models import AgentStatus, SessionStatus, Task, TaskStatus, TaskTransition
+from ..models import (
+    AgentStatus,
+    SessionStatus,
+    Task,
+    TaskAttempt,
+    TaskPriority,
+    TaskStatus,
+    TaskTransition,
+)
 from ..persistence.repositories import UnitOfWork
 from .approvals import ApprovalService
 from .plan import validate_task_input
+from .proposals import ProposalService
+from .steps import StepService
 
-TERMINAL_TASK_STATUSES = frozenset(
-    {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.TIMED_OUT}
-)
+MAX_TASK_TIMEOUT_SECONDS = 86_400.0
+MAX_TASK_ATTEMPTS = 10
+MAX_TASK_DEPENDENCIES = 50
+DEFAULT_RETRY_BASE_DELAY_SECONDS = 1.0
+DEFAULT_RETRY_MAX_DELAY_SECONDS = 300.0
 _TransitionList = list[TaskTransition]
+_TaskList = list[Task]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +69,8 @@ class TaskHistory:
     approvals: list[dict[str, Any]] = field(default_factory=list)
     model_invocations: list[dict[str, Any]] = field(default_factory=list)
     proposals: list[dict[str, Any]] = field(default_factory=list)
+    attempts: list[dict[str, Any]] = field(default_factory=list)
+    steps: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -50,6 +80,8 @@ class TaskHistory:
             "approvals": self.approvals,
             "model_invocations": self.model_invocations,
             "proposals": self.proposals,
+            "attempts": self.attempts,
+            "steps": self.steps,
         }
 
 
@@ -60,14 +92,94 @@ class TaskService:
         *,
         events: EventBus,
         approvals: ApprovalService,
-        proposals: Any | None = None,
+        proposals: ProposalService | None = None,
+        steps: StepService | None = None,
         clock: Clock | None = None,
+        retry_base_delay_seconds: float = DEFAULT_RETRY_BASE_DELAY_SECONDS,
+        retry_max_delay_seconds: float = DEFAULT_RETRY_MAX_DELAY_SECONDS,
     ) -> None:
         self._uow = uow
         self._events = events
         self._approvals = approvals
         self._proposals = proposals
+        self._steps = steps
         self._clock = clock or SystemClock()
+        self._retry_base_delay = max(0.0, float(retry_base_delay_seconds))
+        self._retry_max_delay = max(self._retry_base_delay, float(retry_max_delay_seconds))
+
+    # -- validation helpers -------------------------------------------------
+    @staticmethod
+    def _parse_priority(raw: Any) -> TaskPriority:
+        if isinstance(raw, TaskPriority):
+            return raw
+        try:
+            return TaskPriority(str(raw))
+        except ValueError as exc:
+            raise ValidationError(
+                f"unknown task priority: {raw!r}",
+                details={"field": "priority", "allowed": [p.value for p in TaskPriority]},
+            ) from exc
+
+    def _parse_depends_on(self, raw: Sequence[str] | None) -> tuple[str, ...]:
+        if raw is None:
+            return ()
+        if (
+            isinstance(raw, str)
+            or not isinstance(raw, Sequence)
+            or not all(isinstance(item, str) and item for item in raw)
+        ):
+            raise ValidationError(
+                "depends_on must be an array of task ids", details={"field": "depends_on"}
+            )
+        ordered: list[str] = []
+        for dependency in raw:
+            if dependency not in ordered:
+                ordered.append(dependency)
+        if len(ordered) > MAX_TASK_DEPENDENCIES:
+            raise ValidationError(
+                f"depends_on supports at most {MAX_TASK_DEPENDENCIES} tasks",
+                details={"field": "depends_on", "max": MAX_TASK_DEPENDENCIES},
+            )
+        unknown = [dep for dep in ordered if self._uow.tasks.get(dep) is None]
+        if unknown:
+            raise ValidationError(
+                f"depends_on references unknown task(s): {unknown}",
+                details={"field": "depends_on", "unknown": unknown},
+            )
+        return tuple(ordered)
+
+    @staticmethod
+    def _parse_timeout(raw: Any) -> float | None:
+        if raw is None:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, int | float):
+            raise ValidationError(
+                "timeout_seconds must be a number", details={"field": "timeout_seconds"}
+            )
+        value = float(raw)
+        if not 0 < value <= MAX_TASK_TIMEOUT_SECONDS:
+            raise ValidationError(
+                f"timeout_seconds must be in (0, {MAX_TASK_TIMEOUT_SECONDS:.0f}]",
+                details={"field": "timeout_seconds"},
+            )
+        return value
+
+    @staticmethod
+    def _parse_max_attempts(raw: Any) -> int:
+        if isinstance(raw, bool) or not isinstance(raw, int) or not (1 <= raw <= MAX_TASK_ATTEMPTS):
+            raise ValidationError(
+                f"max_attempts must be an integer between 1 and {MAX_TASK_ATTEMPTS}",
+                details={"field": "max_attempts"},
+            )
+        return raw
+
+    @staticmethod
+    def _parse_not_before(raw: Any) -> datetime | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, datetime):
+            raise ValidationError("not_before must be a timestamp", details={"field": "not_before"})
+        return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
 
     # -- creation -----------------------------------------------------------
     def create(
@@ -79,6 +191,11 @@ class TaskService:
         input: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         trace_id: str | None = None,
+        priority: TaskPriority | str = TaskPriority.NORMAL,
+        depends_on: Sequence[str] | None = None,
+        timeout_seconds: float | None = None,
+        max_attempts: int = 1,
+        not_before: datetime | None = None,
     ) -> Task:
         agent = self._uow.agents.get(agent_id)
         if agent is None:
@@ -112,6 +229,11 @@ class TaskService:
         # Validate the plan/model-task contract at creation time so a malformed
         # task is never persisted (tool plans and model tasks alike).
         validate_task_input(input)
+        parsed_priority = self._parse_priority(priority)
+        parsed_depends_on = self._parse_depends_on(depends_on)
+        parsed_timeout = self._parse_timeout(timeout_seconds)
+        parsed_max_attempts = self._parse_max_attempts(max_attempts)
+        parsed_not_before = self._parse_not_before(not_before)
         now = self._clock.now()
         task = Task(
             id=new_task_id(),
@@ -123,26 +245,38 @@ class TaskService:
             metadata=dict(metadata or {}),
             created_at=now,
             updated_at=now,
+            priority=parsed_priority,
+            depends_on=parsed_depends_on,
+            timeout_seconds=parsed_timeout,
+            max_attempts=parsed_max_attempts,
+            not_before=parsed_not_before,
         )
-        self._uow.tasks.add(task)
-        self._uow.tasks.add_transition(
-            TaskTransition(
-                id=None,
-                task_id=task.id,
-                from_status=None,
-                to_status=TaskStatus.CREATED,
-                reason="created",
-                actor="operator",
-                trace_id=trace_id,
-                occurred_at=now,
+        with self._uow.transaction():
+            self._uow.tasks.add(task)
+            self._uow.tasks.add_transition(
+                TaskTransition(
+                    id=None,
+                    task_id=task.id,
+                    from_status=None,
+                    to_status=TaskStatus.CREATED,
+                    reason="created",
+                    actor="operator",
+                    trace_id=trace_id,
+                    occurred_at=now,
+                )
             )
-        )
         self._events.emit(
             Event(
                 event_type=EventType.TASK_CREATED,
                 aggregate_type="task",
                 aggregate_id=task.id,
-                payload={"agent_id": agent_id, "session_id": session_id, "title": title},
+                payload={
+                    "agent_id": agent_id,
+                    "session_id": session_id,
+                    "title": title,
+                    "priority": parsed_priority.value,
+                    "depends_on": list(parsed_depends_on),
+                },
                 trace_id=trace_id,
                 occurred_at=now,
             )
@@ -160,37 +294,50 @@ class TaskService:
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
         trace_id: str | None = None,
+        clear_error: bool = False,
+        next_attempt_at: datetime | None = None,
     ) -> Task:
         task = self.get(task_id)
         task_machine().require(task.status, target)
         now = self._clock.now()
-        updated = task.with_status(target, at=now, reason=reason, result=result, error=error)
+        updated = task.with_status(
+            target,
+            at=now,
+            reason=reason,
+            result=result,
+            error=error,
+            clear_error=clear_error,
+            next_attempt_at=next_attempt_at,
+        )
         # Atomic compare-and-set on the status we validated against.  If a
         # concurrent actor (for example a cancel) changed the task first, this
         # write must not clobber it: surface a structured conflict instead.
-        if not self._uow.tasks.transition(updated, expected_status=task.status):
-            current = self.get(task_id)
-            raise ConflictError(
-                f"task {task_id} changed concurrently "
-                f"(expected {task.status.value}, found {current.status.value})",
-                details={
-                    "task_id": task_id,
-                    "expected_status": task.status.value,
-                    "current_status": current.status.value,
-                },
+        # The state change and its history row commit together: a task is
+        # never in a new status without the transition that explains it.
+        with self._uow.transaction():
+            if not self._uow.tasks.transition(updated, expected_status=task.status):
+                current = self.get(task_id)
+                raise ConflictError(
+                    f"task {task_id} changed concurrently "
+                    f"(expected {task.status.value}, found {current.status.value})",
+                    details={
+                        "task_id": task_id,
+                        "expected_status": task.status.value,
+                        "current_status": current.status.value,
+                    },
+                )
+            self._uow.tasks.add_transition(
+                TaskTransition(
+                    id=None,
+                    task_id=updated.id,
+                    from_status=task.status,
+                    to_status=target,
+                    reason=reason,
+                    actor=actor,
+                    trace_id=trace_id,
+                    occurred_at=now,
+                )
             )
-        self._uow.tasks.add_transition(
-            TaskTransition(
-                id=None,
-                task_id=updated.id,
-                from_status=task.status,
-                to_status=target,
-                reason=reason,
-                actor=actor,
-                trace_id=trace_id,
-                occurred_at=now,
-            )
-        )
         self._events.emit(
             Event(
                 event_type=EventType.TASK_STATUS_CHANGED,
@@ -213,9 +360,42 @@ class TaskService:
             task_id, TaskStatus.QUEUED, reason="enqueued", actor="operator", trace_id=trace_id
         )
 
+    # -- scheduling / dependencies -------------------------------------------
+    def dependencies(self, task: Task) -> list[dict[str, Any]]:
+        """Current state of every task this task depends on."""
+        state: list[dict[str, Any]] = []
+        for dependency in task.depends_on:
+            upstream = self._uow.tasks.get(dependency)
+            state.append(
+                {
+                    "task_id": dependency,
+                    "status": upstream.status.value if upstream is not None else "missing",
+                }
+            )
+        return state
+
+    def unmet_dependencies(self, task: Task) -> list[dict[str, Any]]:
+        return [d for d in self.dependencies(task) if d["status"] != TaskStatus.SUCCEEDED.value]
+
+    def assert_runnable(self, task: Task, *, now: datetime | None = None) -> None:
+        """Refuse execution when a dependency is unmet or the schedule is in the future."""
+        unmet = self.unmet_dependencies(task)
+        if unmet:
+            raise DependenciesUnsatisfiedError(
+                f"task {task.id} depends on task(s) that have not succeeded",
+                details={"task_id": task.id, "unmet": unmet},
+            )
+        moment = now or self._clock.now()
+        if task.not_before is not None and task.not_before > moment:
+            raise TaskNotRunnableError(
+                f"task {task.id} is scheduled for {format_iso(task.not_before)}",
+                details={"task_id": task.id, "not_before": format_iso(task.not_before)},
+            )
+
     def claim_for_execution(self, task_id: str, *, trace_id: str | None = None) -> Task:
         """Atomically claim a QUEUED task for this worker. Prevents duplicate execution."""
         task = self.get(task_id)
+        self.assert_runnable(task)
         now = self._clock.now()
         won = self._uow.tasks.claim(
             task_id,
@@ -303,6 +483,225 @@ class TaskService:
         )
         return self.get(task_id)
 
+    # -- attempts / retries ----------------------------------------------------
+    def retry_delay_seconds(self, attempt: int) -> float:
+        """Exponential backoff for the retry that follows ``attempt``."""
+        exponent = max(0, attempt - 1)
+        return float(min(self._retry_max_delay, self._retry_base_delay * (2**exponent)))
+
+    def begin_attempt(self, task_id: str, *, trace_id: str | None = None) -> TaskAttempt:
+        """Open a new execution attempt (atomic counter increment + history row)."""
+        task = self.get(task_id)
+        now = self._clock.now()
+        # The counter and its history row commit together: a rolled-back
+        # attempt can never leave the task's attempt count ahead of its rows.
+        with self._uow.transaction():
+            number = self._uow.tasks.begin_attempt(task.id, now=format_iso(now))
+            attempt = self._uow.attempts.add(
+                TaskAttempt(task_id=task.id, attempt=number, status="running", started_at=now)
+            )
+        self._events.emit(
+            Event(
+                event_type=EventType.TASK_ATTEMPT_STARTED,
+                aggregate_type="task",
+                aggregate_id=task.id,
+                payload={"attempt": number, "max_attempts": task.max_attempts},
+                trace_id=trace_id,
+                occurred_at=now,
+            )
+        )
+        return attempt
+
+    def finish_attempt(
+        self,
+        task_id: str,
+        *,
+        status: str,
+        reason: str | None = None,
+        error: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        trace_id: str | None = None,
+    ) -> TaskAttempt | None:
+        """Close the open attempt, if any.  Returns the closed attempt or ``None``."""
+        latest = self._uow.attempts.latest(task_id)
+        if latest is None or latest.status != "running":
+            return None
+        now = self._clock.now()
+        won = self._uow.attempts.finish(
+            task_id,
+            latest.attempt,
+            status=status,
+            ended_at=format_iso(now),
+            reason=reason,
+            error=error,
+            result=result,
+        )
+        if not won:
+            return None
+        self._events.emit(
+            Event(
+                event_type=EventType.TASK_ATTEMPT_FINISHED,
+                aggregate_type="task",
+                aggregate_id=task_id,
+                payload={"attempt": latest.attempt, "status": status, "reason": reason},
+                trace_id=trace_id,
+                occurred_at=now,
+            )
+        )
+        return self._uow.attempts.latest(task_id)
+
+    def attempts(self, task_id: str) -> list[TaskAttempt]:
+        self.get(task_id)
+        return self._uow.attempts.list(task_id)
+
+    def current_attempt(self, task_id: str) -> TaskAttempt | None:
+        return self._uow.attempts.latest(task_id)
+
+    def schedule_retry(
+        self,
+        task_id: str,
+        *,
+        error: dict[str, Any],
+        reason: str,
+        delay_seconds: float,
+        trace_id: str | None = None,
+    ) -> Task:
+        """Park a RUNNING task for a later retry instead of failing it terminally."""
+        task = self.get(task_id)
+        if task.status is not TaskStatus.RUNNING:
+            raise ConflictError(
+                f"task {task_id} cannot schedule a retry from status {task.status.value}",
+                details={"task_id": task_id, "status": task.status.value},
+            )
+        if task.attempt < 1 or task.attempt >= task.max_attempts:
+            raise ConflictError(
+                f"task {task_id} has no attempts remaining",
+                details={"task_id": task_id, "attempt": task.attempt, "max": task.max_attempts},
+            )
+        now = self._clock.now()
+        due = now + timedelta(seconds=max(0.0, delay_seconds))
+        updated = self.transition(
+            task_id,
+            TaskStatus.RETRY_SCHEDULED,
+            reason=reason,
+            actor="runtime",
+            error=error,
+            next_attempt_at=due,
+            trace_id=trace_id,
+        )
+        self._events.emit(
+            Event(
+                event_type=EventType.TASK_RETRY_SCHEDULED,
+                aggregate_type="task",
+                aggregate_id=task_id,
+                payload={
+                    "attempt": task.attempt,
+                    "max_attempts": task.max_attempts,
+                    "delay_seconds": max(0.0, delay_seconds),
+                    "next_attempt_at": format_iso(due),
+                    "error_code": error.get("code"),
+                },
+                trace_id=trace_id,
+                occurred_at=now,
+            )
+        )
+        return updated
+
+    def release_retry(
+        self,
+        task_id: str,
+        *,
+        force: bool = False,
+        actor: str = "system",
+        trace_id: str | None = None,
+    ) -> Task:
+        """Move a RETRY_SCHEDULED task back to QUEUED once its backoff is due."""
+        task = self.get(task_id)
+        if task.status is not TaskStatus.RETRY_SCHEDULED:
+            raise ConflictError(
+                f"task {task_id} is not waiting for a retry (status={task.status.value})",
+                details={"task_id": task_id, "status": task.status.value},
+            )
+        now = self._clock.now()
+        if not force and task.next_attempt_at is not None and task.next_attempt_at > now:
+            raise TaskNotRunnableError(
+                f"task {task_id} is not due for retry until {format_iso(task.next_attempt_at)}",
+                details={
+                    "task_id": task_id,
+                    "next_attempt_at": format_iso(task.next_attempt_at),
+                },
+            )
+        return self.transition(
+            task_id,
+            TaskStatus.QUEUED,
+            reason="retry released" if not force else "retry forced",
+            actor=actor,
+            trace_id=trace_id,
+        )
+
+    def retry(self, task_id: str, *, actor: str = "operator", trace_id: str | None = None) -> Task:
+        """Operator action: retry a scheduled retry immediately."""
+        return self.release_retry(task_id, force=True, actor=actor, trace_id=trace_id)
+
+    def recover_interrupted_tasks(self, *, trace_id: str | None = None) -> list[Task]:
+        """Recover tasks left RUNNING by a terminated executor.
+
+        Only safe to call when no other executor is running against the same
+        database (single-process runtime): a RUNNING task is by definition an
+        orphan.  The open attempt is closed as ``interrupted``, unfinished
+        steps return to ``pending`` (succeeded checkpoints are kept) and the
+        task is either scheduled for retry or failed, depending on its policy.
+        """
+        recovered: list[Task] = []
+        for task in self._uow.tasks.list(status=TaskStatus.RUNNING):
+            now = self._clock.now()
+            error = {
+                "code": "interrupted",
+                "message": "execution was interrupted before completion",
+            }
+            self.finish_attempt(
+                task.id, status="interrupted", reason="recovered after interruption", error=error
+            )
+            if self._steps is not None:
+                self._steps.reset_for_retry(task.id, include_running=True, trace_id=trace_id)
+            if 1 <= task.attempt < task.max_attempts:
+                updated = self.transition(
+                    task.id,
+                    TaskStatus.RETRY_SCHEDULED,
+                    reason="interrupted execution recovered; retry scheduled",
+                    actor="system",
+                    error=error,
+                    next_attempt_at=now + timedelta(seconds=self.retry_delay_seconds(task.attempt)),
+                    trace_id=trace_id,
+                )
+            else:
+                updated = self.transition(
+                    task.id,
+                    TaskStatus.FAILED,
+                    reason="interrupted execution recovered",
+                    actor="system",
+                    error=error,
+                    trace_id=trace_id,
+                )
+            agent = self._uow.agents.get(task.agent_id)
+            if agent is not None and agent.status is AgentStatus.BUSY:
+                self._uow.agents.update_status(
+                    agent.with_status(AgentStatus.READY, at=now, reason="task interrupted"),
+                    expected_status=AgentStatus.BUSY,
+                )
+            self._events.emit(
+                Event(
+                    event_type=EventType.TASK_RECOVERED,
+                    aggregate_type="task",
+                    aggregate_id=task.id,
+                    payload={"status": updated.status.value, "attempt": task.attempt},
+                    trace_id=trace_id,
+                    occurred_at=now,
+                )
+            )
+            recovered.append(updated)
+        return recovered
+
     def mark_tool_call(self, task_id: str, count: int = 1) -> Task:
         """Atomically increment the tool-call counter (never overwrites status)."""
         self._uow.tasks.increment_tool_calls(
@@ -322,8 +721,9 @@ class TaskService:
 
         The transition is an atomic compare-and-set, so it races safely with
         the runtime finishing the task: whoever commits first wins and the
-        other receives a structured conflict.  Pending approvals are cancelled
-        only after the task itself is cancelled.
+        other receives a structured conflict.  Pending approvals, proposals
+        and not-yet-started steps are cancelled only after the task itself is
+        cancelled.
         """
         task = self.get(task_id)
         if task.status in TERMINAL_TASK_STATUSES:
@@ -341,6 +741,11 @@ class TaskService:
         self._approvals.cancel_pending_for_task(task_id, actor=actor)
         if self._proposals is not None:
             self._proposals.cancel_pending_for_task(task_id, actor=actor, trace_id=trace_id)
+        if self._steps is not None:
+            self._steps.cancel_non_terminal(task_id, actor=actor, trace_id=trace_id)
+        self.finish_attempt(
+            task_id, status="cancelled", reason=reason or "cancelled", trace_id=trace_id
+        )
         return updated
 
     # -- queries ------------------------------------------------------------
@@ -350,8 +755,21 @@ class TaskService:
             raise NotFoundError(f"task not found: {task_id}", details={"task_id": task_id})
         return task
 
-    def list(self, *, agent_id: str | None = None, session_id: str | None = None) -> list[Task]:
-        return self._uow.tasks.list(agent_id=agent_id, session_id=session_id)
+    def list(
+        self,
+        *,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        status: TaskStatus | None = None,
+        limit: int | None = None,
+    ) -> list[Task]:
+        return self._uow.tasks.list(
+            agent_id=agent_id, session_id=session_id, status=status, limit=limit
+        )
+
+    def list_queued(self, *, limit: int = 100) -> _TaskList:
+        """Queued tasks in dispatch order (priority, schedule, age)."""
+        return self._uow.tasks.list_queued(limit=max(1, int(limit)))
 
     def transitions(self, task_id: str) -> _TransitionList:
         self.get(task_id)
@@ -364,6 +782,8 @@ class TaskService:
         approvals = [a.to_dict() for a in self._uow.approvals.list(task_id=task_id)]
         invocations = [i.to_dict() for i in self._uow.model_invocations.list(task_id=task_id)]
         proposals = [p.to_dict() for p in self._uow.proposals.list(task_id=task_id)]
+        attempts = [a.to_dict() for a in self._uow.attempts.list(task_id)]
+        steps = [s.to_dict() for s in self._uow.steps.list(task_id)]
         return TaskHistory(
             task=task,
             transitions=transitions,
@@ -371,4 +791,15 @@ class TaskService:
             approvals=approvals,
             model_invocations=invocations,
             proposals=proposals,
+            attempts=attempts,
+            steps=steps,
         )
+
+
+__all__ = [
+    "MAX_TASK_ATTEMPTS",
+    "MAX_TASK_TIMEOUT_SECONDS",
+    "TERMINAL_TASK_STATUSES",
+    "TaskHistory",
+    "TaskService",
+]

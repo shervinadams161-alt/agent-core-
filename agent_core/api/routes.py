@@ -20,8 +20,9 @@ import hmac
 from typing import TYPE_CHECKING, Any
 
 from .. import __version__
+from ..clock import parse_iso
 from ..errors import AuthenticationError, NotFoundError, ValidationError
-from ..models import AgentStatus, ApprovalStatus
+from ..models import AgentStatus, ApprovalStatus, TaskStatus
 from ..tasks.service import TaskHistory
 from .router import Request, Response, Router
 
@@ -70,10 +71,26 @@ _ENDPOINT_INVENTORY: list[tuple[str, str, str]] = [
     ("POST", "/v1/tasks", "create a task"),
     ("GET", "/v1/tasks", "list tasks"),
     ("GET", "/v1/tasks/{task_id}", "get a task"),
-    ("GET", "/v1/tasks/{task_id}/history", "task, transitions, executions, approvals"),
+    (
+        "GET",
+        "/v1/tasks/{task_id}/history",
+        "task, transitions, executions, approvals, attempts, steps",
+    ),
+    ("GET", "/v1/tasks/{task_id}/steps", "persisted plan-step checkpoints"),
+    ("GET", "/v1/tasks/{task_id}/attempts", "execution attempt history"),
     ("POST", "/v1/tasks/{task_id}/execute", "enqueue and execute a task"),
     ("POST", "/v1/tasks/{task_id}/resume", "resume a task after approval"),
     ("POST", "/v1/tasks/{task_id}/cancel", "cancel a task"),
+    ("POST", "/v1/tasks/{task_id}/retry", "release a scheduled retry now"),
+    (
+        "POST",
+        "/v1/tasks/recover",
+        "operator only: recover tasks orphaned by a terminated executor",
+    ),
+    ("GET", "/v1/queue", "queue statistics, runnable and blocked tasks"),
+    ("GET", "/v1/worker", "background worker status"),
+    ("POST", "/v1/worker/start", "operator only: start the background worker"),
+    ("POST", "/v1/worker/stop", "operator only: stop the background worker"),
     ("GET", "/v1/approvals", "list approvals"),
     ("GET", "/v1/approvals/{approval_id}", "get an approval"),
     ("POST", "/v1/approvals/{approval_id}/decision", "operator only: approve/reject"),
@@ -122,6 +139,39 @@ def _body_int(body: dict[str, Any], key: str, *, default: int | None = None) -> 
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValidationError(f"{key} must be an integer", details={"field": key})
     return value
+
+
+def _body_number(body: dict[str, Any], key: str) -> float | None:
+    value = body.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValidationError(f"{key} must be a number", details={"field": key})
+    return float(value)
+
+
+def _body_timestamp(body: dict[str, Any], key: str) -> Any:
+    value = body.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"{key} must be an ISO-8601 timestamp string", details={"field": key})
+    try:
+        return parse_iso(value)
+    except ValueError as exc:
+        raise ValidationError(
+            f"{key} must be an ISO-8601 timestamp string", details={"field": key}
+        ) from exc
+
+
+def _query_limit(request: Request, *, default: int, maximum: int) -> int:
+    raw = request.query_one("limit")
+    if raw is None:
+        return default
+    try:
+        return max(1, min(maximum, int(raw)))
+    except ValueError as exc:
+        raise ValidationError("limit must be an integer", details={"field": "limit"}) from exc
 
 
 def build_router(container: Container) -> Router:
@@ -352,15 +402,32 @@ def build_router(container: Container) -> Router:
             input=task_input,
             metadata=_body_dict(body, "metadata"),
             trace_id=request.header("x-trace-id"),
+            priority=_body_str(body, "priority", default="normal") or "normal",
+            depends_on=_body_str_list(body, "depends_on"),
+            timeout_seconds=_body_number(body, "timeout_seconds"),
+            max_attempts=_body_int(body, "max_attempts", default=1) or 1,
+            not_before=_body_timestamp(body, "not_before"),
         )
         return Response(status=201, body={"task": task.to_dict()})
 
     def list_tasks(request: Request) -> Response:
+        status_raw = request.query_one("status")
+        status: TaskStatus | None = None
+        if status_raw is not None:
+            try:
+                status = TaskStatus(status_raw)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"unknown task status: {status_raw}",
+                    details={"field": "status", "allowed": [s.value for s in TaskStatus]},
+                ) from exc
         tasks = [
             t.to_dict()
             for t in ctx.tasks.list(
                 agent_id=request.query_one("agent_id"),
                 session_id=request.query_one("session_id"),
+                status=status,
+                limit=_query_limit(request, default=500, maximum=5000),
             )
         ]
         return Response(status=200, body={"tasks": tasks, "count": len(tasks)})
@@ -374,12 +441,82 @@ def build_router(container: Container) -> Router:
         history: TaskHistory = ctx.tasks.history(request.params["task_id"])
         return Response(status=200, body=history.to_dict())
 
+    def task_steps(request: Request) -> Response:
+        task_id = request.params["task_id"]
+        ctx.tasks.get(task_id)  # 404 for unknown task
+        steps = ctx.steps.list(task_id) if ctx.steps is not None else []
+        return Response(
+            status=200, body={"steps": [step.to_dict() for step in steps], "count": len(steps)}
+        )
+
+    def task_attempts(request: Request) -> Response:
+        attempts = ctx.tasks.attempts(request.params["task_id"])
+        return Response(
+            status=200,
+            body={"attempts": [a.to_dict() for a in attempts], "count": len(attempts)},
+        )
+
+    def retry_task(request: Request) -> Response:
+        task = ctx.tasks.retry(
+            request.params["task_id"],
+            actor="operator",
+            trace_id=request.header("x-trace-id"),
+        )
+        return Response(status=200, body={"task": task.to_dict()})
+
+    def recover_tasks(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        if body.get("confirm") is not True:
+            raise ValidationError(
+                'recovering orphaned tasks requires {"confirm": true}; '
+                "only do this when no executor is running against the database",
+                details={"field": "confirm"},
+            )
+        recovered = ctx.tasks.recover_interrupted_tasks(trace_id=request.header("x-trace-id"))
+        return Response(
+            status=200,
+            body={"recovered": [t.to_dict() for t in recovered], "count": len(recovered)},
+        )
+
+    def queue_view(request: Request) -> Response:
+        if ctx.queue is None:
+            raise NotFoundError("task queue is not configured")
+        limit = _query_limit(request, default=100, maximum=500)
+        runnable = [t.to_dict() for t in ctx.queue.runnable(limit=limit)]
+        return Response(
+            status=200,
+            body={
+                "stats": ctx.queue.stats(),
+                "runnable": runnable,
+                "blocked": ctx.queue.blocked(limit=limit),
+                "due_retries": [t.to_dict() for t in ctx.queue.due_retries(limit=limit)],
+            },
+        )
+
+    def worker_status(_: Request) -> Response:
+        if ctx.worker is None:
+            raise NotFoundError("worker is not configured")
+        return Response(status=200, body={"worker": ctx.worker.status()})
+
+    def worker_start(request: Request) -> Response:
+        require_operator(ctx, request)
+        if ctx.worker is None:
+            raise NotFoundError("worker is not configured")
+        ctx.worker.start()
+        return Response(status=200, body={"worker": ctx.worker.status()})
+
+    def worker_stop(request: Request) -> Response:
+        require_operator(ctx, request)
+        if ctx.worker is None:
+            raise NotFoundError("worker is not configured")
+        ctx.worker.stop()
+        return Response(status=200, body={"worker": ctx.worker.status()})
+
     def execute_task(request: Request) -> Response:
         trace_id = request.header("x-trace-id")
         task_id = request.params["task_id"]
         task = ctx.tasks.get(task_id)
-        from ..models import TaskStatus
-
         if task.status is TaskStatus.CREATED:
             ctx.tasks.enqueue(task_id, trace_id=trace_id)
         report = ctx.runtime.execute(task_id, trace_id=trace_id)
@@ -608,12 +745,21 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/sessions/{session_id}/messages", list_session_messages)
 
     router.add("POST", "/v1/tasks", create_task)
+    router.add("POST", "/v1/tasks/recover", recover_tasks)
     router.add("GET", "/v1/tasks", list_tasks)
     router.add("GET", "/v1/tasks/{task_id}", get_task)
     router.add("GET", "/v1/tasks/{task_id}/history", task_history)
+    router.add("GET", "/v1/tasks/{task_id}/steps", task_steps)
+    router.add("GET", "/v1/tasks/{task_id}/attempts", task_attempts)
     router.add("POST", "/v1/tasks/{task_id}/execute", execute_task)
     router.add("POST", "/v1/tasks/{task_id}/resume", resume_task)
     router.add("POST", "/v1/tasks/{task_id}/cancel", cancel_task)
+    router.add("POST", "/v1/tasks/{task_id}/retry", retry_task)
+
+    router.add("GET", "/v1/queue", queue_view)
+    router.add("GET", "/v1/worker", worker_status)
+    router.add("POST", "/v1/worker/start", worker_start)
+    router.add("POST", "/v1/worker/stop", worker_stop)
 
     router.add("GET", "/v1/approvals", list_approvals)
     router.add("GET", "/v1/approvals/{approval_id}", get_approval)

@@ -98,11 +98,16 @@ TASK_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
             TaskStatus.FAILED,
             TaskStatus.CANCELLED,
             TaskStatus.TIMED_OUT,
+            TaskStatus.RETRY_SCHEDULED,
         }
     ),
     TaskStatus.WAITING_APPROVAL: frozenset(
         {TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED}
     ),
+    # A retryable failure parks here instead of becoming terminal.  The task
+    # re-enters the queue when ``next_attempt_at`` is due (or an operator
+    # forces it).  Terminal states stay terminal.
+    TaskStatus.RETRY_SCHEDULED: frozenset({TaskStatus.QUEUED, TaskStatus.CANCELLED}),
     TaskStatus.SUCCEEDED: frozenset(),
     TaskStatus.FAILED: frozenset(),
     TaskStatus.CANCELLED: frozenset(),

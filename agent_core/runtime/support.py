@@ -1,9 +1,12 @@
 """Shared runtime lifecycle helpers used by the tool-plan and model-task runners.
 
-These helpers implement the Phase 1/1.1 invariants once, for both execution
+These helpers implement the task-lifecycle invariants once, for both execution
 paths:
 
 * atomic finalization that tolerates a concurrent cancel (the cancel wins);
+* attempt bookkeeping (one ``task_attempts`` row per execution attempt);
+* bounded retries: a retryable failure with attempts left parks the task as
+  ``retry_scheduled`` instead of failing it terminally;
 * agent restore from ``busy`` to ``ready`` (never overriding a suspension);
 * approval parking that reuses a pending approval only for identical arguments;
 * denial recording (``tool_executions`` row + ``tool.denied`` event).
@@ -14,6 +17,7 @@ Subclasses provide the collaborators (``_uow``, ``_tasks``, ``_approvals``,
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import Any
 
 from ..clock import Clock
@@ -21,23 +25,41 @@ from ..errors import ConflictError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..ids import execution_id as new_execution_id
+from ..lifecycle.machines import TERMINAL_TASK_STATES as TERMINAL_TASK_STATUSES
 from ..lifecycle.machines import agent_machine
 from ..models import Agent, AgentStatus, Session, Task, TaskStatus, ToolExecution
 from ..observability.logging import JsonLogger
 from ..persistence.repositories import UnitOfWork
 from ..tasks.approvals import ApprovalService
 from ..tasks.service import TaskService
+from ..tasks.steps import StepService
 from .base import ExecutionReport
 
-TERMINAL_TASK_STATUSES = frozenset(
-    {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.TIMED_OUT}
-)
 # Policy reasons that mean "a (fresh) operator approval may unblock this step".
 # Rejected / expired / cancelled approvals are deliberately NOT here: they are
 # hard denials for the current invocation.
 APPROVAL_REQUEST_REASONS = frozenset(
     {"approval_required", "approval_consumed", "approval_arguments_mismatch"}
 )
+
+#: Failure codes that a later attempt may succeed on.  Everything else
+#: (permission decisions, invalid input, deterministic tool errors, budget
+#: exhaustion) is a hard failure and is never retried automatically.
+RETRYABLE_ERROR_CODES = frozenset(
+    {
+        "task_timeout",
+        "tool_timeout",
+        "internal_tool_error",
+        "runtime_error",
+        "interrupted",
+        "provider_rate_limited",
+        "provider_timeout",
+        "provider_unavailable",
+    }
+)
+
+#: Statuses in which the task no longer occupies its agent.
+_RELEASING_STATUSES = TERMINAL_TASK_STATUSES | {TaskStatus.RETRY_SCHEDULED}
 
 
 class RuntimeSupport:
@@ -49,6 +71,7 @@ class RuntimeSupport:
     _events: EventBus
     _clock: Clock
     _log: JsonLogger
+    _steps: StepService | None
 
     def _init_support(
         self,
@@ -59,6 +82,7 @@ class RuntimeSupport:
         events: EventBus,
         logger: JsonLogger,
         clock: Clock,
+        steps: StepService | None = None,
     ) -> None:
         self._uow = uow
         self._tasks = tasks
@@ -66,6 +90,62 @@ class RuntimeSupport:
         self._events = events
         self._log = logger
         self._clock = clock
+        self._steps = steps
+
+    # -- timeouts -----------------------------------------------------------
+    def _deadline_for(self, task: Task) -> datetime | None:
+        """Absolute deadline of the current active execution, if any.
+
+        ``timeout_seconds`` bounds the *active* execution time of one attempt:
+        it starts when the task enters ``running`` (claim or resume) and does
+        not include time spent waiting for an operator approval.
+        """
+        if task.timeout_seconds is None:
+            return None
+        return self._clock.now() + timedelta(seconds=float(task.timeout_seconds))
+
+    def _remaining_seconds(self, deadline: datetime | None) -> float | None:
+        if deadline is None:
+            return None
+        return (deadline - self._clock.now()).total_seconds()
+
+    def _finish_timeout(
+        self,
+        task: Task,
+        executed: list[dict[str, Any]],
+        *,
+        trace_id: str,
+        reason: str,
+    ) -> ExecutionReport:
+        return self._finalize(
+            task.id,
+            TaskStatus.TIMED_OUT,
+            executed=executed,
+            reason=reason,
+            result=None,
+            error={
+                "code": "task_timeout",
+                "message": "task exceeded its execution timeout",
+                "details": {"timeout_seconds": task.timeout_seconds},
+            },
+            trace_id=trace_id,
+        )
+
+    # -- retries ------------------------------------------------------------
+    @staticmethod
+    def _is_retryable(error: dict[str, Any] | None) -> bool:
+        if not error:
+            return False
+        if error.get("code") in RETRYABLE_ERROR_CODES:
+            return True
+        details = error.get("details")
+        # A tool may declare a failure transient with ``details.retryable``.
+        return isinstance(details, dict) and details.get("retryable") is True
+
+    def _should_retry(self, task: Task, error: dict[str, Any] | None) -> bool:
+        # ``attempt`` counts attempts already started; a task that never opened
+        # one (legacy row) is never retried automatically.
+        return 1 <= task.attempt < task.max_attempts and self._is_retryable(error)
 
     # -- failure / finalization ----------------------------------------------
     def _finish_failure(
@@ -108,19 +188,46 @@ class RuntimeSupport:
         If another actor (a cancel) already finalized the task, that state
         wins: the runtime reports it instead of overwriting it, never claims
         success for it, and still releases the agent.
+
+        A retryable failure with attempts remaining does not become terminal:
+        the open attempt is closed, unfinished steps return to ``pending``
+        (succeeded checkpoints are kept) and the task is parked as
+        ``retry_scheduled`` until its backoff is due.
         """
         try:
             current = self._tasks.get(task_id)
             if current.status is TaskStatus.RUNNING:
-                done = self._tasks.transition(
+                attempt_status = "timed_out" if target is TaskStatus.TIMED_OUT else target.value
+                self._tasks.finish_attempt(
                     task_id,
-                    target,
+                    status=attempt_status,
                     reason=reason,
-                    actor="runtime",
-                    result=result,
                     error=error,
+                    result=result,
                     trace_id=trace_id,
                 )
+                if target in (TaskStatus.FAILED, TaskStatus.TIMED_OUT) and self._should_retry(
+                    current, error
+                ):
+                    if self._steps is not None:
+                        self._steps.reset_for_retry(task_id, trace_id=trace_id)
+                    done = self._tasks.schedule_retry(
+                        task_id,
+                        error=error or {"code": "unknown", "message": reason},
+                        reason=f"{reason}; retry scheduled",
+                        delay_seconds=self._tasks.retry_delay_seconds(current.attempt),
+                        trace_id=trace_id,
+                    )
+                else:
+                    done = self._tasks.transition(
+                        task_id,
+                        target,
+                        reason=reason,
+                        actor="runtime",
+                        result=result,
+                        error=error,
+                        trace_id=trace_id,
+                    )
             else:
                 done = current
         except ConflictError:
@@ -134,7 +241,7 @@ class RuntimeSupport:
 
     # -- agent status ----------------------------------------------------------
     def _release_agent_after_task(self, task: Task, *, trace_id: str) -> None:
-        if task.status not in TERMINAL_TASK_STATUSES:
+        if task.status not in _RELEASING_STATUSES:
             return
         self._release_busy_agent(
             task.agent_id, trace_id=trace_id, reason=f"task {task.id} {task.status.value}"
@@ -161,7 +268,10 @@ class RuntimeSupport:
             return
         now = self._clock.now()
         updated = agent.with_status(target, at=now, reason=reason)
-        self._uow.agents.update(updated)
+        # Compare-and-set: a concurrent operator transition must win over the
+        # runtime's stale read instead of being silently overwritten.
+        if not self._uow.agents.update_status(updated, expected_status=agent.status):
+            return
         self._events.emit(
             Event(
                 event_type=EventType.AGENT_STATUS_CHANGED,
@@ -265,6 +375,7 @@ class RuntimeSupport:
 
 __all__ = [
     "APPROVAL_REQUEST_REASONS",
+    "RETRYABLE_ERROR_CODES",
     "TERMINAL_TASK_STATUSES",
     "RuntimeSupport",
 ]

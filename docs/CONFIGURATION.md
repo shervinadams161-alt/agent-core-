@@ -24,6 +24,21 @@ and non-secret defaults only — never commit a real key.
 | `AGENT_CORE_MAX_BODY_BYTES` | `262144` | `>= 1024` |
 | `AGENT_CORE_APPROVAL_TTL_SECONDS` | `900` | `1..86400` |
 
+## Task orchestration and worker (`Settings`)
+
+| Variable | Default | Bounds / notes |
+|---|---|---|
+| `AGENT_CORE_TASK_RETRY_BASE_DELAY_SECONDS` | `1` | `0..3600`; first retry backoff; doubles per attempt |
+| `AGENT_CORE_TASK_RETRY_MAX_DELAY_SECONDS` | `300` | between the base delay and `86400`; backoff cap |
+| `AGENT_CORE_WORKER_ENABLED` | `false` | Boolean; `serve` starts the embedded worker |
+| `AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS` | `1` | `(0, 60]`; idle sleep between dispatch cycles |
+| `AGENT_CORE_WORKER_BATCH_SIZE` | `10` | `1..100`; tasks dispatched per cycle |
+
+Per-task values (`priority`, `depends_on`, `not_before`, `timeout_seconds`,
+`max_attempts`) are set on the task itself (`POST /v1/tasks`). A tool may
+declare `ToolSpec.timeout_seconds`; `ToolRegistry(default_timeout_seconds=…)`
+sets a default for tools that do not.
+
 ## Model routing and provider selection (`Settings` + `providers/config.py`)
 
 | Variable | Default | Bounds / notes |

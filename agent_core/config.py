@@ -34,6 +34,12 @@ class Settings:
     model_max_output_tokens: int = 1024
     context_max_tokens: int = 8000
     context_truncation: str = "drop_oldest"
+    # ---- Phase 3: task orchestration / worker ----
+    task_retry_base_delay_seconds: float = 1.0
+    task_retry_max_delay_seconds: float = 300.0
+    worker_enabled: bool = False
+    worker_poll_interval_seconds: float = 1.0
+    worker_batch_size: int = 10
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -83,6 +89,15 @@ class Settings:
             model_max_output_tokens=_int("AGENT_CORE_MODEL_MAX_OUTPUT_TOKENS", "1024"),
             context_max_tokens=_int("AGENT_CORE_CONTEXT_MAX_TOKENS", "8000"),
             context_truncation=source.get("AGENT_CORE_CONTEXT_TRUNCATION", "drop_oldest"),
+            task_retry_base_delay_seconds=_float("AGENT_CORE_TASK_RETRY_BASE_DELAY_SECONDS", "1"),
+            task_retry_max_delay_seconds=_float("AGENT_CORE_TASK_RETRY_MAX_DELAY_SECONDS", "300"),
+            worker_enabled=_parse_bool(
+                source.get("AGENT_CORE_WORKER_ENABLED"),
+                default=False,
+                name="AGENT_CORE_WORKER_ENABLED",
+            ),
+            worker_poll_interval_seconds=_float("AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS", "1"),
+            worker_batch_size=_int("AGENT_CORE_WORKER_BATCH_SIZE", "10"),
         )
         settings.validate()
         return settings
@@ -132,6 +147,16 @@ class Settings:
             raise ConfigError("AGENT_CORE_CONTEXT_MAX_TOKENS must be >= 64")
         TruncationStrategy.parse(self.context_truncation)
         parse_fallback_pairs(self.model_fallbacks)
+        if not (0 <= self.task_retry_base_delay_seconds <= 3600):
+            raise ConfigError("AGENT_CORE_TASK_RETRY_BASE_DELAY_SECONDS must be 0..3600")
+        if not (self.task_retry_base_delay_seconds <= self.task_retry_max_delay_seconds <= 86400):
+            raise ConfigError(
+                "AGENT_CORE_TASK_RETRY_MAX_DELAY_SECONDS must be between the base delay and 86400"
+            )
+        if not (0 < self.worker_poll_interval_seconds <= 60):
+            raise ConfigError("AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS must be in (0, 60]")
+        if not (1 <= self.worker_batch_size <= 100):
+            raise ConfigError("AGENT_CORE_WORKER_BATCH_SIZE must be 1..100")
 
     def to_public_dict(self) -> dict[str, object]:
         """Config snapshot safe to return over HTTP: secrets reduced to presence flags."""
@@ -156,6 +181,15 @@ class Settings:
             "context": {
                 "max_tokens": self.context_max_tokens,
                 "truncation": self.context_truncation,
+            },
+            "tasks": {
+                "retry_base_delay_seconds": self.task_retry_base_delay_seconds,
+                "retry_max_delay_seconds": self.task_retry_max_delay_seconds,
+            },
+            "worker": {
+                "enabled": self.worker_enabled,
+                "poll_interval_seconds": self.worker_poll_interval_seconds,
+                "batch_size": self.worker_batch_size,
             },
         }
 

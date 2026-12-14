@@ -289,3 +289,26 @@ query**, **tool enable/disable/timeouts/extension interface**, **metrics and
 diagnostics**, **environment profiles and key validation** — are absent or
 partial. They are specified in `docs/MANAGEMENT_CORE_ROADMAP.md` and
 implemented incrementally in Phase 3.
+
+## 7. Update after Increment 1 (2026-12-14)
+
+Sections 1–6 are the baseline audit of PR #1 head `15621d9` and are left
+unchanged. This section records what Increment 1 of the roadmap changed.
+
+| Area | Baseline | After Increment 1 |
+|---|---|---|
+| B. Task management | Partial — no priority, dependencies, retry, timeout, queue or recovery | Priorities, `not_before`, task dependencies, per-task timeout, bounded retries with backoff, attempt history, `TaskQueue`, `TaskWorker`, crash recovery. Cancellation and history were already present. Still open: per-agent serialization, re-running terminal tasks, multi-process workers |
+| F. Execution orchestration | Partial — sequential plans, no step dependencies or checkpoints | Step ids, step dependencies, `$from` references, persisted step checkpoints (`task_steps`), resume/retry from checkpoints, task/tool timeouts producing `timed_out`, reports with `attempt` / `steps` / `next_attempt_at`. Model tasks have a deadline but no multi-turn loop (unchanged) |
+| Debt 1 (duplicated constant) | open | fixed — `runtime/support.py` imports `TERMINAL_TASK_STATES` |
+| Debt 2 (non-atomic multi-writes) | open | fixed for task creation, task transitions, attempt start and step creation (re-entrant `transaction()`); event emission stays outside those transactions |
+| Debt 3 (agent status CAS) | open | fixed — `AgentRepository.update_status` is compare-and-set; operator transitions and runtime release can no longer overwrite each other silently |
+| Debt 4 (resume offset from a counter) | open | fixed — resume uses persisted step checkpoints; the counter is only a legacy backfill source |
+| Debt 5 (`TaskService(proposals: Any)`) | open | fixed — typed as `ProposalService \| None` |
+| Debt 6 (import-cleanliness hacks) | open | unchanged |
+| Debt 7–10 | open | unchanged |
+
+Test status after Increment 1 (executed in this session, offline): 625 passed,
+19 skipped; `ruff format --check`, `ruff check` and `mypy` clean. New suites:
+task plan, scheduling/queue, step checkpoints, retries, timeouts, worker,
+migration v3, API orchestration, and a real process-kill crash-recovery
+integration test.

@@ -36,6 +36,16 @@ router and AI provider integration on top of it:
   text or credentials; structured events for routing, requests, failures,
   retries, context construction and proposals.
 
+**Phase 3 (in progress).** The management-core audit
+([`docs/MANAGEMENT_CORE_AUDIT.md`](docs/MANAGEMENT_CORE_AUDIT.md)) and roadmap
+([`docs/MANAGEMENT_CORE_ROADMAP.md`](docs/MANAGEMENT_CORE_ROADMAP.md)) drive
+incremental additions. Increment 1 adds the **task orchestration core**:
+priority, `not_before` scheduling, cross-agent task dependencies, step
+dependencies with `$from` output references, persisted step checkpoints,
+per-task and per-tool timeouts, bounded retries with backoff and attempt
+history, a queue view, an in-process worker and crash recovery — while the
+permission/approval gate is unchanged for every step.
+
 Out of scope (deliberately not implemented): autonomous multi-agent
 orchestration, autonomous planning loops, browsers, shell/terminal access,
 arbitrary code execution, real external side-effect tools, long-term memory,
@@ -109,7 +119,8 @@ Copy `.env.example` for the full set of environment variables.
 ```
 agent_core/
   agents/          agent definitions and lifecycle (register, get, configure, transition, grant)
-  tasks/           task creation, plan/model-task validation, transitions, history, approvals, proposals
+  tasks/           task creation, plan/model-task validation, transitions, history, approvals, proposals,
+                   attempts/retries, step checkpoints (steps.py), queue view (queue.py)
   sessions/        session lifecycle bound to an agent + persisted conversation transcript
   context/         structural context AND model context (budget, truncation, secret redaction)
   providers/       ModelProvider interface, mock + Anthropic + Gemini providers, registry+health, router, retries, HTTP
@@ -118,6 +129,7 @@ agent_core/
   events/          internal event contracts, persisted append-only event bus
   persistence/     SQLite database, migrations, repository interfaces + implementations
   runtime/         executor (tool plans) + model task runner (proposal-gated model execution)
+                   + background task worker (worker.py)
   observability/   structured JSON logging, trace contexts and spans
   api/             versioned /v1 HTTP API (stdlib ThreadingHTTPServer) + CLI
   lifecycle/       explicit state machines for agents, sessions, tasks
@@ -129,7 +141,8 @@ tests/
   integration/     real-socket HTTP tests, restart recovery, optional live-provider tests
                    (real_gemini/ is opt-in Group 2, skipped without key + explicit flag)
 docs/              ARCHITECTURE, API, LIFECYCLE, SECURITY, DEVELOPMENT, LIMITATIONS,
-                   PROVIDERS, GEMINI, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE, TROUBLESHOOTING
+                   PROVIDERS, GEMINI, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE, TROUBLESHOOTING,
+                   MANAGEMENT_CORE_AUDIT, MANAGEMENT_CORE_ROADMAP
 .github/workflows/ ci.yml (lint, typecheck, unit, integration, vertical slice, security),
                    real-gemini.yml (manual-only opt-in real Gemini tests)
 ```
@@ -151,7 +164,18 @@ A task's input determines which runtime path executes it:
   `waiting_approval` until an operator decides.
 
 Restart the process against the same SQLite file and the state is still there
-(`tests/integration/test_restart_recovery.py`).
+(`tests/integration/test_restart_recovery.py`). A tool plan is checkpointed per
+step, so a retry after a failure or a crash continues at the first unfinished
+step (`tests/integration/test_crash_recovery.py`).
+
+Dispatch tasks in the background instead of executing them inline:
+
+```sh
+# dedicated worker: releases due retries, executes runnable tasks, recovers orphans
+.venv/bin/python -m agent_core worker --db var/agent_core.db
+# or start the embedded worker with the API
+AGENT_CORE_WORKER_ENABLED=true .venv/bin/python -m agent_core serve
+```
 
 ## Documentation
 
@@ -169,6 +193,8 @@ Restart the process against the same SQLite file and the state is still there
 | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | configuration reference (all environment variables) |
 | [`docs/REQUEST_LIFECYCLE.md`](docs/REQUEST_LIFECYCLE.md) | end-to-end request lifecycle for model tasks |
 | [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | common problems and how to diagnose them |
+| [`docs/MANAGEMENT_CORE_AUDIT.md`](docs/MANAGEMENT_CORE_AUDIT.md) | Phase 3 baseline audit of the management cores |
+| [`docs/MANAGEMENT_CORE_ROADMAP.md`](docs/MANAGEMENT_CORE_ROADMAP.md) | Phase 3 increments, designs and status |
 
 ## Constraints honored
 
