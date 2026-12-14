@@ -1,0 +1,7 @@
+# Security
+
+These libraries do not authenticate users. The host must authorize every owner, project, principal, approval, storage path and recovery decision; passing an identity string is not authentication. Knowledge and generated text are untrusted, and tool descriptions do not grant permissions. Preserve governance checks, schema validation and explicit tool approvals when integrating adapters. A workflow approval gate does not automatically satisfy a tool approval requirement.
+
+The local subprocess runtime is explicitly unsafe and is not a production sandbox. Reference approval, audit, idempotency and model budget implementations are process-local and not durable. Protect SQLite files and backups with host OS controls and encryption as appropriate; separate stores have no joint transaction. Do not log secrets or sensitive headers. Telemetry is opt-in and best-effort, not tamper-proof audit; scope hashes are unsalted pseudonyms, not anonymization, retention requires scheduling, and SQL deletion does not guarantee secure erasure. Heuristic memory secret detection cannot replace a data-classification and secret-handling policy. See subsystem security sections for additional constraints.
+
+Workflow checkpoints persist definitions, inputs and outputs; knowledge and memory stores retain their content. Trace minimization does not sanitize those stores. Avoid putting unnecessary secrets or personal data in workflow payloads, and protect and retain each store and its backups according to its own content and policy.

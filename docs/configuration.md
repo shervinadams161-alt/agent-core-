@@ -1,0 +1,3 @@
+# Configuration
+
+Components are configured programmatically, not via a unified config loader. Configure separate SQLite paths, scoped identities, tool policies and runtimes, workflow concurrency and recovery policy, model capabilities, provider adapters, routing policies, budgets and telemetry retention according to each subsystem's documentation. Limits apply at different layers; one layer's timeout or scope is not automatically propagated to others. Validate configuration and identity mappings at the trusted host boundary. Do not hardcode or log credentials; use an approved host secret manager and provider-specific adapter. No real provider or live web integration is supplied. No migration of existing memory data is performed by this audit.

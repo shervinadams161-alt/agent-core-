@@ -1,4 +1,8 @@
-# Agent Core memory
+# Agent Core
+
+**Status: local components and host-composed demonstrations; not an integrated production agent platform.** No reasoning/decomposition engine, collaboration supervisor, typed message bus, authenticated API or complete identity/lifecycle layer is included. Phase 13 acceptance remains blocked. See [architecture](ARCHITECTURE.md), [integration](docs/system-integration.md), and [readiness](docs/PHASE13_READINESS_REPORT.md).
+
+## Memory
 
 A dependency-free Python 3.10+ layered memory library with SQLite persistence, owner-scoped operations, optimistic concurrency, lifecycle controls, and hybrid retrieval with a deterministic offline fallback.
 
