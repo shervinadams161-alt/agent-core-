@@ -21,3 +21,5 @@ jobs:
       - run: python -m examples.workflows
       - run: python -m examples.knowledge
       - run: python -m examples.models
+      - run: python -m examples.observability
+      - run: python benchmarks/evaluations.py

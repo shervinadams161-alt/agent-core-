@@ -1,0 +1,50 @@
+{
+  "cases": [
+    {
+      "case_id": "collab-01",
+      "category": "multi_agent_collaboration",
+      "passed": true,
+      "reason": "required_role_coverage",
+      "score": 1.0
+    },
+    {
+      "case_id": "completion-01",
+      "category": "task_completion",
+      "passed": true,
+      "reason": "boolean_match",
+      "score": 1.0
+    },
+    {
+      "case_id": "memory-01",
+      "category": "memory_retrieval",
+      "passed": true,
+      "reason": "recall_at_k",
+      "score": 1.0
+    },
+    {
+      "case_id": "plan-01",
+      "category": "planning_quality",
+      "passed": true,
+      "reason": "required_edges_acyclic",
+      "score": 1.0
+    },
+    {
+      "case_id": "quality-01",
+      "category": "output_quality",
+      "passed": true,
+      "reason": "exact_json_match",
+      "score": 1.0
+    },
+    {
+      "case_id": "tool-01",
+      "category": "tool_selection",
+      "passed": true,
+      "reason": "allowed_tool",
+      "score": 1.0
+    }
+  ],
+  "dataset_fingerprint": "c5343867eac9f428f43719fc412c17b94ac9a7fd8d8d8956ef607c278c02ffc4",
+  "mean_score": 1.0,
+  "passed": 6,
+  "total": 6
+}

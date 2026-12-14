@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import contextvars
 import hashlib
 import math
 import threading
@@ -199,7 +200,8 @@ class ModelRouter:
                 # No secrets or provider exceptions are logged here. Operational monitoring
                 # must detect stuck reservations / missing reconciliation.
                 pass
-        thread = threading.Thread(target=worker,daemon=True)
+        context = contextvars.copy_context()
+        thread = threading.Thread(target=context.run,args=(worker,),daemon=True)
         try:
             thread.start()
         except Exception:

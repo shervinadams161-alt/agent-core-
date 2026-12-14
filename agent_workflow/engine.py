@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
 import hashlib
 import threading
 import time
@@ -23,6 +24,8 @@ class TaskRequest:
     timeout: float
     idempotency_key: str
     cancel: threading.Event
+    queued_at: float | None = None
+    attempt: int = 1
 
 
 @dataclass(frozen=True)
@@ -137,7 +140,8 @@ class WorkflowEngine:
                     request = TaskRequest(owner, run_id, name + ':compensate', c.target, payload, c.timeout, _key(run_id, name, 'compensate'), cancel)
                     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
                     started = True
-                    future = pool.submit(self.executor.execute, request)
+                    context = contextvars.copy_context()
+                    future = pool.submit(context.run, self.executor.execute, request)
                     try:
                         result = future.result(timeout=c.timeout)
                     except concurrent.futures.TimeoutError:
@@ -314,8 +318,9 @@ class WorkflowEngine:
                         if len(active) >= self.max_parallel: continue
                         self.store.transition_step(owner, run_id, name, 'running', input=payload, increment_attempt=True)
                         event = threading.Event()
-                        request = TaskRequest(owner, run_id, name, spec.target, payload, spec.timeout, _key(run_id, name), event)
-                        future = pool.submit(self.executor.execute, request)
+                        request = TaskRequest(owner, run_id, name, spec.target, payload, spec.timeout, _key(run_id, name), event, time.monotonic(), row['attempt'] + 1)
+                        context = contextvars.copy_context()
+                        future = pool.submit(context.run, self.executor.execute, request)
                         active[name] = (future, event, time.monotonic() + spec.timeout, spec); progressed = True
                     except CancellationRequested:
                         progressed = True; break

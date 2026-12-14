@@ -29,3 +29,7 @@ Run `python -m unittest discover -s tests -v`, `python -m examples.basic`, and `
 ## Model intelligence and routing
 
 `agent_models` provides provider/model metadata, capability-aware routing, budgets, circuit breakers and sanitized performance history. It includes a bridge to the knowledge RAG answer interface. Run `python -m examples.models` for a synthetic local example. **No real provider connectivity has been verified.** See [model routing documentation](docs/model-routing.md).
+
+## Observability and evaluation
+
+`agent_observability` provides opt-in scoped traces, content-minimized logs and metrics, failure analytics, deterministic evaluation, and baseline comparison. Run `python -m examples.observability` and `python benchmarks/evaluations.py`. See [observability documentation](docs/observability.md) and the [performance report](docs/observability-performance.md).
