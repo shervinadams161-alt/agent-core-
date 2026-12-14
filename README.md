@@ -17,3 +17,7 @@ Run `python -m unittest discover -s tests -v`, `python -m examples.basic`, and `
 ## Extensible tools
 
 `agent_tools` provides a declarative versioned registry, strict JSON contracts, host-owned governance, approvals, audit hooks, and pluggable runtime interfaces. The included local subprocess adapter is **not a sandbox** and requires an explicit unsafe opt-in; production execution requires a trusted isolated adapter and governance integration. Run `python -m examples.tools` for a local demonstration. See [tool architecture and security](docs/tool-ecosystem.md).
+
+## Durable workflows
+
+`agent_workflow` adds declarative typed workflows, SQLite checkpoints, approvals, bounded local parallelism, recovery, fan-out, nested workflows, and governed tool-task routing. Run `python -m examples.workflows`. The coordinator is single-host, not distributed; external side effects require idempotent task adapters and careful recovery. See [workflow specification and API](docs/workflows.md).

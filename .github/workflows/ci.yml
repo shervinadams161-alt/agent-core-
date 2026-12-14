@@ -18,3 +18,4 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - run: python -m examples.basic
       - run: python -m examples.tools
+      - run: python -m examples.workflows
