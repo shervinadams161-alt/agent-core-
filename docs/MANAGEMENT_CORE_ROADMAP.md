@@ -1,0 +1,137 @@
+# Management Core Roadmap (Phase 3)
+
+This roadmap follows `docs/MANAGEMENT_CORE_AUDIT.md`. It closes the gaps found
+there without rewriting the Phase 1/2 architecture. Each increment is one
+logically grouped set of commits on the feature branch, with its own tests and
+documentation update. Status values: `planned` → `in progress` → `done`.
+
+Guiding rules for every increment:
+
+* preserve the existing conventions (frozen dataclasses, repository Protocols,
+  compare-and-set writes, dependency injection through `bootstrap.py`,
+  stdlib-only runtime, append-only migrations);
+* keep backward compatibility: existing endpoints, payloads and the 495
+  baseline tests keep working unless a change is listed as a documented
+  migration;
+* no placeholder implementations — a feature is either implemented and tested
+  or not claimed.
+
+## Increment 1 — Task orchestration core (`in progress`)
+
+Closes B and F from the audit.
+
+| Item | Design |
+|---|---|
+| Priority | `TaskPriority` (`low`, `normal`, `high`, `urgent`) on `Task`; queue orders by priority, then schedule, then age |
+| Scheduling | `not_before` timestamp; a task is runnable only when `not_before <= now` |
+| Task dependencies | `depends_on` (task ids, may cross agents — the coordination primitive); a task is runnable only when every dependency has `succeeded`; unmet dependencies are reported explicitly, never silently ignored |
+| Step dependencies | optional step `id` and `depends_on`; a step runs only after its dependencies succeeded; `{"$from": "<step id>", "path": "a.b[0]"}` argument references resolve against checkpointed upstream outputs |
+| Checkpoints | new `task_steps` table: one row per plan step with status, attempt, approval, execution, output and error. Resume and retry continue from persisted step state; completed steps are never re-run |
+| Timeouts | `timeout_seconds` per task (per attempt) and optional per-tool timeout; the deadline is checked before every step and bounds each tool call; expiry produces the existing `timed_out` state (or a retry when attempts remain) |
+| Retry policy | `max_attempts` per task; retryable failures move the task to the new non-terminal `retry_scheduled` state with exponential backoff (`next_attempt_at`) instead of `failed`; non-retryable failures (permission denied, approval rejected, unknown tool, invalid plan, budget exceeded, unresolved reference) stay terminal |
+| Attempt history | new `task_attempts` table: one row per execution attempt with status, timing, error and result |
+| Queue | `TaskQueue`: runnable query, atomic claim, due-retry promotion, statistics |
+| Worker | `TaskWorker`: in-process background scheduler (single process by design) that claims and executes runnable tasks; graceful start/stop; `python -m agent_core worker` |
+| Crash recovery | tasks left `running` by a terminated process are recovered at worker start: attempt marked `interrupted`, then retried or failed |
+| Reports | `ExecutionReport` gains `attempt`, `steps` and `next_attempt_at` |
+
+Migration: v3 `task_scheduling_and_orchestration` (new task columns,
+`task_attempts`, `task_steps`). Legacy tasks without step rows are backfilled
+from their plan and recorded executions.
+
+Tests: plan validation (ids, dependencies, references), dependency gating,
+priority ordering, scheduling, timeout, retry and backoff, checkpoint resume,
+crash recovery, queue claim under concurrency, multi-agent dependency chain.
+
+## Increment 2 — Memory core and session expiry (`planned`)
+
+Closes D and the C expiration gap.
+
+| Item | Design |
+|---|---|
+| Records | `MemoryRecord`: owner agent, optional session, scope (`agent`, `session`, `shared`), kind, optional key, content, structured `data`, tags, importance, confidence, source, status, version, `supersedes_id`, timestamps, `expires_at` |
+| Storage | `MemoryStore` Protocol with two real backends: `SqliteMemoryStore` (durable) and `InMemoryMemoryStore` (tests/ephemeral) |
+| Retrieval | lexical BM25 over content, key, tags and structured data, combined with importance, confidence and recency; deterministic ordering |
+| Updates and conflicts | optimistic concurrency by `version`; key conflicts resolved by an explicit policy (`supersede`, `keep_existing`, `merge`) |
+| Expiration and retention | per-record `expires_at`, kind defaults, `expire_due`, per-agent record cap with lowest-value eviction |
+| Permissions | owning agent reads/writes its own records; `shared` records are readable by all agents and writable only by an operator; operators may delete any record; every access decision is explicit |
+| Model integration | a model task retrieves permitted memories for its prompt; they are injected as a budgeted, clearly delimited section of the system instructions (never mixed into the transcript) and redacted like any other content |
+| Agent integration | `memory.remember` and `memory.recall` tools, scoped to the executing agent/session, subject to the normal grant and approval gate |
+| API | `/v1/memories` (create, search), `/v1/memories/{id}` (read, delete), `/v1/agents/{id}/memories` |
+| Session expiry | `expires_at` and `last_activity_at` on sessions; `expire_due` closes expired sessions; expired sessions refuse new tasks |
+
+Migration: v4 `memory_and_session_expiry` (`memories`, session columns).
+
+Tests: store round-trip, ranking order, conflict policies, expiry, retention
+eviction, permission matrix (own/shared/foreign/operator), model-context
+injection and budget, memory tools, session expiry, restart persistence.
+
+## Increment 3 — Tool and permission hardening (`planned`)
+
+Closes G and H.
+
+| Item | Design |
+|---|---|
+| Risk classification | `RiskLevel` (`low`, `medium`, `high`, `critical`) on `ToolSpec`; approval is required for `sensitive` tools **or** risk ≥ `high`; approvals record the risk level |
+| Enable/disable | registry-level enable state; disabled tools cannot be executed or newly granted and are reported as disabled in the API |
+| Timeouts | `ToolSpec.timeout_seconds` enforced by the registry (best-effort: an overrunning call is abandoned and reported as `tool_timeout`, not killed — the approval gate, not the timeout, is the security boundary) |
+| Output validation | tool outputs are validated against `output_schema` when declared |
+| Extension interface | `ExtensionManifest` + `ToolExtension` Protocol + `ExtensionHost`: explicit allowlist, capability declaration (`filesystem`, `network`, `browser`, `terminal`, `external_service`, `memory`), every extension tool forced sensitive, activation audited. No dangerous tool is implemented |
+| Audit trail | `GET /v1/audit` with category filter and cursor over the append-only event log; event repository gains type-set filtering and cursor |
+
+Tests: risk matrix, disabled tools, timeout behaviour, output validation,
+extension host allowlist and forced sensitivity, audit categories and cursor.
+
+## Increment 4 — Observability, API hardening, configuration (`planned`)
+
+Closes I, J and K.
+
+| Item | Design |
+|---|---|
+| Metrics | in-process counters/gauges/histograms with Prometheus text exposition plus persisted statistics (tasks by status, attempts, durations, tool outcomes, provider token usage, errors by code); `GET /v1/metrics`, `GET /v1/metrics/prometheus` |
+| Diagnostics | `GET /v1/diagnostics`: version, schema version, uptime, storage, entity counts, stuck tasks, provider health, recent errors, configuration snapshot |
+| Pagination | `limit`/`offset` with a stable order on every list endpoint; response keeps `count` for compatibility |
+| Request identity | `X-Request-Id` accepted or generated, echoed on every response, used as the trace id for logs and events |
+| Rate limiting | optional in-memory fixed-window limiter per client (`AGENT_CORE_API_RATE_LIMIT_PER_MINUTE`, off by default) |
+| API contract | `GET /v1/openapi.json` generated from a declarative description; a contract test asserts that the route table and the specification are identical |
+| Environment profiles | `AGENT_CORE_ENV` = `development` / `test` / `production`; production requires an API token and an operator key and never registers the implicit mock provider |
+| Key validation | provider key format checked at startup (`sk-ant-…`, `AIza…`, `AQ.…`), with an explicit opt-out for proxies |
+| Log redaction | credential-shaped values are redacted in log fields, not only sensitive key names |
+| Agent status CAS | agent status writes become compare-and-set |
+
+Tests: metrics aggregation, diagnostics content, pagination, request id,
+rate limiting, OpenAPI/route parity, profile rules, key validation, log
+redaction.
+
+## Increment 5 — Agent lifecycle completion (`planned`)
+
+Closes A.
+
+| Item | Design |
+|---|---|
+| Health | `GET /v1/agents/{id}/health`: status, task counts by state, recent failures, last activity, sessions, memory records, granted tools |
+| Shutdown | operator-only `POST /v1/agents/{id}/shutdown`: cancels the agent's non-terminal tasks (with pending approvals and proposals), then suspends or archives the agent |
+| Initialization | `POST /v1/agents/{id}/initialize`: validates grants against the registry and moves `registered → ready` |
+| Coordination | delivered by cross-agent task dependencies and per-agent serialization in the queue (an agent runs one task at a time; different agents may run concurrently) |
+
+Tests: health contents, shutdown cancels tasks/approvals, double shutdown,
+initialize validation, concurrent multi-agent execution.
+
+## Increment 6 — Documentation, verification, delivery (`planned`)
+
+* update `docs/ARCHITECTURE.md`, `docs/API.md`, `docs/LIFECYCLE.md`,
+  `docs/SECURITY.md`, `docs/CONFIGURATION.md`, `docs/LIMITATIONS.md`,
+  `docs/DEVELOPMENT.md`, `README.md` and add `docs/MEMORY.md`,
+  `docs/TASKS.md`, `docs/TOOLS.md`, `docs/OBSERVABILITY.md`;
+* run format, lint, type check and the full suite; record the real results;
+* open the pull request from this branch.
+
+## Explicitly deferred (documented limitations, not claimed)
+
+* multi-process or distributed workers and queues;
+* embedding/vector retrieval and summarization-based memory compression
+  (retrieval is lexical);
+* TLS termination, per-user identity, external secret managers;
+* real browser, filesystem, terminal and external-service tools — only the
+  extension interface and its enforcement are delivered;
+* encrypted storage at rest.

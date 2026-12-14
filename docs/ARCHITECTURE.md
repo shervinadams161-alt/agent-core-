@@ -1,5 +1,11 @@
 # Architecture
 
+> **Phase 3 note (2026-12-14).** This document describes the Phase 1/2
+> architecture that this branch builds on. The management-core audit
+> (`docs/MANAGEMENT_CORE_AUDIT.md`) and the Phase 3 roadmap
+> (`docs/MANAGEMENT_CORE_ROADMAP.md`) record what is being added on top of it;
+> the sections below are updated as each increment lands.
+
 SELF Agent Core is a layered, dependency-injected runtime. Every boundary is
 a typed Protocol so implementations can be replaced (and tests can inject
 fakes) without touching the core. The core remains independent of any specific

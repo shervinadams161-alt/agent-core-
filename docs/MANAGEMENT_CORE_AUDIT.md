@@ -1,0 +1,291 @@
+# Management Core Audit
+
+Audit date: 2026-12-14. Auditor: the Agent Mode session working on branch
+`arena/769e6526-agent-core`. Every finding below is based on direct inspection
+of the repository, the open pull request and the existing documentation. Where
+a statement was verified by running code, the command and its result are given.
+
+## 1. Scope and method
+
+The mission brief asks for an audit of "the existing architecture" and refers to
+existing Gemini and Anthropic integrations. The repository state required a
+preliminary finding before anything else could be audited.
+
+### 1.1 Repository state (verified)
+
+| Fact | Evidence |
+|---|---|
+| `main` contains a single file, `README.md` (`# agent-core-`, 14 bytes) | `git ls-tree -r main` → 1 file |
+| The implementation is **not** on `main`; it lives on branch `arena/e1ce0f85-agent-core` (head `15621d9`) and is proposed by open pull request **#1** ("Agent Core: Phase 1 + 1.1 + 2 + Gemini supplement"), 20 commits, 114 files | `git ls-remote origin`, `gh pr view 1` |
+| This session's branch `arena/769e6526-agent-core` was created from the same empty base commit `f6da917` | `git log --oneline` before any change |
+| The PR head builds and passes its own checks | re-run in this session, see §1.3 |
+
+**Decision taken.** Rather than recreate a parallel implementation on an empty
+branch (which would violate "do not recreate existing functionality
+unnecessarily" and "support existing Gemini and Anthropic integrations"), this
+branch was fast-forwarded to the PR #1 head `15621d9`. No commit was made on
+any other branch and PR #1 was not modified. Phase 3 work is therefore a
+continuation of the PR #1 architecture, not a rewrite.
+
+### 1.2 What was inspected
+
+All 61 source modules (`agent_core/`, 13,149 lines), all 34 test modules
+(9,206 lines), all 12 documents in `docs/`, both workflows in
+`.github/workflows/`, `pyproject.toml`, `requirements*.txt`, `.env.example`
+and the full migration history.
+
+### 1.3 Baseline verification (executed in this session)
+
+The PR head was exported to a scratch directory and checked with the pinned
+tool chain (Python 3.11.2, pytest 8.3.4, ruff 0.8.6, mypy 1.14.1):
+
+| Check | Command | Result |
+|---|---|---|
+| Format | `ruff format --check .` | 92 files already formatted |
+| Lint | `ruff check .` | All checks passed |
+| Types | `mypy` | Success: no issues found in 61 source files |
+| Tests | `python -m pytest tests` | **495 passed, 19 skipped** in 4.02 s |
+
+The 19 skips are the opt-in live suites: 18 real-Gemini tests
+(`tests/integration/real_gemini/`, gated on `GEMINI_API_KEY` **and**
+`AGENT_CORE_REAL_GEMINI_TESTS=1`) and 1 live-Anthropic test
+(`tests/integration/test_live_provider_optional.py`). **No live provider test
+was executed** — this sandbox has no provider credentials. The PR description
+reports the same numbers; they are reproduced here independently.
+
+### 1.4 Connected apps
+
+Linear, Notion and Supabase were enabled for this conversation. Read-only calls
+to each connector (`list_projects`, `get_projects`, `search`) were rejected by
+the connector layer with JSON-schema validation errors before reaching the
+apps, so **no external artefact (roadmap, schema, database) could be confirmed
+or used**. Nothing in this audit depends on them, and no write was attempted.
+
+## 2. Architecture as found
+
+Layered, dependency-injected, stdlib-only runtime (Python ≥ 3.11; SQLite via
+`sqlite3`, HTTP via `http.server`, provider HTTP via `urllib.request`).
+
+```
+api/ (/v1 HTTP, CLI)
+  └─ bootstrap.Container  ── composition root, the only place objects are built
+       ├─ agents/  sessions/  tasks/ (service, approvals, proposals, plan)
+       ├─ runtime/ (SequentialRuntime + ModelTaskRunner + RuntimeSupport)
+       ├─ providers/ (base, mock, anthropic, gemini, registry, router, retry, http, config)
+       ├─ context/ (structural builder + model context/budget/redaction)
+       ├─ tools/  permissions/  events/  observability/
+       └─ persistence/ (SqliteDatabase, append-only migrations, repositories)
+lifecycle/  errors.py  models.py  clock.py  ids.py  config.py
+```
+
+Durable guarantees that are already implemented and must be preserved:
+
+* explicit state machines for agents, sessions, tasks (`lifecycle/machines.py`);
+* compare-and-set writes for task status, approvals and proposals;
+* default-deny tool permissions with exact-argument, single-use operator
+  approvals (`permissions/policy.py`, `tasks/approvals.py`);
+* every model tool call is a persisted **proposal** that passes the same gate
+  before execution (`tasks/proposals.py`, `runtime/model_executor.py`);
+* no prompt text or credentials in `model_invocations`; secret redaction before
+  content reaches a model (`context/model_context.py`);
+* no silent model substitution (`providers/router.py`).
+
+## 3. Findings by management core
+
+Status legend: **Done** (implemented and tested), **Partial** (works but has
+gaps named below), **Missing** (no implementation).
+
+### A. Agent lifecycle management — Partial
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Creation and registration | Done | `agents/service.py::register` (name/version validation, unique name) |
+| Initialization | Partial | `activate=True` moves `registered → ready`; there is no explicit initialize hook or readiness check against the tool registry at activation time |
+| Shutdown | Missing | No graceful stop: nothing cancels or drains an agent's tasks, no `shutdown` operation |
+| Status tracking | Done | `AgentStatus` machine, `agent.status_changed` events |
+| Health tracking | Missing | No per-agent health view (active tasks, recent failures, last activity) |
+| Configuration management | Done | `configuration()`, `update_permissions()`, `update_model_config()` (operator-only) |
+| Isolation | Partial | Tasks/sessions are scoped by `agent_id` (FK `RESTRICT`), but agent status writes are **not** compare-and-set (`AgentService._transition` → `uow.agents.update` is read-modify-write), so a concurrent suspend can be clobbered by the runtime's `busy → ready` release |
+| Lifecycle error handling | Done | invalid transitions raise `InvalidTransitionError` with allowed targets |
+| Multiple instances and coordination | Missing | Agents are independent; no cross-agent dependency or coordination primitive |
+
+### B. Task management — Partial
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Creation and execution state | Done | `tasks/service.py`, plan validation at creation (`tasks/plan.py`) |
+| Scheduling | Missing | `POST /v1/tasks/{id}/execute` runs inline; no queue, no scheduler, no `not_before` |
+| Priorities | Missing | `Task` has no priority |
+| Dependencies | Missing | `StepPlan` has only `tool` + `arguments`; no step ids, no task dependencies |
+| Cancellation | Done | cooperative, checked at every step boundary (`runtime/executor.py`) |
+| Retry policies | Missing | "a failed task is terminal" (`docs/LIMITATIONS.md`); `RetryPolicy` exists for provider calls only |
+| Timeout handling | Missing | `TaskStatus.TIMED_OUT` is declared but **never produced** (stated in `LIMITATIONS.md`) |
+| History and execution metadata | Done | `task_transitions`, `tool_executions`, `approvals`, `model_invocations`, `tool_proposals` |
+| Failure recovery | Partial | approval hand-off resumes a task; a task left `running` by a crash is never recovered; resume position is derived from the `tool_calls` counter, not from persisted per-step state |
+| Queue management | Missing | no queue object, no runnable-task query, no worker |
+
+### C. Session management — Partial
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Persistent sessions | Done | `sessions` table, `SessionService` |
+| Lifecycle | Done | `created/active/idle/closed/failed` machine |
+| Expiration | Missing | no TTL, no idle expiry, no activity timestamp |
+| Context association | Done | `ConversationService` transcript, dedupe by `(session_id, dedupe_key)` |
+| Recovery after restart | Done | `tests/integration/test_restart_recovery.py` (state, pending approval, resume after restart) |
+| Isolation | Done | one agent per session; task creation rejects a foreign session |
+| History and metadata | Done | `messages` table, session `metadata` |
+
+### D. Memory management — Missing
+
+The only memory is the bounded per-session transcript (500 messages, 32,000
+characters each, `sessions/conversation.py`). There is no long-term store, no
+structured record, no retrieval or ranking, no conflict resolution, no
+retention or expiry, no memory permissions and no pluggable backend. The
+README and `LIMITATIONS.md` both state this explicitly. **Nothing in this area
+is claimed to work.**
+
+### E. Model and provider management — Partial (strongest core)
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Provider registration / configuration | Done | `providers/registry.py`, `providers/config.py` (typed, validated, env-only credentials) |
+| Model discovery | Partial | Gemini implements read-only `GET /v1beta/models`; Anthropic has a static catalogue; discovery is not exposed through the API |
+| Capability metadata | Done | `ModelCapabilities`, per-model `ModelSpec` |
+| Health checks | Partial | failure counters + cooldown in memory only; state is lost on restart |
+| Request routing | Done | deterministic `ModelRouter.plan` with explanations, no silent substitution |
+| Retry and fallback | Done | bounded exponential backoff, retry-after honoured, explicit `FallbackPolicy` |
+| Rate-limit handling | Partial | reacts to provider 429 (`ProviderRateLimitError`, `retry_after_seconds`); no client-side limiter or quota accounting |
+| Token and usage tracking | Partial | per-invocation usage persisted; no aggregated statistics |
+| Error normalization | Done | seven classifications in `errors.py` |
+| Gemini / Anthropic compatibility | Done | `providers/gemini.py`, `providers/anthropic.py` over stdlib HTTP + SSE, unit-tested with fake transports |
+
+### F. Execution orchestration — Partial
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Multi-step execution | Done | up to 20 sequential steps (`MAX_STEPS`) |
+| Execution state tracking | Partial | task-level only; no persisted step state |
+| Step dependencies | Missing | steps are a flat list |
+| Checkpoints | Partial | approval hand-off is a checkpoint; completed steps are inferred from `tool_calls`, not stored |
+| Recovery and retry | Missing | no task-level retry; no crash recovery |
+| Cancellation | Done | cooperative; in-flight tool runs to completion |
+| Structured reports | Partial | `ExecutionReport` = task + completed flag + executions + pending approval id |
+| Controlled tool invocation | Done | permission → approval → schema validation → execution, identical for plan steps and model proposals |
+| Observable states | Partial | task transitions are observable; step attempts are not |
+
+### G. Permission and approval management — Partial (strong)
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Centralized policies | Done | pure `check_tool_permission` |
+| Risk classification | Missing | binary `sensitive` flag only; no risk levels |
+| Human approval workflow | Done | request → decide → consume, atomic CAS |
+| Approval expiration | Done | TTL, lazy expiry on every read/decide/cancel |
+| Audit trails | Partial | security-relevant events exist in the append-only `events` table; there is no audit query or category model |
+| Least privilege | Done | default-deny; model only sees granted tools |
+| Sensitive operation handling | Done | exact-argument binding, single-use approvals, terminal states immutable |
+
+### H. Tool management — Partial
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Registration and discovery | Done | `ToolRegistry`, `GET /v1/tools` |
+| Metadata and schemas | Done | `ToolSpec` with input/output schema, tags, version |
+| Input validation | Done | JSON-Schema subset, unknown properties rejected |
+| Permission requirements | Done | grant + `sensitive` flag |
+| Execution timeouts | Missing | tools run synchronously without a bound |
+| Error handling | Done | structured `ToolResult` failures; unexpected exceptions become `internal_tool_error` |
+| Execution logs | Done | `tool_executions` rows (including denials) + events |
+| Enable/disable | Missing | registry has no enable state |
+| Output validation | Missing | `output_schema` is declared but never checked |
+| Extension interface | Missing | no manifest, host or capability model for future browser/filesystem/terminal/external tools |
+
+### I. Configuration and secret management — Partial
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Centralized configuration | Done | `config.py::Settings`, provider config |
+| Environment-specific settings | Missing | one profile; no development/test/production distinction |
+| Secret isolation | Done | credentials from env only; `to_public_dict` reduces them to booleans |
+| API key validation | Missing | only presence is checked; a malformed key fails at first call |
+| Safe loading / validation | Done | `Settings.validate`, `ProviderConfig.validate`, fail-fast `ConfigError` |
+| No hardcoded credentials / no secrets in logs | Done, with a gap | CI secret scan exists; `JsonLogger` redacts by **key name** only, so a credential-shaped value inside a free-text field would be logged |
+| No secrets in Git history | Done | verified: no `.env`, key material or database files are tracked |
+
+### J. Logging, monitoring and observability — Partial
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Structured logs | Done | one JSON object per line |
+| Execution traces | Partial | in-memory bounded deque; lost on restart; no exporter |
+| Task execution metrics | Missing | no counters, durations or histograms |
+| Provider usage statistics | Missing | no aggregation of `model_invocations` |
+| Error tracking | Partial | failure events exist; no error roll-up |
+| Health endpoints | Done | `GET /v1/health` (database, tool registry, providers) |
+| Audit events | Partial | see G |
+| Diagnostic reports | Missing | no diagnostics endpoint or report |
+
+### K. API and internal communication — Partial
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| Consistent contracts | Partial | JSON envelopes are consistent; request validation is ad hoc per handler (`_body_str`, `_body_int`, …) |
+| Standardized errors | Done | `{"error": {"code", "message", "details"?}}`, no internals leaked |
+| Version compatibility | Done | everything under `/v1`; `GET /v1/version` |
+| Authentication / authorization boundaries | Partial | one shared bearer token + operator key for permission and approval changes; no per-agent identity, no rate limiting |
+| Internal event communication | Done | persisted `EventBus` with subscriber fan-out |
+| API documentation | Partial | `docs/API.md` + `GET /v1/docs` inventory; no machine-readable contract, no pagination |
+
+## 4. Cross-cutting inconsistencies and technical debt
+
+1. **Duplicated constant** — `TERMINAL_TASK_STATUSES` is defined twice
+   (`tasks/service.py`, `runtime/support.py`) and `lifecycle.machines` already
+   owns `TERMINAL_TASK_STATES`.
+2. **Non-atomic multi-writes** — `SqliteDatabase.transaction()` exists but is
+   never used: a task status write, its `task_transitions` row and its event
+   are three separate autocommitted statements.
+3. **Agent status writes are not compare-and-set** (see A).
+4. **Resume offset from a counter** — `start_index = task.tool_calls`
+   (`runtime/executor.py`) is an inference, not a checkpoint.
+5. **Untyped collaborator** — `TaskService(proposals: Any | None)`.
+6. **Import-cleanliness hacks** — `runtime/model_executor.py` ends with
+   `_ = (ModelMessage, replace, …)` to silence unused imports;
+   `providers/router.py` appends to `__all__` after the fact.
+7. **Logger redaction is key-name based only** (see I).
+8. **Event repository lacks type-set filtering and cursoring**, which an audit
+   query needs.
+9. **No pagination** on any list endpoint.
+10. **In-memory-only state** for provider health and traces.
+
+## 5. Test and CI assessment
+
+Existing (verified passing): 488 unit tests and 7 integration tests; fake
+transports for provider HTTP; restart-recovery integration test; approval
+atomicity, cancellation, persistence, configuration, router and redaction
+suites. CI (`.github/workflows/ci.yml`) runs seven jobs: format+lint, mypy,
+unit tests on 3.11 and 3.12, integration tests, a vertical-slice demo and a
+security job (stdlib-only dependency surface, pinned dev requirements, no
+committed secrets or runtime state, high-confidence secret scan).
+`.github/workflows/real-gemini.yml` is `workflow_dispatch` only.
+
+Gaps relative to the mission's testing requirements:
+
+* no multi-agent or concurrent-execution tests;
+* no queue, scheduling, retry, timeout or crash-recovery tests (the features
+  do not exist);
+* no memory tests (the feature does not exist);
+* no API contract test tying the route table to the documentation;
+* no test that the logger never emits credential-shaped values.
+
+## 6. Conclusion
+
+The control plane (agents, sessions, tasks, permissions, approvals, tools,
+providers, routing, persistence, events, API) is implemented, coherent and
+tested. The management systems that a complete agent platform needs on top of
+it — **memory**, **task scheduling/priority/dependency/timeout/retry/queue**,
+**step-level orchestration with checkpoints**, **risk classification and audit
+query**, **tool enable/disable/timeouts/extension interface**, **metrics and
+diagnostics**, **environment profiles and key validation** — are absent or
+partial. They are specified in `docs/MANAGEMENT_CORE_ROADMAP.md` and
+implemented incrementally in Phase 3.
