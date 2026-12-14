@@ -90,14 +90,23 @@ builds a `Container` holding: `settings`, `db`, `uow`, `registry`, `events`,
    - makes an **atomic conditional update** `queued → running` (prevents
      duplicate execution across threads/processes sharing the DB);
    - marks the agent `busy`;
+   - re-reads the task at every step boundary and stops if it was cancelled or
+     otherwise finalized (cooperative cancellation — see
+     [`LIFECYCLE.md`](LIFECYCLE.md#cancellation));
    - for each plan step: looks up the tool spec, reads the latest approval for
-     sensitive tools, evaluates `check_tool_permission`, and either executes
-     (schema-validated) or parks for approval, or fails the task with a
-     structured error;
-   - persists each `ToolExecution` immediately; enforces
-     `max_tool_calls_per_task`;
-   - transitions the task to `succeeded` / `failed` and releases the agent to
-     `ready`;
+     sensitive tools **matching the step's exact arguments**, evaluates
+     `check_tool_permission(agent, spec, task_id=…, arguments=…, approval=…)`,
+     and either executes (schema-validated), parks for a new approval, or
+     fails the task with a structured error; a consumed approval never
+     authorizes a repeat invocation and triggers a fresh approval request;
+   - persists each `ToolExecution` immediately; enforces the
+     `max_tool_calls_per_task` budget (atomic `increment_tool_calls`, never a
+     full-row write);
+   - transitions the task to `succeeded` / `failed` via a compare-and-set
+     (`_finalize`) that tolerates a concurrent cancel (the cancel wins) and
+     releases the agent from `busy` to `ready`;
+   - approval decisions/consumption/cancellation are atomic compare-and-set
+     updates in `tasks/approvals.py` (see [`LIFECYCLE.md`](LIFECYCLE.md#approvals));
    - wraps everything in `try/except` to fail the task with
      `runtime_error` instead of leaving it stuck in `running`.
 5. Any domain error is mapped by `errors.py` (`code`, `http_status`) to a JSON
@@ -113,7 +122,10 @@ SQLite (WAL mode, foreign keys ON, one connection guarded by a lock,
 Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
 `tool_executions`, `events`, `schema_migrations`.
 
-- `task_transitions` is an append-only history of every state change.
+- `task_transitions` is an append-only history of every state change. Status
+  writes are compare-and-set (`WHERE id = ? AND status = ?`), as are approval
+  status writes, so concurrent actors never clobber each other's terminal
+  state.
 - `tool_executions` stores the result contract of every tool call, including
   denials (`ok=false`, structured error).
 - `events` is the append-only internal event log.

@@ -32,7 +32,7 @@ returned (config output exposes only `*_configured` booleans).
 | 403 | `permission_denied` | agent not granted the tool |
 | 404 | `not_found`, `tool_not_found`, `approval_not_found` | unknown entity or route |
 | 405 | `method_not_allowed` | wrong verb for an existing path |
-| 409 | `conflict`, `invalid_transition`, `duplicate_execution`, `approval_required`, `approval_rejected`, `approval_expired` | state conflicts |
+| 409 | `conflict`, `invalid_transition`, `duplicate_execution`, `approval_required`, `approval_rejected`, `approval_expired` | state conflicts; concurrent decision/transition races surface as `409 conflict` |
 | 413 | `body_too_large` | body exceeds `AGENT_CORE_MAX_BODY_BYTES` (256 KiB default) |
 | 500 | `internal_error` | unexpected; details logged server-side only, never returned |
 | 502 | `tool_execution_failed` | reserved for tool runtime errors surfaced as exceptions |
@@ -182,18 +182,36 @@ Enqueues the task if it is `created`, then executes it. Idempotent for
 For a sensitive tool the response is `task.status = "waiting_approval"`,
 `completed = false`, `pending_approval_id = "apr_…"`.
 
+**Repeated sensitive calls.** Every sensitive tool invocation needs its own
+approval. If a task plan calls the same sensitive tool twice, the first call
+consumes the first approval (`status = "consumed"`) and the second call returns
+another `waiting_approval` with a **new** `pending_approval_id`. A consumed
+approval neither authorizes the second call nor blocks a new approval request.
+An approval is also bound to the exact arguments that were requested: an
+approval for `{"title": "A"}` never authorizes a call with `{"title": "B"}`.
+
 ### `POST /v1/tasks/{task_id}/resume`
 
 Resumes a `waiting_approval` task after its approval was decided. Still
 pending → `200` with the same pending approval; approved → executes the step
-and finishes; rejected/expired → task fails with `permission_denied`.
-Not waiting → `409 duplicate_execution`.
+(and either finishes or parks again for a subsequent sensitive step);
+rejected/expired → task fails with `permission_denied`.
+Not waiting → `409 duplicate_execution`. A task with no remaining steps (for
+example after a rejection on the final step) also returns
+`409 duplicate_execution` rather than re-failing.
 
 ### `POST /v1/tasks/{task_id}/cancel`
 
 Optional body `{"reason": "..."}`. Allowed from non-terminal states; cancels
 pending approvals → `200 {"task": {... status: "cancelled"}}`. Terminal task →
-`409 conflict`.
+`409 conflict`; a concurrent change to the task (for example the runtime
+finishing it) → `409 conflict` with `expected_status` / `current_status`.
+
+**Cancellation semantics.** Cancellation is cooperative: a tool step that is
+already running is allowed to finish and is recorded; no further step starts;
+the task stays `cancelled` even if the runtime reaches the end of the plan; and
+the agent is restored from `busy` to `ready` (a suspension is preserved). See
+[cancellation in LIFECYCLE.md](LIFECYCLE.md#cancellation).
 
 ## Approvals
 
@@ -205,7 +223,10 @@ Reading lazily expires overdue pending approvals.
 
 Header `X-Operator-Key` required. Body `{"approve": true|false, "reason": "..."}`.
 → `200 {"approval": {... status: "approved"|"rejected", "decided_by": "operator"}}`.
-Already decided → `409 conflict`; expired → `409 approval_expired`.
+Already decided → `409 conflict`; expired → `409 approval_expired`. The decision
+is an atomic compare-and-set from `pending`: of several concurrent decisions on
+one approval exactly one succeeds and the others receive `409 conflict`.
+`rejected`, `cancelled`, `expired` and `consumed` approvals are immutable.
 
 ## Tools, Events, Traces
 

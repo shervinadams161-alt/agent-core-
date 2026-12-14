@@ -40,11 +40,27 @@ bearer token can create agents, sessions and tasks; only a caller with the
 
 - Tools carry a `sensitive` flag in their `ToolSpec`. A granted sensitive
   tool cannot run until an operator explicitly approves a request scoped to
-  that task, that tool and those exact arguments.
-- Approvals are single-use: upon successful execution the approval becomes
-  `consumed`; a second sensitive call needs a new approval.
+  that task, that tool and **the exact arguments** being executed.
+- **Argument binding is enforced twice**: the runtime only looks up approvals
+  whose stored arguments are structurally equal to the step's arguments, and
+  the permission policy independently compares the approved arguments with the
+  invocation arguments (`arguments_equal`: key order ignored, arrays ordered,
+  scalars type-strict). An approval for one argument set can never authorize
+  a call with a different, missing or extra argument; an unverifiable
+  (`None`) argument set fails closed.
+- Approvals are single-use and per invocation: upon successful execution the
+  approval becomes `consumed`. A consumed approval never authorizes another
+  invocation and never blocks a new approval request — a second sensitive
+  call (even with identical arguments) gets a fresh pending approval.
+- A missing grant is always a flat denial. An approval cannot substitute for
+  a grant, and an ungranted sensitive tool never parks for approval.
+- Decisions are **atomic** (conditional `UPDATE … WHERE status = 'pending'`):
+  of two concurrent decisions exactly one wins and the other gets a
+  structured `409 conflict`. Terminal approvals (`rejected`, `cancelled`,
+  `expired`, `consumed`) are immutable; an expired approval can never be
+  approved.
 - Approvals expire (default 900 s, `AGENT_CORE_APPROVAL_TTL_SECONDS`), are
-  checked lazily on read/decide/evaluate, and cannot be decided twice.
+  checked lazily on read/decide/cancel/evaluate, and cannot be decided twice.
 - Only the operator key can decide; the bearer token alone gets `401`.
   When `AGENT_CORE_OPERATOR_KEY` is unset, grants and approvals are disabled
   entirely (`operator_key_not_configured`).
@@ -101,6 +117,12 @@ bearer token can create agents, sessions and tasks; only a caller with the
   by an exception in the executor.
 - Suspended agents cannot open sessions or create tasks, and a task queued
   before suspension fails with `agent_unavailable` instead of executing.
+- Task lifecycle changes and cancellation are compare-and-set updates
+  (`UPDATE tasks … WHERE id = ? AND status = ?`), so a concurrent cancel is
+  never overwritten by the runtime's own terminal transition and vice versa;
+  the loser receives a structured `409 conflict` (cancel) or reports the
+  winning state (runtime). A cancellation is observed at the next step
+  boundary; an already-running tool step is not interrupted (see below).
 
 ## Explicit non-goals and known gaps (honest list)
 
@@ -115,6 +137,11 @@ bearer token can create agents, sessions and tasks; only a caller with the
   sees all state. Filesystem permissions are the protection.
 - **Lazy expiry** — approvals are enforced only when read
   or evaluated; no background sweeper runs.
+- **Cooperative cancellation only** — cancelling a task stops it at the next
+  step boundary. A tool step that is already executing is **not** interrupted
+  (there is no kill/preemption signal in Phase 1), and its effects, if the
+  tool had any, are not rolled back. Only in-process, side-effect-free tools
+  exist today, so this is safe now; real side-effecting tools must revisit it.
 - **No rate limiting** on the HTTP API (unlike dev-environment's 600 req/min).
 - **No TLS** — the server speaks plain HTTP on loopback; deploy behind a TLS
   terminator if exposed.

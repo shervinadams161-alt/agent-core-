@@ -90,7 +90,8 @@ created ▶ queued ▶ running ▶ waiting_approval ──approved+resume──�
 |---|---|
 | tool not registered | `failed`, `error.code = tool_not_found` |
 | tool not granted (default-deny) | `failed`, `error.code = permission_denied`; a denial `ToolExecution` row and `tool.denied` event are recorded |
-| approval rejected / expired / cancelled / consumed | `failed`, `error.code = permission_denied` |
+| approval rejected / expired / cancelled | `failed`, `error.code = permission_denied` |
+| approval arguments mismatch (runtime-supplied args differ from the approved ones) | task re-parks and requests a fresh approval for the actual arguments (never executes the mismatched call) |
 | tool ran and failed (ToolError) | `failed`, `error.code = <tool error code>` (e.g. `division_by_zero`) |
 | tool arguments invalid | `failed`, `error.code = invalid_arguments` |
 | tool raised an unexpected exception | `failed`, `error.code = internal_tool_error` (exception message never stored) |
@@ -102,16 +103,66 @@ created ▶ queued ▶ running ▶ waiting_approval ──approved+resume──�
 In all terminal cases the agent is returned from `busy` to `ready` (unless it
 was suspended, in which case its state is left alone).
 
+## Cancellation
+
+Cancellation is **cooperative and checked at every step boundary**. The
+supported behavior is deliberately narrow and fully tested
+(`tests/unit/test_cancellation.py`, `tests/integration`):
+
+| Question | Answer |
+|---|---|
+| Is an active tool step interrupted? | **No.** A tool step that has already started runs to completion; its result is recorded (`tool_executions`) and counted (`tool_calls`). Running tool code is not preempted — there is no sandbox kill in Phase 1. |
+| Do subsequent steps start after cancellation? | **No.** After each step (and before each step) the runtime re-reads the task. A `cancelled` task stops the plan immediately; no further tool runs. |
+| What happens to a `cancelled` task when the runtime finishes? | The concurrent `cancelled` state **wins**. The runtime never overwrites it with `succeeded`/`failed` (`_finalize` tolerates the conflict) and returns `completed = false`. |
+| How is the agent restored? | From `busy` back to `ready` when the runtime observes the task is terminal. If the operator suspended the agent while the task ran, the suspension is preserved (release only acts on a `busy` agent). |
+| How does history stay consistent? | One `task_transitions` row per accepted transition (`… running → cancelled`, no `succeeded` after it); every executed step has exactly one `tool_executions` row; a step that never started has none. `tool_calls` is incremented atomically and never overwrites status (`increment_tool_calls`, not a full-row write). |
+| What if cancel races with the runtime's own terminal transition? | Both sides are compare-and-set (`UPDATE … WHERE status = <expected>`). Exactly one wins; the loser gets `409 conflict` (for an explicit cancel) or simply observes and reports the winner (for the runtime). |
+
+Cancelling a task from a terminal state → `409 conflict`. Cancelling a
+`waiting_approval` task cancels its pending approvals. Cancelling a task that is
+already `running` behind an API request is allowed; the runtime stops at the
+next step boundary.
+
 ## Approvals
 
 Approval states: `pending`, `approved`, `rejected`, `expired`, `cancelled`,
-`consumed`.
+`consumed`. Terminal states (`rejected`, `cancelled`, `expired`, `consumed`)
+are **immutable**: every status change is a conditional update
+(`UPDATE approvals … WHERE id = ? AND status = 'pending'` or
+`… AND status = 'approved'`), so an already-decided approval can never be
+rewritten.
 
-- Pending approvals expire lazily when read, decided or evaluated
-  (`now >= expires_at` → `expired`).
+- **One approval per invocation.** Every sensitive tool call needs its own
+  operator approval. A consumed approval never authorizes another invocation
+  — a second sensitive call (even with identical arguments) requests a fresh
+  approval rather than failing the task.
+- **Argument binding.** An approval is bound to the exact arguments it was
+  requested with. The runtime only considers an approval whose stored
+  arguments are structurally equal to the step's arguments
+  (`arguments_equal`: object key order ignored, arrays ordered, scalars
+  type-strict — `true ≠ 1`, `1 ≠ 1.0`; a missing/extra key never matches;
+  `None` never matches). A policy decision `approval_arguments_mismatch` is
+  treated like "needs a new approval" and re-parks the task.
+- **Task and tool scoping.** An approval is valid only for its own
+  `(task, tool)` pair. An approval for another task or tool is never
+  considered; an unverifiable/unscoped approval is rejected (fail closed).
+- **Default-deny preserved.** A tool that is not granted is denied outright
+  and never parks for approval; an approval cannot substitute for a grant.
+- **Atomic decisions.** `decide` is a compare-and-set from `pending`; of two
+  concurrent decisions on one approval exactly one wins and the other gets
+  `409 conflict`. `consume` is a compare-and-set from `approved` (single
+  consumer). `cancel` / `expire` are compare-and-set from `pending`.
+- **Expiry.** `now >= expires_at` → `expired`. Expired approvals can never be
+  approved (`409 approval_expired`); expiry is evaluated lazily on read,
+  decide, cancel and policy evaluation.
 - Only an operator (API: `X-Operator-Key`) can decide an approval.
-- An approval is scoped to one task, one tool, and single-use: after a
-  successful sensitive execution it becomes `consumed` and cannot authorize a
-  second call. A second sensitive step in the same task requires a new
-  approval.
-- Cancelling a task cancels its pending approvals.
+
+### Approval state transitions
+
+| From | Allowed to | Trigger |
+|---|---|---|
+| `pending` | `approved` / `rejected` | operator decision (atomic CAS) |
+| `pending` | `expired` | lazy expiry at `now >= expires_at` |
+| `pending` | `cancelled` | task cancelled |
+| `approved` | `consumed` | successful sensitive execution (atomic CAS, single consumer) |
+| `rejected` / `cancelled` / `expired` / `consumed` | — | terminal, immutable |

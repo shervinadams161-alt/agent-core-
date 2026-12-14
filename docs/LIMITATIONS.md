@@ -32,8 +32,15 @@ item is either a deliberate scope boundary or a gap to close in a later phase.
 - **No retries** — a failed task is terminal; there is no retry policy or
   resumable checkpoint beyond the single approval hand-off.
 - **`waiting_approval` supports one pending approval per task** at a time;
-  multi-step plans with multiple sensitive tools require an approve/resume
-  cycle per sensitive step.
+  multi-step plans with multiple sensitive tools (including the same tool
+  called more than once) require an approve/resume cycle per sensitive step.
+  Each invocation gets its own approval; a consumed approval is never reused.
+- **Cancellation is cooperative, not preemptive** — a running tool call runs
+  to completion and is recorded; only subsequent steps are skipped. There is
+  no way to interrupt or roll back an in-flight tool. (Tolerable in Phase 1:
+  all tools are safe in-process mocks.)
+- **No task-level cancellation timeout/abort signal** — a tool that blocks
+  forever blocks its executor thread until it returns.
 - **In-memory tracing** — spans are kept in a bounded deque (`max_spans`) and
   are lost on restart; no external collector/exporter.
 - **No pagination** — list endpoints return all rows up to internal limits
@@ -48,7 +55,13 @@ item is either a deliberate scope boundary or a gap to close in a later phase.
   permissions or approve sensitive tools via HTTP.
 - **No rate limiting**, **no TLS**, **no CORS** configuration.
 - **Plaintext SQLite** (no encryption at rest).
-- **Lazy approval expiry** only; no background expiry sweeper.
+- **Lazy approval expiry** only; no background expiry sweeper. Expiry is still
+  enforced on every read, decision, cancel and policy evaluation, and an
+  expired approval can never be approved.
+- **Approvals are matched by structural argument equality**, not by canonical
+  serialization. Objects compare independent of key order and scalars are
+  type-strict; array order is significant (consistent with JSON array
+  semantics) — an approval for `[a, b]` does not match `[b, a]`.
 - **No request id / correlation header propagation beyond `X-Trace-Id`** (used
   when supplied, otherwise generated for execution traces).
 
