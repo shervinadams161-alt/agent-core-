@@ -101,7 +101,7 @@ Persistence additions (migration v2 `model_router_and_providers`): `messages`
 | `events/` | Typed event contracts, persisted append-only event log, subscriber fan-out | Business decisions |
 | `persistence/` | SQLite handle, ordered idempotent migrations, repository interfaces and implementations | Business rules |
 | `runtime/` | Execute a queued task: tool plans via `SequentialRuntime`; model tasks via `ModelTaskRunner` (context → route → call → normalize → persist → gate proposals) | Define provider protocols; store credentials |
-| `providers/` | `ModelProvider` protocol, request/response models, `MockProvider`, `AnthropicProvider` (stdlib HTTP + SSE), `ProviderRegistry` with health, `ModelRouter` (deterministic selection, capabilities, explicit fallback, bounded retries), retry policy, HTTP transport abstraction | Contain agent/task business rules; decide permissions |
+| `providers/` | `ModelProvider` protocol, request/response models, `MockProvider`, `AnthropicProvider`, `GeminiProvider` (Google AI Studio; both stdlib HTTP + SSE), `ProviderRegistry` with health, `ModelRouter` (deterministic selection, capabilities, explicit fallback, bounded retries), retry policy, HTTP transport abstraction | Contain agent/task business rules; decide permissions |
 | `context/` | Phase 1 structural `ExecutionContext` + Phase 2 `ModelContextBuilder` (token budget, truncation strategies, secret redaction) | Persist state; call providers |
 | `tasks/proposals.py` | Persist model tool-call proposals, ordered per task, CAS status transitions, cancellation | Execute proposals |
 | `observability/` | Structured JSON logger (redacting known secrets), `Tracer` with trace ids and timed spans | Ship to external collectors |
@@ -235,10 +235,11 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
 - **Model providers**: implement the `ModelProvider` protocol
   (`models()`, `capabilities(model)`, `generate(request)`, `stream(request)`)
   and register it with a `ProviderConfig`; routing, health, retries, fallback,
-  persistence and proposal gating apply unchanged. `AnthropicProvider` is a
-  worked example (official provider chosen over SDKs because the runtime stays
-  stdlib-only; it speaks the Anthropic Messages HTTP API directly over
-  `urllib`). See [`PROVIDERS.md`](PROVIDERS.md).
+  persistence and proposal gating apply unchanged. `AnthropicProvider` and
+  `GeminiProvider` are worked examples (official providers chosen over SDKs
+  because the runtime stays stdlib-only; they speak the Anthropic Messages and
+  Google Gemini APIs directly over `urllib`). See [`PROVIDERS.md`](PROVIDERS.md)
+  and [`GEMINI.md`](GEMINI.md).
 - **Routing policy**: `ModelRouter` accepts default provider/model, an explicit
   `FallbackPolicy`, and per-provider `RetryPolicy` — configured through
   environment variables (`docs/CONFIGURATION.md`), not hardcoded. See

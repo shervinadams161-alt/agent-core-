@@ -7,7 +7,9 @@ a deliberate scope boundary or a gap to close in a later phase.
 ## Implemented in Phase 2 (for contrast with the list below)
 
 - `ModelProvider` protocol, `MockProvider` (deterministic offline), real
-  `AnthropicProvider` (Messages API via stdlib HTTP + SSE), `ProviderRegistry`
+  `AnthropicProvider` (Messages API via stdlib HTTP + SSE), real
+  `GeminiProvider` (Google AI Studio Gemini API via stdlib HTTP + SSE),
+  `ProviderRegistry`
   with health/cooldown, `ModelRouter` (deterministic selection, capability
   matching, explicit fallback, bounded retries with backoff, normalized errors),
   `run_with_retries`.
@@ -53,8 +55,16 @@ a deliberate scope boundary or a gap to close in a later phase.
 
 ## Provider and routing limitations
 
-- **Only two providers** — `mock` and `anthropic`. Other vendors are not
-  implemented; adding one follows `docs/PROVIDERS.md` with no router changes.
+- **Three providers** — `mock`, `anthropic` and `gemini`. Other vendors are
+  not implemented; adding one follows `docs/PROVIDERS.md` with no router
+  changes.
+- **Gemini uses the `generateContent` API surface only** — the newer
+  Interactions API, Live API, embeddings, speech and image endpoints are not
+  implemented. Thought signatures are not round-tripped, so multi-turn
+  function-calling continuations that require signature validation are out of
+  scope (single-shot generation and proposals work). The built-in model
+  catalogue is a snapshot verified 2026-12-14 and can drift; override it with
+  `AGENT_CORE_GEMINI_MODELS`.
 - **Anthropic is spoken directly over HTTP (stdlib), not via an SDK** — no
   SDK dependency; beta features, prompt caching and tool-use streaming
   subtleties beyond the implemented SSE handling are not covered.
@@ -158,6 +168,11 @@ a deliberate scope boundary or a gap to close in a later phase.
   (no network, no real credentials in CI).
 - One optional live Anthropic test exists and is **skipped** unless
   `AGENT_CORE_ANTHROPIC_API_KEY` and `AGENT_CORE_LIVE_PROVIDER_TESTS=1` are set.
+- A separate opt-in real Gemini suite (`tests/integration/real_gemini/`,
+  Group 2) is **skipped** unless `GEMINI_API_KEY` and
+  `AGENT_CORE_REAL_GEMINI_TESTS=1` are both set; CI never runs it. Gemini
+  provider unit tests with a fake HTTP transport (`test_gemini_provider.py`)
+  run in the standard offline suite with no key.
 - No load/performance test, no chaos/fault-injection beyond exploding
   tools/providers, no cross-platform test (Linux/macOS CI only), no coverage
   gate.

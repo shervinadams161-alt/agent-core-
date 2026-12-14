@@ -1,11 +1,13 @@
 # Provider integration guide
 
-This guide explains the `ModelProvider` abstraction, the two providers
-implemented in Phase 2 (a deterministic offline mock and a real Anthropic
-integration), and how to add another provider.
+This guide explains the `ModelProvider` abstraction, the three providers
+implemented (a deterministic offline mock, a real Anthropic integration, and a
+real Google Gemini integration via Google AI Studio), and how to add another
+provider.
 
 > **Implemented vs planned.** Implemented: the `ModelProvider` protocol,
 > `MockProvider`, `AnthropicProvider` (Messages API via stdlib HTTP + SSE),
+> `GeminiProvider` (Google AI Studio Gemini API via stdlib HTTP + SSE),
 > `ProviderRegistry` with health tracking, config-from-env, retries and
 > fallback. Planned / not implemented: other vendor providers, per-model cost
 > optimization, streaming fallback across candidate providers, provider-side
@@ -130,6 +132,46 @@ pulling in an SDK dependency (`requirements.txt` stays empty — CI enforces it)
 The optional live test (`tests/integration/test_live_provider_optional.py`)
 runs **only** when `AGENT_CORE_ANTHROPIC_API_KEY` and
 `AGENT_CORE_LIVE_PROVIDER_TESTS=1` are both set; CI keeps it skipped.
+
+### `GeminiProvider` (real provider — Google AI Studio)
+
+Speaks the Google Gemini API (`v1beta`) directly with `urllib.request` (no SDK
+dependency). Full guide: [`GEMINI.md`](GEMINI.md).
+
+- Registered only when `GEMINI_API_KEY` (or `AGENT_CORE_GEMINI_API_KEY`) is
+  set. Optional `AGENT_CORE_GEMINI_BASE_URL`, `AGENT_CORE_GEMINI_MODELS`,
+  `AGENT_CORE_GEMINI_ENABLED`, `AGENT_CORE_GEMINI_THINKING_LEVEL`.
+- Endpoints: `POST {base_url}/v1beta/models/{model}:generateContent` and
+  `:streamGenerateContent?alt=sse`; auth via the `x-goog-api-key` header
+  (never `?key=`), so the key never appears in URLs.
+- Default models (verified 2026-12-14): `gemini-4-hydrogen` (default),
+  `gemini-4-carbon`, `gemini-4-neon`, `gemini-3.5-flash-lite`. Model ids are
+  configuration, validated, never silently substituted; override with
+  `AGENT_CORE_GEMINI_MODELS` / `AGENT_CORE_MODEL`.
+- Request mapping: `system` → `systemInstruction`; `user`/`assistant`/`tool`
+  messages → `contents` (`model` role for assistant; `functionCall` /
+  `functionResponse` parts for tools); `tools` → `functionDeclarations` with
+  `parametersJsonSchema` (standard JSON Schema).
+- Response mapping: text parts concatenated (thought parts excluded);
+  `functionCall` parts → `ToolCallProposal`s; `finishReason` mapped
+  (`STOP→stop`, `MAX_TOKENS→length`, `SAFETY`/`RECITATION`/`BLOCKLIST`/
+  `PROHIBITED_CONTENT→content_filter`); `usageMetadata` → `ModelUsage`
+  (`thoughtsTokenCount` folded into output tokens); `responseId` →
+  `provider_request_id`; `modelVersion` → `metadata`; no pricing guessed.
+- Streaming: SSE `data:` chunks (no `[DONE]`; ends at EOF); partial failures
+  raise `ProviderStreamError`.
+- Error mapping: Google `error.status` + HTTP status → the existing taxonomy
+  (401/403/`UNAUTHENTICATED`/`PERMISSION_DENIED` → authentication, including
+  invalid-key messages on HTTP 400; 429/`RESOURCE_EXHAUSTED` → rate_limit;
+  408/504/`DEADLINE_EXCEEDED` → timeout; 5xx/`UNAVAILABLE`/`INTERNAL` →
+  unavailable; 400/404/422/`INVALID_ARGUMENT`/`NOT_FOUND` → invalid_request).
+- The API key is redacted from any reflected upstream error message and never
+  appears in logs, errors or persisted metadata.
+
+The real-Gemini suite (`tests/integration/real_gemini/`) is **Group 2** —
+skipped unless `GEMINI_API_KEY` **and** `AGENT_CORE_REAL_GEMINI_TESTS=1` are
+both set; CI keeps it skipped and has a separate manual-only workflow
+(`.github/workflows/real-gemini.yml`).
 
 ## Provider configuration
 

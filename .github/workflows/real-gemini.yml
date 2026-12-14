@@ -1,0 +1,55 @@
+name: real-gemini (manual only)
+
+# Opt-in real Google Gemini API integration tests.
+#
+# NEVER runs automatically on push or pull_request: this workflow is
+# `workflow_dispatch` only, so real API calls (and token spend) happen only
+# when a maintainer explicitly starts it from the Actions tab or via
+# `gh workflow run real-gemini.yml`.
+#
+# Prerequisite: add a repository Actions secret named GEMINI_API_KEY
+# (Settings -> Secrets and variables -> Actions), ideally a key restricted
+# to the Gemini API. The key is passed only to this single step as an env
+# var; it is never printed, echoed, or persisted.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Gemini model id (default: built-in catalogue default)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  real-gemini:
+    name: real Gemini API tests (manual)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install dev tooling
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet --disable-pip-version-check -r requirements-dev.txt
+      - name: Verify secret is configured
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::GEMINI_API_KEY secret is not configured; add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          echo "GEMINI_API_KEY secret is present (value not printed)."
+      - name: Run real Gemini integration tests (opt-in, conservative)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AGENT_CORE_REAL_GEMINI_TESTS: "1"
+          AGENT_CORE_REAL_GEMINI_MODEL: ${{ inputs.model }}
+          AGENT_CORE_GEMINI_THINKING_LEVEL: low
+        run: |
+          .venv/bin/python -m pytest tests/integration/real_gemini -v -p no:cacheprovider -rs

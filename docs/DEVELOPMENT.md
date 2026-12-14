@@ -69,9 +69,22 @@ curl -s -X POST http://127.0.0.1:8430/v1/agents \
   (`test_configuration.py`).
 - `tests/integration/` — real HTTP over an ephemeral loopback port, full state
   recovery across a fresh container on the same SQLite file, and approval
-  integrity. `test_live_provider_optional.py` is the only network-touching
-  test and is skipped unless `AGENT_CORE_ANTHROPIC_API_KEY` and
-  `AGENT_CORE_LIVE_PROVIDER_TESTS=1` are set.
+  integrity. `test_live_provider_optional.py` (Anthropic) is skipped unless
+  `AGENT_CORE_ANTHROPIC_API_KEY` and `AGENT_CORE_LIVE_PROVIDER_TESTS=1` are set.
+- `tests/integration/real_gemini/` — **Group 2** opt-in real Gemini API tests
+  (auth, basic request, metadata, streaming, error handling, runtime
+  integration). Every test is **skipped** unless `GEMINI_API_KEY` **and**
+  `AGENT_CORE_REAL_GEMINI_TESTS=1` are both set. Dedicated manual command:
+
+  ```sh
+  GEMINI_API_KEY=... AGENT_CORE_REAL_GEMINI_TESTS=1 \
+    .venv/bin/python -m pytest tests/integration/real_gemini -v
+  ```
+
+  They never run automatically in CI (see the manual-only
+  `.github/workflows/real-gemini.yml`). See [`GEMINI.md`](GEMINI.md). Gemini
+  provider unit tests with fake HTTP (`test_gemini_provider.py`) run in the
+  standard Group 1 suite with no key.
 - Every test uses a temporary SQLite database (`tmp_path`) and `log_level=ERROR`.
   Provider tests use a deterministic fake `HttpTransport` (no network, no
   real credentials).
@@ -105,6 +118,10 @@ E/F/I/UP/B/SIM/RUF, mypy strict-ish with `disallow_untyped_defs`).
 | `integration` | `pytest tests/integration` (loopback HTTP + restart recovery) |
 | `vertical-slice` | `python -m agent_core demo` and asserts the resulting JSON report |
 | `security` | runtime deps stay empty, dev deps pinned, no committed secrets/state/keys, secret-pattern scan |
+
+`real-gemini.yml` is a separate **`workflow_dispatch`-only** workflow (never
+runs on push/PR) that runs `tests/integration/real_gemini` using the
+`GEMINI_API_KEY` Actions secret when a maintainer starts it manually.
 
 ## Conventions
 

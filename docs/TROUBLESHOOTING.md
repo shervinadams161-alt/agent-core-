@@ -121,6 +121,28 @@ Normalized error codes on the task and in `model_invocations.error_code`:
 - `provider_stream_interrupted` — failure after partial streamed output. Not
   retried (partial output is never duplicated).
 
+## Gemini provider: auth / rate limit / unavailable / invalid model
+
+- **Auth (`provider_authentication_failed`)**: check `GEMINI_API_KEY` is set
+  in the process environment and valid. Google rejects *unrestricted standard*
+  keys for the Gemini API — restrict an old `AIza…` key to the Gemini API or
+  create a new auth key (`AQ.…`) in Google AI Studio. An invalid-key message
+  that arrives on HTTP 400 is still classified as `authentication`, and the
+  key is redacted from the stored `cause`.
+- **Invalid model (`provider_invalid_request`)**: the model id is not
+  available to your key or is misspelled. This provider never substitutes a
+  model. Check `available_model_names()` (read-only `GET /v1beta/models`) and
+  set `AGENT_CORE_GEMINI_MODELS` / `AGENT_CORE_MODEL` to an available id.
+- **Rate limit (`provider_rate_limited`, HTTP 429 / `RESOURCE_EXHAUSTED`)**:
+  quota exhausted; wait `retry_after_seconds` or inspect your AI Studio
+  quota.
+- **Empty text with `finish_reason: length`**: `maxOutputTokens` was spent on
+  thinking tokens; raise `max_output_tokens` or set
+  `AGENT_CORE_GEMINI_THINKING_LEVEL=low`.
+- **Real Gemini tests all skipped**: both `GEMINI_API_KEY` and
+  `AGENT_CORE_REAL_GEMINI_TESTS=1` are required; see
+  [`GEMINI.md`](GEMINI.md).
+
 ## Streaming issues
 
 - Streaming with a non-streaming model fails with `unsupported_capability`.

@@ -58,6 +58,22 @@ Registered only when `AGENT_CORE_ANTHROPIC_API_KEY` is set.
 | `AGENT_CORE_ANTHROPIC_MODELS` | built-in defaults | Comma-separated model names; unknown names get conservative 200k/64k capabilities |
 | `AGENT_CORE_ANTHROPIC_ENABLED` | `true` | Boolean; `false` registers the provider disabled (unavailable) |
 
+### Gemini provider (real — Google AI Studio)
+
+Registered only when `GEMINI_API_KEY` (or the `AGENT_CORE_GEMINI_API_KEY`
+alias) is set. See [`GEMINI.md`](GEMINI.md) for setup and the opt-in real test
+suite.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `GEMINI_API_KEY` | unset | Secret. Supplied via environment/secrets only; also accepted as `AGENT_CORE_GEMINI_API_KEY` |
+| `AGENT_CORE_GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Must be `http(s)://…` |
+| `AGENT_CORE_GEMINI_MODELS` | built-in defaults | Comma-separated model names; unknown names get conservative 1M/64K capabilities |
+| `AGENT_CORE_GEMINI_ENABLED` | `true` | Boolean; `false` registers the provider disabled (unavailable) |
+| `AGENT_CORE_GEMINI_THINKING_LEVEL` | unset | `minimal` \| `low` \| `medium` \| `high` \| `xhigh` (sent as `thinkingConfig.thinkingLevel`) |
+| `AGENT_CORE_REAL_GEMINI_TESTS` | unset | `1` opts in to the real Gemini integration tests (together with `GEMINI_API_KEY`); never set in CI |
+| `AGENT_CORE_REAL_GEMINI_MODEL` | catalogue default | Model id for real tests only |
+
 Per-provider programmatic `ProviderConfig` fields (not all exposed as env
 vars in Phase 2): `timeout_seconds`, `max_output_tokens`, `max_retries`,
 `retry_base_delay_seconds`, `retry_max_delay_seconds`, `failure_threshold`

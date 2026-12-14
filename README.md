@@ -12,8 +12,10 @@ proposal** that must pass the existing permission and approval gate.
 router and AI provider integration on top of it:
 
 - **Providers**: a `ModelProvider` interface, a deterministic offline `mock`
-  provider, and a real **Anthropic** provider (Messages API over stdlib HTTP,
-  no SDK dependency). Providers are replaceable and registered by name.
+  provider, a real **Anthropic** provider (Messages API over stdlib HTTP, no
+  SDK dependency), and a real **Google Gemini** provider via Google AI Studio
+  (Gemini API over stdlib HTTP + SSE, no SDK dependency). Providers are
+  replaceable and registered by name. See [`docs/GEMINI.md`](docs/GEMINI.md).
 - **Routing**: deterministic `ModelRouter` selecting provider/model by explicit
   request, agent preference, default, availability/health, capabilities,
   context-window requirements, output limits, streaming/structured/tool support
@@ -81,9 +83,23 @@ curl -s -X POST http://127.0.0.1:8430/v1/agents \
 Configure a real provider (credentials only via environment; never committed):
 
 ```sh
+# Anthropic
 export AGENT_CORE_ANTHROPIC_API_KEY=...       # NOT stored in this repo
 export AGENT_CORE_MODEL_PROVIDER=anthropic
 export AGENT_CORE_MODEL=claude-sonnet-5-5
+
+# Google Gemini via Google AI Studio (GEMINI_API_KEY is read from the env only)
+export GEMINI_API_KEY=...                    # NOT stored in this repo
+export AGENT_CORE_MODEL_PROVIDER=gemini
+export AGENT_CORE_MODEL=gemini-4-hydrogen    # model is configurable, never hardcoded
+```
+
+Run the **opt-in real Gemini integration tests** (skipped unless both the key
+and the explicit opt-in flag are set; never runs in CI):
+
+```sh
+GEMINI_API_KEY=... AGENT_CORE_REAL_GEMINI_TESTS=1 \
+  .venv/bin/python -m pytest tests/integration/real_gemini -v
 ```
 
 Copy `.env.example` for the full set of environment variables.
@@ -96,7 +112,7 @@ agent_core/
   tasks/           task creation, plan/model-task validation, transitions, history, approvals, proposals
   sessions/        session lifecycle bound to an agent + persisted conversation transcript
   context/         structural context AND model context (budget, truncation, secret redaction)
-  providers/       ModelProvider interface, mock + Anthropic providers, registry+health, router, retries, HTTP
+  providers/       ModelProvider interface, mock + Anthropic + Gemini providers, registry+health, router, retries, HTTP
   tools/           tool contracts, registry, schema validation, safe built-in tools
   permissions/     default-deny policy, sensitive-tool approval decisions
   events/          internal event contracts, persisted append-only event bus
@@ -110,10 +126,12 @@ agent_core/
   errors.py        error taxonomy mapped to HTTP status codes
 tests/
   unit/            fast tests (no sockets, no network; mocked HTTP for providers)
-  integration/     real-socket HTTP tests, restart recovery, optional live-provider test
+  integration/     real-socket HTTP tests, restart recovery, optional live-provider tests
+                   (real_gemini/ is opt-in Group 2, skipped without key + explicit flag)
 docs/              ARCHITECTURE, API, LIFECYCLE, SECURITY, DEVELOPMENT, LIMITATIONS,
-                   PROVIDERS, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE, TROUBLESHOOTING
-.github/workflows/ ci.yml (lint, typecheck, unit, integration, vertical slice, security)
+                   PROVIDERS, GEMINI, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE, TROUBLESHOOTING
+.github/workflows/ ci.yml (lint, typecheck, unit, integration, vertical slice, security),
+                   real-gemini.yml (manual-only opt-in real Gemini tests)
 ```
 
 ## How the two runtimes work
@@ -145,7 +163,8 @@ Restart the process against the same SQLite file and the state is still there
 | [`docs/SECURITY.md`](docs/SECURITY.md) | security model, trust boundaries, proposal gating, secret handling |
 | [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | known limitations and missing functionality (implemented vs planned) |
 | [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | local setup, tests, CI, conventions |
-| [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | provider integration guide (mock + Anthropic, adding a provider) |
+| [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | provider integration guide (mock + Anthropic + Gemini, adding a provider) |
+| [`docs/GEMINI.md`](docs/GEMINI.md) | Google Gemini / AI Studio setup, key + model config, opt-in real tests, limits, rotation |
 | [`docs/ROUTING.md`](docs/ROUTING.md) | model routing guide (selection, capabilities, fallback, explanations) |
 | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | configuration reference (all environment variables) |
 | [`docs/REQUEST_LIFECYCLE.md`](docs/REQUEST_LIFECYCLE.md) | end-to-end request lifecycle for model tasks |
@@ -157,9 +176,9 @@ Restart the process against the same SQLite file and the state is still there
   `http.server`, provider HTTP via `urllib.request`. Dev tooling (pytest, ruff,
   mypy) is pinned in `requirements-dev.txt`; CI fails if `requirements.txt`
   gains a dependency.
-- No secrets in source: tokens/operator keys/API keys come from environment
-  variables only and are never logged or returned by the API. Model invocation
-  metadata never stores prompt text or credentials.
+- No secrets in source: tokens/operator keys/API keys (`ANTHROPIC`, `GEMINI`)
+  come from environment variables only and are never logged or returned by the
+  API. Model invocation metadata never stores prompt text or credentials.
 - No silent model substitution: fallback happens only when explicitly
   configured; otherwise routing fails with a clear error.
 - No shell execution, no host filesystem/network access from tools.

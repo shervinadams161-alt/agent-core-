@@ -185,8 +185,10 @@ bearer token can create agents, sessions and tasks; only a caller with the
   `API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|OPERATOR_KEY`,
   length ≥ 6) and the configured API token/operator key, plus credential-
   shaped patterns (`sk-…`, `sk-ant-…`, `gh[pousr]_…`, `xox[baprs]-…`, `AKIA…`,
-  `Bearer …`) with `[redacted]` in message content, tool-call arguments and
-  the system prompt. This is a best-effort safety net, **not** a guarantee:
+  `AIza…` / `AQ.…` Google keys, `Bearer …`) with `[redacted]` in message
+  content, tool-call arguments and the system prompt. The Gemini provider's
+  `GEMINI_API_KEY` is also passed explicitly as an extra secret by the
+  composition root. This is a best-effort safety net, **not** a guarantee:
   secrets should never be placed in prompts; configuration is the supported
   channel for credentials.
 - **System instructions stay separate from user messages.** The agent's
@@ -225,8 +227,8 @@ bearer token can create agents, sessions and tasks; only a caller with the
   `.env.example` documents variable names and non-secret defaults only
   (credentials commented out as placeholders like `replace-with-...`). CI
   scans for committed secrets/env/db files and enforces an empty
-  `requirements.txt` (stdlib-only runtime; the Anthropic provider uses
-  `urllib` rather than an SDK dependency).
+  `requirements.txt` (stdlib-only runtime; the Anthropic and Gemini
+  providers use `urllib` rather than an SDK dependency).
 
 ## Explicit non-goals and known gaps (honest list)
 
