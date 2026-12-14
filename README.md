@@ -25,3 +25,7 @@ Run `python -m unittest discover -s tests -v`, `python -m examples.basic`, and `
 ## Knowledge and research
 
 `agent_knowledge` provides scoped local ingestion, versioned chunk indexing, lexical/semantic retrieval, research plans, evidence tracking, and a structured RAG pipeline. Run `python -m examples.knowledge`. Sources are untrusted data; citation validation does not prove factual correctness. No live web research is included. See [knowledge and research documentation](docs/knowledge.md).
+
+## Model intelligence and routing
+
+`agent_models` provides provider/model metadata, capability-aware routing, budgets, circuit breakers and sanitized performance history. It includes a bridge to the knowledge RAG answer interface. Run `python -m examples.models` for a synthetic local example. **No real provider connectivity has been verified.** See [model routing documentation](docs/model-routing.md).
