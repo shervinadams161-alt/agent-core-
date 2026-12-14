@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Protocol, overload
 
 
 class Clock(Protocol):
@@ -29,6 +29,14 @@ def parse_iso(value: str) -> datetime:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+@overload
+def format_iso(value: datetime) -> str: ...
+
+
+@overload
+def format_iso(value: None) -> None: ...
 
 
 def format_iso(value: datetime | None) -> str | None:
