@@ -13,10 +13,10 @@ two concurrent workers cannot both execute the same task.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
-from ..clock import Clock, SystemClock
+from ..clock import Clock, SystemClock, format_iso
 from ..errors import ConflictError, DuplicateExecutionError, NotFoundError, ValidationError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
@@ -155,7 +155,20 @@ class TaskService:
         task_machine().require(task.status, target)
         now = self._clock.now()
         updated = task.with_status(target, at=now, reason=reason, result=result, error=error)
-        self._uow.tasks.update(updated)
+        # Atomic compare-and-set on the status we validated against.  If a
+        # concurrent actor (for example a cancel) changed the task first, this
+        # write must not clobber it: surface a structured conflict instead.
+        if not self._uow.tasks.transition(updated, expected_status=task.status):
+            current = self.get(task_id)
+            raise ConflictError(
+                f"task {task_id} changed concurrently "
+                f"(expected {task.status.value}, found {current.status.value})",
+                details={
+                    "task_id": task_id,
+                    "expected_status": task.status.value,
+                    "current_status": current.status.value,
+                },
+            )
         self._uow.tasks.add_transition(
             TaskTransition(
                 id=None,
@@ -281,14 +294,11 @@ class TaskService:
         return self.get(task_id)
 
     def mark_tool_call(self, task_id: str, count: int = 1) -> Task:
-        task = self.get(task_id)
-        updated = replace(
-            task,
-            tool_calls=task.tool_calls + count,
-            updated_at=self._clock.now(),
+        """Atomically increment the tool-call counter (never overwrites status)."""
+        self._uow.tasks.increment_tool_calls(
+            task_id, delta=count, now=format_iso(self._clock.now())
         )
-        self._uow.tasks.update(updated)
-        return updated
+        return self.get(task_id)
 
     def cancel(
         self,
@@ -298,6 +308,13 @@ class TaskService:
         actor: str = "operator",
         trace_id: str | None = None,
     ) -> Task:
+        """Cancel a task from any non-terminal state.
+
+        The transition is an atomic compare-and-set, so it races safely with
+        the runtime finishing the task: whoever commits first wins and the
+        other receives a structured conflict.  Pending approvals are cancelled
+        only after the task itself is cancelled.
+        """
         task = self.get(task_id)
         if task.status in TERMINAL_TASK_STATUSES:
             raise ConflictError(

@@ -1,8 +1,20 @@
 """Operator approval requests for sensitive tool operations.
 
-An approval is scoped to exactly one (agent, session, task, tool, arguments)
-tuple.  Only an operator decides it (the HTTP API requires the operator key);
-agents cannot decide their own approvals.
+An approval is scoped to exactly one (agent, session, task, tool, **exact
+arguments**) tuple and authorizes a single invocation.  Only an operator
+decides it (the HTTP API requires the operator key); agents cannot decide
+their own approvals.
+
+State transitions are **atomic conditional updates** over SQLite
+(``UPDATE approvals ... WHERE id = ? AND status = ?``):
+
+* of two concurrent decisions on one pending approval, exactly one wins and
+  the other receives ``ConflictError`` (HTTP 409);
+* an approval that has reached a terminal state (``rejected``, ``cancelled``,
+  ``expired``, ``consumed``) can never be rewritten;
+* an expired pending approval can never be approved — the decision path first
+  attempts a conditional ``pending -> expired`` transition and fails with
+  ``ApprovalExpiredError``.
 """
 
 from __future__ import annotations
@@ -10,7 +22,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from ..clock import Clock, SystemClock
+from ..clock import Clock, SystemClock, format_iso
 from ..errors import (
     ApprovalExpiredError,
     ApprovalNotFoundError,
@@ -21,6 +33,7 @@ from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..ids import approval_id as new_approval_id
 from ..models import Approval, ApprovalStatus
+from ..permissions.policy import arguments_equal
 from ..persistence.repositories import UnitOfWork
 
 DEFAULT_APPROVAL_TTL_SECONDS = 900
@@ -40,6 +53,7 @@ class ApprovalService:
         self._clock = clock or SystemClock()
         self._default_ttl = default_ttl_seconds
 
+    # -- creation -----------------------------------------------------------
     def request(
         self,
         *,
@@ -80,7 +94,7 @@ class ApprovalService:
                     "task_id": task_id,
                     "agent_id": agent_id,
                     "tool_name": tool_name,
-                    "expires_at": approval.expires_at.isoformat(),
+                    "expires_at": format_iso(approval.expires_at),
                 },
                 trace_id=trace_id,
                 occurred_at=now,
@@ -88,6 +102,7 @@ class ApprovalService:
         )
         return approval
 
+    # -- queries ------------------------------------------------------------
     def get(self, approval_id: str) -> Approval:
         approval = self._uow.approvals.get(approval_id)
         if approval is None:
@@ -96,64 +111,86 @@ class ApprovalService:
             )
         return self._expire_if_needed(approval)
 
-    def latest_for_task_tool(self, task_id: str, tool_name: str) -> Approval | None:
-        approvals = self._uow.approvals.list(task_id=task_id)
-        matching = [self._expire_if_needed(a) for a in approvals if a.tool_name == tool_name]
-        return matching[-1] if matching else None
+    def latest_for_task_tool(
+        self, task_id: str, tool_name: str, *, arguments: dict[str, Any] | None = None
+    ) -> Approval | None:
+        """Return the most recent approval for (task, tool) — optionally for exact arguments.
 
-    def pending_for_task(self, task_id: str) -> Approval | None:
-        """Return a still-pending (and unexpired) approval for the task, if any."""
+        When ``arguments`` is given, only approvals whose stored arguments match
+        structurally (see :func:`agent_core.permissions.policy.arguments_equal`)
+        are considered, so an approval for one argument set is never returned
+        for another.
+        """
+        approvals = self._uow.approvals.list(task_id=task_id)
+        matches = [
+            self._expire_if_needed(a)
+            for a in approvals
+            if a.tool_name == tool_name
+            and (arguments is None or arguments_equal(a.arguments, arguments))
+        ]
+        return matches[-1] if matches else None
+
+    def pending_for_task(
+        self, task_id: str, *, tool_name: str | None = None, arguments: dict[str, Any] | None = None
+    ) -> Approval | None:
+        """Return a still-pending (and unexpired) approval for the task.
+
+        Optionally narrowed to one tool and one exact argument set.
+        """
         for approval in self._uow.approvals.list(task_id=task_id, status=ApprovalStatus.PENDING):
-            if self._expire_if_needed(approval).status is ApprovalStatus.PENDING:
-                return approval
+            current = self._expire_if_needed(approval)
+            if current.status is not ApprovalStatus.PENDING:
+                continue
+            if tool_name is not None and current.tool_name != tool_name:
+                continue
+            if arguments is not None and not arguments_equal(current.arguments, arguments):
+                continue
+            return current
         return None
 
-    def consume(self, approval_id: str, *, actor: str = "runtime") -> Approval:
-        """Mark an approved, single-use approval as consumed after execution."""
-        approval = self.get(approval_id)
-        if approval.status is not ApprovalStatus.APPROVED:
-            raise ConflictError(
-                f"only an approved approval can be consumed (status={approval.status.value})",
-                details={"approval_id": approval_id},
-            )
-        consumed = Approval(
-            id=approval.id,
-            agent_id=approval.agent_id,
-            task_id=approval.task_id,
-            session_id=approval.session_id,
-            tool_name=approval.tool_name,
-            arguments=approval.arguments,
-            status=ApprovalStatus.CONSUMED,
-            reason=approval.reason,
-            requested_at=approval.requested_at,
-            expires_at=approval.expires_at,
-            decided_at=approval.decided_at,
-            decided_by=approval.decided_by,
-            decision_reason=approval.decision_reason,
+    def list(
+        self, *, task_id: str | None = None, status: ApprovalStatus | None = None
+    ) -> list[Approval]:
+        approvals = self._uow.approvals.list(task_id=task_id, status=status)
+        return [self._expire_if_needed(a) for a in approvals]
+
+    # -- atomic state transitions --------------------------------------------
+    def _transition(
+        self,
+        approval: Approval,
+        *,
+        from_status: ApprovalStatus,
+        to_status: ApprovalStatus,
+        decided_at: str | None = None,
+        decided_by: str | None = None,
+        decision_reason: str | None = None,
+    ) -> bool:
+        """Attempt a conditional status change; True iff this caller won it."""
+        return self._uow.approvals.transition_status(
+            approval.id,
+            from_status=from_status,
+            to_status=to_status,
+            decided_at=decided_at,
+            decided_by=decided_by,
+            decision_reason=decision_reason,
         )
-        self._uow.approvals.update(consumed)
-        return consumed
 
     def _expire_if_needed(self, approval: Approval) -> Approval:
-        if approval.status is ApprovalStatus.PENDING and self._clock.now() >= approval.expires_at:
-            expired = Approval(
-                id=approval.id,
-                agent_id=approval.agent_id,
-                task_id=approval.task_id,
-                session_id=approval.session_id,
-                tool_name=approval.tool_name,
-                arguments=approval.arguments,
-                status=ApprovalStatus.EXPIRED,
-                reason=approval.reason,
-                requested_at=approval.requested_at,
-                expires_at=approval.expires_at,
-                decided_at=self._clock.now(),
-                decided_by="system",
-                decision_reason="expired before decision",
-            )
-            self._uow.approvals.update(expired)
-            return expired
-        return approval
+        if approval.status is not ApprovalStatus.PENDING:
+            return approval
+        if self._clock.now() < approval.expires_at:
+            return approval
+        now = self._clock.now()
+        self._transition(
+            approval,
+            from_status=ApprovalStatus.PENDING,
+            to_status=ApprovalStatus.EXPIRED,
+            decided_at=format_iso(now),
+            decided_by="system",
+            decision_reason="expired before decision",
+        )
+        # Re-read: the value is authoritative whether this call won the race or not.
+        return self._uow.approvals.get(approval.id) or approval
 
     def decide(
         self,
@@ -164,33 +201,63 @@ class ApprovalService:
         decision_reason: str | None = None,
         trace_id: str | None = None,
     ) -> Approval:
-        approval = self._expire_if_needed(self.get(approval_id))
+        """Atomically decide a pending approval.
+
+        Exactly one concurrent caller transitions ``pending -> approved|
+        rejected``; everyone else gets a structured conflict (409) or
+        ``ApprovalExpiredError`` when the approval has expired.
+        """
+        approval = self.get(approval_id)  # may lazily expire it
+        now = self._clock.now()
+
         if approval.status is ApprovalStatus.EXPIRED:
             raise ApprovalExpiredError(
                 f"approval expired: {approval_id}", details={"approval_id": approval_id}
             )
-        if approval.status is not ApprovalStatus.PENDING:
-            raise ConflictError(
-                f"approval already decided: {approval.status.value}",
-                details={"approval_id": approval_id, "status": approval.status.value},
+        if approval.status is ApprovalStatus.PENDING and now >= approval.expires_at:
+            # Expired but not swept yet: attempt the pending -> expired CAS,
+            # then fail with the dedicated error regardless of who won.
+            self._transition(
+                approval,
+                from_status=ApprovalStatus.PENDING,
+                to_status=ApprovalStatus.EXPIRED,
+                decided_at=format_iso(now),
+                decided_by="system",
+                decision_reason="expired before decision",
             )
-        now = self._clock.now()
-        decided = Approval(
-            id=approval.id,
-            agent_id=approval.agent_id,
-            task_id=approval.task_id,
-            session_id=approval.session_id,
-            tool_name=approval.tool_name,
-            arguments=approval.arguments,
-            status=ApprovalStatus.APPROVED if approve else ApprovalStatus.REJECTED,
-            reason=approval.reason,
-            requested_at=approval.requested_at,
-            expires_at=approval.expires_at,
-            decided_at=now,
+            raise ApprovalExpiredError(
+                f"approval expired: {approval_id}", details={"approval_id": approval_id}
+            )
+        if approval.status is not ApprovalStatus.PENDING:
+            raise self._already_decided(approval)
+
+        target = ApprovalStatus.APPROVED if approve else ApprovalStatus.REJECTED
+        won = self._transition(
+            approval,
+            from_status=ApprovalStatus.PENDING,
+            to_status=target,
+            decided_at=format_iso(now),
             decided_by=actor,
             decision_reason=decision_reason,
         )
-        self._uow.approvals.update(decided)
+        if not won:
+            # Lost the race: re-read and report what the winner decided.
+            current = self._uow.approvals.get(approval_id)
+            if current is None:
+                raise ApprovalNotFoundError(
+                    f"approval not found: {approval_id}", details={"approval_id": approval_id}
+                )
+            if current.status is ApprovalStatus.EXPIRED:
+                raise ApprovalExpiredError(
+                    f"approval expired: {approval_id}", details={"approval_id": approval_id}
+                )
+            raise self._already_decided(current)
+
+        decided = self._uow.approvals.get(approval_id)
+        if decided is None:  # pragma: no cover - defensive
+            raise ApprovalNotFoundError(
+                f"approval not found: {approval_id}", details={"approval_id": approval_id}
+            )
         self._events.emit(
             Event(
                 event_type=EventType.APPROVAL_DECIDED,
@@ -209,31 +276,67 @@ class ApprovalService:
         )
         return decided
 
+    @staticmethod
+    def _already_decided(approval: Approval) -> ConflictError:
+        return ConflictError(
+            f"approval already decided: {approval.status.value}",
+            details={"approval_id": approval.id, "status": approval.status.value},
+        )
+
+    def consume(self, approval_id: str, *, actor: str = "runtime") -> Approval:
+        """Mark an approved, single-use approval as consumed after execution.
+
+        Atomic: two concurrent consumers cannot both succeed.
+        """
+        approval = self.get(approval_id)
+        now = self._clock.now()
+        if approval.status is not ApprovalStatus.APPROVED:
+            raise ConflictError(
+                f"only an approved approval can be consumed (status={approval.status.value})",
+                details={"approval_id": approval_id},
+            )
+        won = self._transition(
+            approval,
+            from_status=ApprovalStatus.APPROVED,
+            to_status=ApprovalStatus.CONSUMED,
+            decided_at=format_iso(now),
+            decided_by=approval.decided_by,
+            decision_reason=approval.decision_reason,
+        )
+        if not won:
+            current = self._uow.approvals.get(approval_id)
+            raise ConflictError(
+                "approval is no longer approved: consumed concurrently",
+                details={
+                    "approval_id": approval_id,
+                    "status": current.status.value if current else "unknown",
+                },
+            )
+        consumed = self._uow.approvals.get(approval_id)
+        if consumed is None:  # pragma: no cover - defensive
+            raise ApprovalNotFoundError(
+                f"approval not found: {approval_id}", details={"approval_id": approval_id}
+            )
+        return consumed
+
     def cancel_pending_for_task(self, task_id: str, *, actor: str = "system") -> int:
+        """Cancel all pending approvals of a task atomically, one CAS per row."""
         now = self._clock.now()
         cancelled = 0
         for approval in self._uow.approvals.list(task_id=task_id, status=ApprovalStatus.PENDING):
-            updated = Approval(
-                id=approval.id,
-                agent_id=approval.agent_id,
-                task_id=approval.task_id,
-                session_id=approval.session_id,
-                tool_name=approval.tool_name,
-                arguments=approval.arguments,
-                status=ApprovalStatus.CANCELLED,
-                reason=approval.reason,
-                requested_at=approval.requested_at,
-                expires_at=approval.expires_at,
-                decided_at=now,
+            # A pending row that is already past its expiry is expired, not
+            # cancelled: sweep it first so the terminal state is truthful.
+            current = self._expire_if_needed(approval)
+            if current.status is not ApprovalStatus.PENDING:
+                continue
+            won = self._transition(
+                current,
+                from_status=ApprovalStatus.PENDING,
+                to_status=ApprovalStatus.CANCELLED,
+                decided_at=format_iso(now),
                 decided_by=actor,
                 decision_reason="task cancelled",
             )
-            self._uow.approvals.update(updated)
-            cancelled += 1
+            if won:
+                cancelled += 1
         return cancelled
-
-    def list(
-        self, *, task_id: str | None = None, status: ApprovalStatus | None = None
-    ) -> list[Approval]:
-        approvals = self._uow.approvals.list(task_id=task_id, status=status)
-        return [self._expire_if_needed(a) for a in approvals]
