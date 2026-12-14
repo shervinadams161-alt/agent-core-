@@ -30,11 +30,14 @@ jobs:
         run: python -m compileall -q agent_core tests scripts examples
       - name: Run offline test suite
         run: python -m unittest discover -v
-      - name: Run deterministic reasoning examples
+      - name: Run deterministic reasoning and memory examples
         run: |
           python examples/goal_workflow.py
           python examples/constrained_plan.py
+          python examples/layered_memory.py
       - name: Smoke-test Phase 4 benchmark
         run: python scripts/bench_phase4.py --repetitions 1 --tasks 50
       - name: Smoke-test Phase 5 benchmark
         run: python scripts/bench_phase5.py --repetitions 1 --tasks 50
+      - name: Smoke-test Phase 7 memory benchmark
+        run: python scripts/bench_phase7_memory.py --repetitions 1 --records 50 --queries 3

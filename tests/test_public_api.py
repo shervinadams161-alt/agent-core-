@@ -13,6 +13,8 @@ class TestPublicAPI(unittest.TestCase):
             "Orchestrator", "Task", "TaskStatus", "PersistenceError", "PlanningError", "StateError",
             "GoalManager", "PlanningEngine", "GoalRunner", "PlanExecutor", "ReasoningConfig",
             "SecretRedactor", "validate_input", "validate_timeout",
+            "MemoryLayer", "MemoryRecord", "MemoryQuery", "FileMemoryStorage",
+            "HybridMemoryRetriever", "MemoryConflictError", "RetentionPolicy",
         ):
             with self.subTest(name=name):
                 self.assertTrue(hasattr(agent_core, name))

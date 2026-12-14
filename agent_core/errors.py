@@ -50,3 +50,7 @@ class PlanningError(AgentCoreError):
 
 class PersistenceError(AgentCoreError):
     """Persistence layer failure (corrupt data, IO error)."""
+
+
+class MemoryConflictError(AgentCoreError):
+    """A memory write conflicted with an existing version or fact."""
