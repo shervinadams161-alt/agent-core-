@@ -1,11 +1,12 @@
-"""Tool ecosystem upgrades: idempotency store, health monitoring, and dependency cycle validation."""
+"""Tool ecosystem upgrades: idempotency store, health monitoring, and dependency
+cycle validation."""
 
 from __future__ import annotations
 
 import threading
-import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from ..errors import ValidationError
 
@@ -130,12 +131,13 @@ class SqliteToolIdempotencyStore:
 
         payload = json.dumps(result, sort_keys=True)
         now_iso = datetime.now(UTC).isoformat()
-        with self._lock:
-            with self._db.transaction() as conn:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO tool_idempotency (scope_key, tool_name, result_json, created_at)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (key, tool_name, payload, now_iso),
+        with self._lock, self._db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO tool_idempotency (
+                    scope_key, tool_name, result_json, created_at
                 )
+                VALUES (?, ?, ?, ?)
+                """,
+                (key, tool_name, payload, now_iso),
+            )

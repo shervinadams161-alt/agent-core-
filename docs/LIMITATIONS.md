@@ -133,9 +133,14 @@ later phase.
   filesystem, network or arbitrary code execution tool exists; no real
   external publication/notification integration exists. The extension host is
   the admission path for such tools, not an implementation of any of them.
-- **Semantic memory** — memory records exist (Increment 2) but retrieval is
-  lexical only: no embeddings, no vector store, no semantic similarity, no
-  automatic summarisation or knowledge base.
+- **Semantic memory** — the default hybrid retriever combines BM25 with a
+  deterministic local feature-hashing embedding (word unigrams and character
+  trigrams). It is not a pretrained or neural semantic model and does not
+  reliably identify synonyms or support cross-lingual matching. There is no
+  vector store or hosted embedding service. `AGENT_CORE_EMBEDDING_PROVIDER=none`
+  selects BM25-only retrieval and disables embedding-based duplicate
+  consolidation. Automatic summarisation and a knowledge base are not
+  implemented.
 - **Real external side effects via models** — a model can propose only tools
   the agent already has granted, and only the safe mock tools exist today, so
   model output cannot cause real side effects in this phase.

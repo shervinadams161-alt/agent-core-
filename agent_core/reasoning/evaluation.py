@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Protocol, runtime_checkable
 
 from agent_core.errors import ValidationError
-from agent_core.reasoning.models import EvaluationCriteria, EvaluationResult
 from agent_core.reasoning._validators import validate_input
+from agent_core.reasoning.models import EvaluationCriteria, EvaluationResult
 
 
 @runtime_checkable

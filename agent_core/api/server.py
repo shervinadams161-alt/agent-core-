@@ -41,9 +41,9 @@ from ..observability.context import (
     reset_request_id,
     validate_request_id,
 )
-from .router import Request, Response, Router, _MethodNotAllowed, parse_query
 from ..permissions.authorization import AuthorizationPolicy
 from .openapi import spec_for
+from .router import Request, Response, Router, _MethodNotAllowed, parse_query
 from .routes import PUBLIC_PATHS, build_router
 
 if TYPE_CHECKING:

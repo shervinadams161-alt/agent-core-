@@ -77,9 +77,9 @@ thread pool so different agents run concurrently, and recovery of agents left
 
 Out of scope (deliberately not implemented): autonomous multi-agent
 orchestration, autonomous planning loops, browsers, shell/terminal access,
-arbitrary code execution, real external side-effect tools, semantic (embedding)
-memory retrieval, multi-process workers, production deployment automation. The
-built-in tools remain safe mock tools (`echo`, `time.now`, `math.evaluate`,
+arbitrary code execution, real external side-effect tools, neural or hosted
+semantic memory embeddings, vector databases, multi-process workers, production
+deployment automation. The built-in tools remain safe mock tools (`echo`, `time.now`, `math.evaluate`,
 `text.summarize`, plus the sensitive `mock.publish_report`), joined by the
 grant-gated `memory.remember` and `memory.recall`.
 

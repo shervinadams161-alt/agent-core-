@@ -53,8 +53,8 @@ from ..ids import (
 from ..ids import (
     model_request_id as new_request_id,
 )
-from ..memory.permissions import MemoryActor
 from ..memory.hybrid import ContextOptimizer, HybridMemoryRetriever
+from ..memory.permissions import MemoryActor
 from ..memory.service import MemoryService
 from ..models import (
     TERMINAL_PROPOSAL_STATUSES,

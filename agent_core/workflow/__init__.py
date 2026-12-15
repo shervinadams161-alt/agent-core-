@@ -19,7 +19,7 @@ __all__ = [
     "WorkflowRunResult",
     "WorkflowSpec",
     "WorkflowStatus",
-    "WorkflowStepContext",
     "WorkflowStep",
+    "WorkflowStepContext",
     "plan_to_workflow",
 ]

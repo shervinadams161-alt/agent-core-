@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any
 
 from ..errors import DelegationError, ValidationError
 
@@ -90,9 +91,13 @@ class DelegationPolicy:
                 f"Delegation depth {depth} exceeds max_delegation_depth={self.max_delegation_depth}"
             )
         if target.role not in self.allowed_roles:
-            raise DelegationError(f"Agent {target.agent_id} role {target.role.value} is not permitted")
+            raise DelegationError(
+                f"Agent {target.agent_id} role {target.role.value} is not permitted"
+            )
         if target.health == AgentHealth.UNHEALTHY:
-            raise DelegationError(f"Agent {target.agent_id} is unhealthy and cannot accept delegations")
+            raise DelegationError(
+                f"Agent {target.agent_id} is unhealthy and cannot accept delegations"
+            )
 
 
 @dataclass(frozen=True, slots=True)

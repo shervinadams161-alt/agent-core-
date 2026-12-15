@@ -184,9 +184,10 @@ finished task is refused (`duplicate_execution`), so nothing executes twice.
 
 - No autonomous loop: the model is called once per task; tool results are
   stored in the transcript but not sent back to the model in the same task.
-- No semantic memory and no memory loop: memory records are retrieved
-  lexically for the prompt and injected as data; nothing summarises, embeds
-  or rewrites them, and the model is not asked to decide what to remember
-  (an agent can be granted the `memory.remember` tool for that).
+- No learned semantic memory or memory loop: the current hybrid retriever
+  combines lexical BM25 with a deterministic local feature hash, not a
+  pretrained semantic model. Records are injected as data; nothing summarises
+  or rewrites them, and the model is not asked to decide what to remember (an
+  agent can be granted the `memory.remember` tool for that).
 - No real side-effect tools: only safe mock tools exist; `mock.publish_report`
   is a sensitive mock gated by approval.

@@ -600,8 +600,9 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   `find_active_by_key`, compare-and-set `update`, `delete`, `list`, `count`,
   `expire_due`, `transaction`, `close`) and pass it to `build_container`;
   permissions, conflict policies, expiry, retention and ranking are unchanged.
-  A semantic (embedding) retriever would replace `memory/retrieval.py` behind
-  the same `MemoryService.search` contract.
+  `HybridMemoryRetriever` currently combines `MemoryService.search` results
+  with deterministic local feature hashing; it is not a learned semantic model
+  and requires no vector database. See [`MEMORY_ARCHITECTURE.md`](MEMORY_ARCHITECTURE.md).
 - **Multi-agent coordination**: task `depends_on` may cross agents, so one
   agent's task can wait for another agent's task to succeed; an agent runs at
   most `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` tasks at once and different
@@ -616,6 +617,6 @@ The unified `agent_core` runtime connects all subsystems into one canonical exec
 - **Persistence (SQLite Migration v6 — `deep_integration_persistence`)**: Adds `tool_idempotency`, `workflows`, and `goals` tables alongside existing `agents`, `sessions`, `tasks`, `task_steps`, `approvals`, `memories`, and `audit_logs`.
 - **Reasoning-to-Execution (`agent_core/reasoning/bridge.py`)**: `ReasoningOrchestrationBridge` compiles dependency-ordered `Plan` graphs into canonical `TaskService` step plans, validates every step against `ToolRegistry` and `AgentService` `allowed_tools`, rejects unregistered/unauthorized capabilities, and updates `GoalManager` via `execute_plan_via_runtime(...)`.
 - **Hybrid Memory in Model Context (`agent_core/runtime/model_executor.py`)**: `ModelTaskRunner._memory_section` queries `HybridMemoryRetriever` + `ContextOptimizer` before model calls, enforces `MemoryPermissions`, falls back gracefully to lexical `MemoryService.search()`, and safeguards critical/high-importance records during `MemoryConsolidator.consolidate()`.
-- **Multi-Agent & Workflow Runtime**: `CapabilityRegistry.sync_from_agent_service()` discovers registered agents; `SupervisorAgent.coordinate_runtime()` executes delegated steps through `TaskService` + `SequentialRuntime`; `WorkflowEngine` enforces real `WorkflowStep.timeout_s` via `ThreadPoolExecutor`, persists checkpoints to `SqliteWorkflowStore`, and supports `run_with_tasks(...)`.
+- **Multi-Agent & Workflow Runtime**: `CapabilityRegistry.sync_from_agent_service()` discovers registered agents; `SupervisorAgent.coordinate_runtime()` executes delegated steps through `TaskService` + `SequentialRuntime`; `WorkflowEngine` applies `WorkflowStep.timeout_s` deadlines via `ThreadPoolExecutor`, persists checkpoints to `SqliteWorkflowStore`, and supports `run_with_tasks(...)`. Workflow actions receive cooperative cancellation signals; a non-cooperative action may continue in its thread after a timed-out result, so this is not process isolation (see [`WORKFLOW_EXECUTION.md`](WORKFLOW_EXECUTION.md)).
 - **Provider & Tool Intelligence**: `ModelRouter` integrates `CircuitBreaker`, `BudgetLedger`, and `ProviderPerformanceTracker`. `SequentialRuntime` integrates `ToolHealthMonitor` and persistent `SqliteToolIdempotencyStore`.
 - **Scoped Token Auth & `/v1` Endpoints**: `ApiServer` verifies HMAC-SHA256 `TokenAuthority` bearer tokens (signed with dedicated `AGENT_CORE_TOKEN_SIGNING_SECRET`) and exposes `/v1/tokens`, `/v1/goals`, `/v1/goals/{goal_id}/plan`, `/v1/workflows`, `/v1/supervisor/coordinate`, and `/v1/evaluation/report`.

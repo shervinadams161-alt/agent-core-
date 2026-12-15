@@ -4,27 +4,27 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Mapping, Protocol, Sequence, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from agent_core.errors import PlanningError, ValidationError
+from agent_core.reasoning._validators import validate_identifier, validate_input
 from agent_core.reasoning.config import ReasoningConfig
 from agent_core.reasoning.decisions import DecisionEngine
 from agent_core.reasoning.graph import DependencyGraph
 from agent_core.reasoning.models import (
-    DecisionRecord,
     EvaluationResult,
     Goal,
     Plan,
+    PlanningContext,
     PlanProposal,
     PlanValidation,
-    PlanningContext,
     TaskOutcome,
     TaskRunStatus,
     TaskSpec,
 )
-from agent_core.reasoning._validators import validate_identifier, validate_input
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,11 @@ class PlanningRequest:
     def __post_init__(self) -> None:
         if not isinstance(self.goal, Goal) or not isinstance(self.context, PlanningContext):
             raise ValidationError("PlanningRequest requires a Goal and PlanningContext")
-        if isinstance(self.revision, bool) or not isinstance(self.revision, int) or self.revision < 0:
+        if (
+            isinstance(self.revision, bool)
+            or not isinstance(self.revision, int)
+            or self.revision < 0
+        ):
             raise ValidationError("revision must be a non-negative integer")
         if self.previous_plan is not None and not isinstance(self.previous_plan, Plan):
             raise ValidationError("previous_plan must be Plan or None")
@@ -59,7 +63,9 @@ class PlanningRequest:
             raise ValidationError("failures must contain TaskOutcome values")
         if self.evaluation is not None and not isinstance(self.evaluation, EvaluationResult):
             raise ValidationError("evaluation must be EvaluationResult or None")
-        if isinstance(self.additional_evidence, (str, bytes)) or not isinstance(self.additional_evidence, Sequence):
+        if isinstance(self.additional_evidence, str | bytes) or not isinstance(
+            self.additional_evidence, Sequence
+        ):
             raise ValidationError("additional_evidence must be a sequence of strings")
         evidence = tuple(self.additional_evidence)
         if len(evidence) > 1000:
@@ -97,8 +103,8 @@ class PlanningEngine:
         config: ReasoningConfig | None = None,
         *,
         decisions: DecisionEngine | None = None,
-        clock=time.time,
-    ):
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self.config = config if config is not None else ReasoningConfig()
         if not isinstance(self.config, ReasoningConfig):
             raise ValidationError("config must be a ReasoningConfig")
@@ -117,7 +123,11 @@ class PlanningEngine:
         *,
         completed_results: Mapping[str, str] | None = None,
     ) -> PlanValidation:
-        if not isinstance(goal, Goal) or not isinstance(proposal, PlanProposal) or not isinstance(context, PlanningContext):
+        if (
+            not isinstance(goal, Goal)
+            or not isinstance(proposal, PlanProposal)
+            or not isinstance(context, PlanningContext)
+        ):
             raise ValidationError("validate requires Goal, PlanProposal, and PlanningContext")
         completed = dict(completed_results or {})
         prepared = self._prepare_tasks(proposal, completed)
@@ -125,7 +135,9 @@ class PlanningEngine:
         if len(prepared) > self.config.max_tasks_per_plan:
             return PlanValidation(
                 valid=False,
-                issues=(f"plan has {len(prepared)} tasks; limit is {self.config.max_tasks_per_plan}",),
+                issues=(
+                    f"plan has {len(prepared)} tasks; limit is {self.config.max_tasks_per_plan}",
+                ),
             )
         if not prepared:
             issues.append("candidate contains no new executable tasks")
@@ -150,10 +162,15 @@ class PlanningEngine:
             try:
                 batches = graph.schedule(
                     resource_capacities=context.resource_capacities,
-                    max_parallel_tasks=min(context.max_parallel_tasks, self.config.max_parallel_tasks),
+                    max_parallel_tasks=min(
+                        context.max_parallel_tasks, self.config.max_parallel_tasks
+                    ),
                 )
                 by_id = {task.id: task for task in prepared}
-                estimated = sum(max((by_id[task_id].estimated_seconds for task_id in batch), default=0.0) for batch in batches)
+                estimated = sum(
+                    max((by_id[task_id].estimated_seconds for task_id in batch), default=0.0)
+                    for batch in batches
+                )
             except PlanningError as exc:
                 issues.append(str(exc))
         deadline = self._effective_deadline(goal, context)
@@ -163,7 +180,8 @@ class PlanningEngine:
                 issues.append("goal deadline has expired")
             elif estimated > remaining:
                 issues.append(
-                    f"estimated critical path {estimated:.3f}s exceeds remaining deadline {remaining:.3f}s"
+                    f"estimated critical path {estimated:.3f}s exceeds "
+                    f"remaining deadline {remaining:.3f}s"
                 )
         return PlanValidation(
             valid=not issues,
@@ -271,8 +289,10 @@ class PlanningEngine:
             proposed = strategy.propose(request)
         except Exception as exc:
             raise PlanningError(f"planning strategy raised {type(exc).__name__}") from exc
-        if isinstance(proposed, (str, bytes)) or not isinstance(proposed, Sequence):
-            raise PlanningError("planning strategy must return a finite sequence of candidate plans")
+        if isinstance(proposed, str | bytes) or not isinstance(proposed, Sequence):
+            raise PlanningError(
+                "planning strategy must return a finite sequence of candidate plans"
+            )
         if len(proposed) > 100:
             raise PlanningError("planning strategy returned too many candidates")
         proposals = tuple(proposed)
@@ -291,7 +311,9 @@ class PlanningEngine:
                 continue
             tasks = self._prepare_tasks(proposal, completed)
             normalized = PlanProposal(proposal.strategy_id, tasks, proposal.rationale)
-            validation = self.validate(goal, normalized, request.context, completed_results=completed)
+            validation = self.validate(
+                goal, normalized, request.context, completed_results=completed
+            )
             candidate_pairs.append((normalized, validation))
             if validation.valid:
                 candidates.append(_Candidate(normalized, validation, tasks))
@@ -303,9 +325,13 @@ class PlanningEngine:
 
         effective_context = replace(
             request.context,
-            max_parallel_tasks=min(request.context.max_parallel_tasks, self.config.max_parallel_tasks),
+            max_parallel_tasks=min(
+                request.context.max_parallel_tasks, self.config.max_parallel_tasks
+            ),
         )
-        selected_index, decision = self.decisions.choose_plan(goal, candidate_pairs, effective_context)
+        selected_index, decision = self.decisions.choose_plan(
+            goal, candidate_pairs, effective_context
+        )
         selected_proposal, selected_validation = candidate_pairs[selected_index]
         if not selected_validation.valid:
             raise PlanningError("decision engine selected an invalid plan")
@@ -332,7 +358,9 @@ class PlanningEngine:
         )
 
     @staticmethod
-    def _prepare_tasks(proposal: PlanProposal, completed: Mapping[str, str]) -> tuple[TaskSpec, ...]:
+    def _prepare_tasks(
+        proposal: PlanProposal, completed: Mapping[str, str]
+    ) -> tuple[TaskSpec, ...]:
         prepared = []
         for task in proposal.tasks:
             if task.id in completed:
@@ -362,7 +390,11 @@ class PlanningEngine:
 
     @staticmethod
     def _validate_evidence(evidence: Sequence[str]) -> tuple[str, ...]:
-        if isinstance(evidence, (str, bytes)) or not isinstance(evidence, Sequence) or len(evidence) > 1000:
+        if (
+            isinstance(evidence, str | bytes)
+            or not isinstance(evidence, Sequence)
+            or len(evidence) > 1000
+        ):
             raise ValidationError("additional_evidence must be a sequence of at most 1000 strings")
         unique = []
         for item in evidence:
