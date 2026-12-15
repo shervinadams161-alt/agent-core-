@@ -41,6 +41,10 @@ class WorkflowStep:
     condition: Condition | None = None
     compensation: Compensation | None = None
     idempotency_key: str | None = None
+    canonical_task_id: str | None = None
+    on_cancel: Callable[[], None] | None = None
+    on_timeout: Callable[[], None] | None = None
+    recover: Callable[[], tuple[str, Any]] | None = None
 
 
 def _validate_positive_seconds(field: str, value: object) -> None:
@@ -73,8 +77,20 @@ class WorkflowSpec:
         for step in self.steps:
             if not isinstance(step.step_id, str) or not step.step_id.strip():
                 raise ValidationError("step_id must be non-empty")
+            if step.step_id == "__meta__":
+                raise ValidationError("Step id '__meta__' is reserved for workflow metadata")
             if not callable(step.action):
                 raise ValidationError(f"Step {step.step_id!r} action must be callable")
+            if step.canonical_task_id is not None and (
+                not isinstance(step.canonical_task_id, str) or not step.canonical_task_id.strip()
+            ):
+                raise ValidationError(f"Step {step.step_id!r} canonical_task_id must be non-empty")
+            if step.on_cancel is not None and not callable(step.on_cancel):
+                raise ValidationError(f"Step {step.step_id!r} on_cancel must be callable")
+            if step.on_timeout is not None and not callable(step.on_timeout):
+                raise ValidationError(f"Step {step.step_id!r} on_timeout must be callable")
+            if step.recover is not None and not callable(step.recover):
+                raise ValidationError(f"Step {step.step_id!r} recover must be callable")
             if (
                 isinstance(step.max_retries, bool)
                 or not isinstance(step.max_retries, int)

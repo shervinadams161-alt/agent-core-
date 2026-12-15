@@ -1552,6 +1552,7 @@ def build_router(container: Container) -> Router:
             agent_id=agent_id,
             session_id=session_id,
             deadline_s=deadline_s,
+            task_worker=container.worker,
         )
         return json_response(
             {

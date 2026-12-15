@@ -182,10 +182,14 @@ tests/
                    (real_gemini/ is opt-in Group 2, skipped without key + explicit flag)
 docs/              ARCHITECTURE, API, LIFECYCLE, TASKS, MEMORY, TOOLS, OBSERVABILITY, SECURITY, DEVELOPMENT,
                    LIMITATIONS, PROVIDERS, GEMINI, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE,
-                   TROUBLESHOOTING, MANAGEMENT_CORE_AUDIT, MANAGEMENT_CORE_ROADMAP
+                   TROUBLESHOOTING, MANAGEMENT_CORE_AUDIT, MANAGEMENT_CORE_ROADMAP,
+                   FINAL_REPOSITORY_AUDIT.md
 .github/workflows/ ci.yml (lint, typecheck, unit, integration, vertical slice, security),
                    real-gemini.yml (manual-only opt-in real Gemini tests)
 ```
+
+The current repository audit and remediation verification are documented in
+[`docs/FINAL_REPOSITORY_AUDIT.md`](docs/FINAL_REPOSITORY_AUDIT.md).
 
 ## How the two runtimes work
 
