@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Runtime state (SQLite databases, logs produced by `agent-core serve`)
+var/
+*.db
+*.db-shm
+*.db-wal
+
+# Local environment files (never commit secrets)
+.env
+.env.local
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,430 @@
+# Known limitations and missing functionality
+
+This is the honest list for the repository at **Phase 2 (model router & AI
+provider integration) plus Phase 3 Increments 1–5**. Nothing here is claimed to
+work; each item is either a deliberate scope boundary or a gap to close in a
+later phase.
+
+## Implemented in Phase 2 (for contrast with the list below)
+
+- `ModelProvider` protocol, `MockProvider` (deterministic offline), real
+  `AnthropicProvider` (Messages API via stdlib HTTP + SSE), real
+  `GeminiProvider` (Google AI Studio Gemini API via stdlib HTTP + SSE),
+  `ProviderRegistry`
+  with health/cooldown, `ModelRouter` (deterministic selection, capability
+  matching, explicit fallback, bounded retries with backoff, normalized errors),
+  `run_with_retries`.
+- Context: persisted per-session transcript with dedupe/order, token budget,
+  three truncation strategies (`drop_oldest`, `drop_oldest_user`, `error`),
+  system prompt kept separate, secret redaction before content reaches a model.
+- Runtime: model tasks (`{"prompt": ...}`) run end-to-end; every model tool
+  call is a persisted proposal gated by the existing permission + approval
+  system (exact-argument binding, single-use approvals, atomic transitions);
+  invocation metadata persisted without prompt text or credentials; structured
+  events/logs for routing, requests, failures, retries, context, proposals.
+- API: `/v1/providers`, `/v1/models`, `/v1/models/route` (dry-run),
+  `/v1/sessions/{id}/messages`, `PUT /v1/agents/{id}/model-config`; config and
+  health additions.
+- Docs: PROVIDERS, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE, TROUBLESHOOTING
+  plus revisions to README/ARCHITECTURE/SECURITY/LIMITATIONS/DEVELOPMENT/API/
+  LIFECYCLE.
+
+## Implemented in Phase 3 Increment 1 (task orchestration)
+
+- Task priority, `not_before` scheduling, cross-agent task dependencies,
+  per-task timeout, bounded retries with exponential backoff
+  (`retry_scheduled`), attempt history, queue view and in-process worker,
+  crash recovery of interrupted executions.
+- Tool plans with step ids, step dependencies, `$from` argument references
+  and persisted step checkpoints; resume and retry continue from the
+  checkpoint and never re-run a completed step.
+- Tool timeouts (`ToolSpec.timeout_seconds`, registry default, task deadline).
+- See `docs/MANAGEMENT_CORE_ROADMAP.md` for the remaining increments
+  (tool/permission hardening, observability/API hardening, agent lifecycle
+  completion).
+
+## Implemented in Phase 3 Increment 2 (memory and session expiry)
+
+- Durable memory records (`agent` / `session` / `shared` scope) with keyed
+  conflict policies, optimistic concurrency, per-record expiry and a
+  per-agent retention cap; explicit permissions; lexical (BM25) retrieval
+  combined with importance, confidence and recency.
+- `memory.remember` / `memory.recall` tools behind the normal grant gate; a
+  budgeted, delimited memory section in model tasks; `/v1/memories` endpoints.
+- Session deadlines (`expires_at`, `last_activity_at`) with lazy expiry, a
+  worker sweep and an operator endpoint; expired sessions refuse new tasks.
+- See [`MEMORY.md`](MEMORY.md).
+
+## Implemented in Phase 3 Increment 3 (tool and permission hardening)
+
+- Risk levels on tools (`low` / `medium` / `high` / `critical`); an operator
+  approval is required for `sensitive` tools **or** risk `high`/`critical`,
+  and the level is recorded on the approval.
+- Registry enable state: a disabled tool cannot execute and cannot be newly
+  granted, is not advertised to a model, and is reported as disabled by
+  `GET /v1/tools` and `PATCH /v1/tools/{name}` (operator).
+- Output validation: a successful tool result is checked against the declared
+  `output_schema` (`invalid_output` on a mismatch).
+- `ExtensionManifest` / `ToolExtension` / `ExtensionHost`: explicit allowlist,
+  declared capabilities, namespaced tool names, every extension tool forced
+  sensitive with risk at least `high`, audited activation. No extension is
+  shipped.
+- `GET /v1/audit` (operator): category filter and cursor over the append-only
+  event log.
+- Tool timeouts were already delivered in Increment 1.
+
+## Implemented in Phase 3 Increment 4 (observability, API hardening, configuration)
+
+- In-process metrics (counters, gauges, histograms) with Prometheus text
+  exposition, plus persisted statistics aggregated from the database at scrape
+  time; `GET /v1/metrics`, `GET /v1/metrics/prometheus`.
+- `GET /v1/diagnostics`: status, version, schema version, uptime, storage,
+  entity counts, stuck tasks, provider health, tool registry, recent errors and
+  the public configuration (without `db_path`).
+- `limit` / `offset` paging with a stable total order and a common envelope on
+  every list endpoint; newest-window paging for session messages and traces;
+  the audit endpoint keeps its cursor.
+- `X-Request-Id` accepted or generated, validated, echoed on every response,
+  attached to logs and used as the trace id; `X-Trace-Id` still overrides it.
+- Optional in-memory fixed-window rate limiter per client
+  (`AGENT_CORE_API_RATE_LIMIT_PER_MINUTE`, off by default) with `429`,
+  `Retry-After` and `X-RateLimit-*`.
+- `GET /v1/openapi.json` generated from the declarative route table; a
+  contract test asserts the router and the table are identical.
+- Environment profiles (`AGENT_CORE_ENV`): `production` requires an API token
+  and an operator key, refuses `DEBUG` logging and never registers the implicit
+  mock provider.
+- Provider key format validation at startup with an explicit opt-out for
+  proxies.
+- Centralized log redaction by field name **and** by credential-shaped value,
+  shared by the logger, the model context builder and diagnostics.
+- Agent status writes and configuration writes no longer clobber each other
+  (compare-and-set status, column-scoped configuration).
+
+## Implemented in Phase 3 Increment 5 (agent lifecycle and coordination)
+
+- `GET /v1/agents/{id}/health` (status, task counts, stuck tasks, recent
+  failures, activity, sessions, memory, granted/enabled/disabled tools,
+  pending approvals) and `GET /v1/agents/{id}/lifecycle` (the lifecycle event
+  stream).
+- `POST /v1/agents/{id}/initialize` (validates grants, `registered → ready`)
+  and operator-only, idempotent `POST /v1/agents/{id}/shutdown` (cancels the
+  agent's non-terminal tasks with their approvals, then suspends or archives).
+- Per-agent concurrency limit enforced inside the atomic claim
+  (`AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS`, default 1) — `409 agent_busy` for
+  a claim that loses — and a worker thread pool
+  (`AGENT_CORE_WORKER_CONCURRENCY`) so different agents run concurrently.
+- Queue view with blocked reasons (`agent_busy` among them), paged per list.
+- Orphaned agents (`busy` with no running task) are released during recovery.
+- Audit category `agent_lifecycle` for initialization, shutdown, degraded and
+  failed transitions.
+
+## Deliberately out of scope (not implemented)
+
+- **Autonomous multi-agent orchestration** — no orchestration, delegation,
+  agent-to-agent messaging or shared planning. Agents are independent.
+- **Autonomous planning loops** — a model task calls the model **once**. Tool
+  results are recorded in the transcript for a *subsequent* task in the same
+  session, but are **not** fed back to the model within the same task. No
+  self-directed multi-turn tool loop, no planner/executor loop.
+- **Real side-effect tools / external integrations** — built-ins remain safe
+  mock tools (`echo`, `time.now`, `math.evaluate`, `text.summarize`, plus the
+  sensitive simulation `mock.publish_report`). No shell, browser, terminal,
+  filesystem, network or arbitrary code execution tool exists; no real
+  external publication/notification integration exists. The extension host is
+  the admission path for such tools, not an implementation of any of them.
+- **Semantic memory** — memory records exist (Increment 2) but retrieval is
+  lexical only: no embeddings, no vector store, no semantic similarity, no
+  automatic summarisation or knowledge base.
+- **Real external side effects via models** — a model can propose only tools
+  the agent already has granted, and only the safe mock tools exist today, so
+  model output cannot cause real side effects in this phase.
+- **dev-environment integration** — the repository was audited read-only; no
+  client or adapter is implemented and this repository makes no dev-environment
+  calls.
+- **Production deployment automation / multi-process worker pools** — one
+  in-process worker; no leases, heartbeats or distributed queue.
+
+## Provider and routing limitations
+
+- **Three providers** — `mock`, `anthropic` and `gemini`. Other vendors are
+  not implemented; adding one follows `docs/PROVIDERS.md` with no router
+  changes.
+- **Gemini uses the `generateContent` API surface only** — the newer
+  Interactions API, Live API, embeddings, speech and image endpoints are not
+  implemented. Thought signatures are not round-tripped, so multi-turn
+  function-calling continuations that require signature validation are out of
+  scope (single-shot generation and proposals work). The built-in model
+  catalogue is a snapshot verified 2026-12-14 and can drift; override it with
+  `AGENT_CORE_GEMINI_MODELS`.
+- **Anthropic is spoken directly over HTTP (stdlib), not via an SDK** — no
+  SDK dependency; beta features, prompt caching and tool-use streaming
+  subtleties beyond the implemented SSE handling are not covered.
+- **Streaming has no cross-candidate fallback** — `ModelRouter.stream()`
+  selects the first compatible streaming candidate; a failure after the first
+  candidate fails is surfaced (`provider_stream_interrupted` after partial
+  output, or the normalized error before output) and not rerouted to another
+  candidate. The `allow_stream_fallback` flag is reserved and unused. Use
+  non-streaming `generate()` for full fallback.
+- **No cost-based optimization** — cost metadata (when a model declares
+  pricing) is recorded per invocation, but the router does not choose models
+  by cost and makes no cost-optimization claim.
+- **No streaming model-task resumption mid-stream** — a streamed response is
+  assembled in memory and normalized to a single `ModelResponse` before
+  persistence.
+- **Retries are per provider call, plus task-level retries** — the router's
+  bounded retries are per call; a model task that fails with a retryable
+  provider error is retried only when the task sets `max_attempts > 1`.
+- **Provider health is in-memory** — failure counters and cooldowns reset on
+  restart (no persistence of health state).
+- **Timeouts** — a task deadline and per-tool timeouts exist. A timed-out
+  call is contained (late result discarded), not killed, and an approval
+  wait does not count against the deadline.
+
+## Context limitations
+
+- **Token counting is an estimate** — `ceil(chars/4)` plus framing, not a
+  real tokenizer; budgets are approximate and provider-side token limits are
+  the final authority (an over-estimate fails safe; an under-estimate surfaces
+  as a provider `invalid_request`/context error).
+- **Secret redaction is best-effort** — matches known env secret values by
+  name pattern and credential-shaped strings; an unusual secret name/format in
+  prompt text could still be sent to the provider. Do not put secrets in
+  prompts.
+- **No summarization truncation** — strategies are drop-oldest,
+  drop-oldest-user, or error; there is no summarization/compression.
+- **No per-session memory beyond the transcript**; transcript content is
+  bounded (32000 chars per message, history limit 500 messages by default).
+- **Tool results are not fed back to the model in the same task** (see scope).
+
+## Proposal / approval limitations
+
+- **One pending approval per task at a time** — proposals are gated in order;
+  each sensitive proposal requires its own approve/resume cycle.
+- **No autonomous loop means proposals are only produced by the single model
+  response per task** (plus whatever remains after a resume).
+- **Approval argument matching is structural equality**, not canonical
+  serialization (see Phase 1 notes below).
+- **Proposal cap** — at most `MAX_PROPOSALS_PER_TASK = 10` proposals are
+  persisted per model response; excess proposals are dropped (not executed).
+
+## Phase 1 runtime limitations (unchanged)
+
+- **Single-process, single shared connection** — SQLite WAL with one
+  connection behind a lock; duplicate-execution prevention uses a conditional
+  `UPDATE`, safe across threads sharing a database, not designed for a fleet.
+- **Synchronous execution** — `POST /v1/tasks/{id}/execute` runs the task
+  inline in the calling thread. The worker can run several tasks at once on a
+  thread pool (`AGENT_CORE_WORKER_CONCURRENCY`), but everything shares one
+  process, one SQLite connection and one tool registry.
+- **Crash recovery assumes a single executor** — a dedicated worker recovers
+  orphaned `running` tasks on start; the worker embedded next to the API does
+  not, and the operator-triggered recovery cannot tell an orphan from a task
+  executing elsewhere.
+- **Terminal tasks cannot be re-run** — `POST /v1/tasks/{id}/retry` only
+  releases a `retry_scheduled` task.
+- **Per-agent concurrency is a limit, not a queue discipline** — an agent runs
+  at most `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` tasks (default 1, enforced in
+  the claim). Raising it lets one agent's tasks run at the same time; there is
+  no fairness, no priority inheritance and no per-agent worker.
+- **Cancellation is cooperative, not preemptive** — a running tool call runs
+  to completion and is recorded; only subsequent steps are skipped. No
+  interrupt/rollback of an in-flight tool (tolerable: tools are safe
+  in-process mocks).
+- **In-memory tracing** — bounded deque, lost on restart; no exporter.
+- **Offset paging is not a snapshot** — every list endpoint pages with
+  `limit` / `offset` over a stable total order, but rows inserted before the
+  offset shift the page. Use the audit `cursor` when new events keep arriving.
+
+## API and security limitations
+
+- **One shared bearer token**; no per-agent/user identity, no per-route authz
+  beyond bearer + operator key.
+- **Operator actions disabled unless `AGENT_CORE_OPERATOR_KEY` is set**.
+- **Rate limiting is optional, in-memory and per process** (off by default,
+  keyed by socket address, not shared between replicas); **no TLS, no CORS**
+  configuration.
+- **Plaintext SQLite** (no encryption at rest).
+- **Lazy approval expiry** only; enforced on every read/decide/cancel/evaluate.
+- **Model output is untrusted and not content-moderated** — no safety filter;
+  confinement is via the permission/approval gate only.
+- **External model APIs receive prompt/transcript context** — configuring a
+  real provider is an explicit data-egress decision; the mock provider stays
+  in-process.
+- **No API key rotation/secrets manager** — credentials via environment/secrets
+  only.
+- **Request ids are not propagated to providers or tools** — `X-Request-Id`
+  identifies a request inside this process (logs, events, response header); a
+  model invocation has its own `request_id`, and nothing is forwarded to an
+  upstream service.
+- **Tool enable state is process-local** — a disabled tool is enabled again
+  after a restart; use the extension allowlist for a durable decision.
+- **The audit view does not redact payloads** — it filters and pages the event
+  log as emitted (tool arguments, approval arguments and memory content can
+  appear), which is why it is operator-only.
+- **The extension host is not a sandbox** — it decides whether an extension
+  may be activated and forces the approval gate; admitted code runs in the
+  API/runtime process.
+
+## Schema / validation limits
+
+- Tool input **and output** validation supports a **subset** of JSON Schema
+  (`type` — a single type or a list such as `["string", "null"]` —
+  `properties`, `required`, `additionalProperties`, `enum`, string/number
+  bounds, `items`, `maxItems`, `maxProperties`). Not supported: `oneOf`/`anyOf`/
+  `allOf`, `pattern`/format, `$ref`, nested `required` beyond the subset.
+  Output validation applies only when a tool declares an `output_schema`.
+- Tool-plan tasks: one tool or up to 20 steps; no conditional/branching plan.
+  Step dependencies may only point at earlier steps. A step may reference the
+  output of an earlier step with a single `{"$from": ..., "path": ...}`
+  object; the whole argument value is the reference (no interpolation, no
+  arithmetic).
+- Model-task input: `prompt` (<= 32000 chars), optional `provider`, `model`,
+  `max_output_tokens` (1..32000); unknown keys ignored.
+- Schema migrations are append-only (v1 Phase 1, v2 Phase 2, v3 Phase 3
+  Increment 1, v4 Phase 3 Increment 2, v5 Phase 3 Increment 3); no
+  down-migrations. Tasks created before v3 are backfilled with one attempt and
+  `normal` priority; sessions created before v4 never expire; approvals created
+  before v5 backfill to risk `high`.
+- **Migrations are not atomic** — each statement runs in autocommit mode and
+  the version row is written afterwards, so a crash in the middle of a
+  migration leaves it partially applied and the next start fails. Back up the
+  database before upgrading.
+- Memory records: content ≤ 8000 characters, `data` ≤ 16 KiB encoded, ≤ 20
+  tags, key ≤ 128 characters, `ttl_seconds` ≤ 31 536 000, search limit ≤ 100.
+
+## Testing scope
+
+- Tests run fully offline against a temporary SQLite file and an ephemeral
+  loopback port; provider HTTP is exercised with deterministic fake transports
+  (no network, no real credentials in CI).
+- One optional live Anthropic test exists and is **skipped** unless
+  `AGENT_CORE_ANTHROPIC_API_KEY` and `AGENT_CORE_LIVE_PROVIDER_TESTS=1` are set.
+- A separate opt-in real Gemini suite (`tests/integration/real_gemini/`,
+  Group 2) is **skipped** unless `GEMINI_API_KEY` and
+  `AGENT_CORE_REAL_GEMINI_TESTS=1` are both set; CI never runs it. Gemini
+  provider unit tests with a fake HTTP transport (`test_gemini_provider.py`)
+  run in the standard offline suite with no key.
+- No load/performance test, no chaos/fault-injection beyond exploding
+  tools/providers, no cross-platform test (Linux/macOS CI only), no coverage
+  gate.
+
+## Task orchestration limitations (Phase 3 Increment 1)
+
+- **A single in-process worker** — dispatch order is priority, then schedule,
+  then age, computed from the database; there are no leases, heartbeats or
+  multi-process workers.
+- **Retry is a blunt instrument** — a retry re-runs every unfinished step of
+  the plan. There is no per-step retry policy, no idempotency key and no
+  result cache, so a tool with side effects that succeeded in a later step of
+  a failed attempt is not repeated (it is checkpointed), but an external
+  effect started by a timed-out tool may still happen.
+- **Backoff is not jittered** and retries are released only by the worker or
+  by an explicit `POST /v1/tasks/{id}/retry`.
+- **Dependencies are static** — they cannot be changed after creation, and a
+  failed or cancelled dependency blocks the dependent task permanently.
+- **No dead-letter queue** — after `max_attempts` the task is `failed` and
+  stays in the task list.
+
+## Memory and session expiry limitations (Phase 3 Increment 2)
+
+- **Lexical retrieval only** — a record that shares no term with the prompt
+  is not retrieved for a model task; there is no semantic or cross-lingual
+  matching, and BM25 is computed in Python over the candidate set on every
+  search.
+- **Injected memory is data, not a guarantee** — the section is delimited,
+  labelled and redacted, but a model can still be influenced by instructions
+  hidden in record content. Grant `memory.remember` only to trusted agents.
+- **`shared` records are readable by every agent** and memory is stored in
+  the unencrypted SQLite file: no secrets or personal data in records.
+- **Retention eviction deletes** the lowest-value records of an agent above
+  the cap; there is no archive, and `shared` records are never evicted
+  automatically.
+- **An expiry cannot be cleared with `update`** — delete and re-create the
+  record, or write it again under its key.
+- **Memory is outside `UnitOfWork`** — a memory write and a task write are
+  separate transactions.
+- **Session expiry is lazy** (on use, on the worker sweep, on the operator
+  endpoint); there is no idle timeout, activity does not extend a deadline,
+  and expiry does not cancel tasks that already exist for the session.
+- **"Act as agent" is a bearer-token claim** — over HTTP the acting agent is
+  the `agent_id` in the request, as for the rest of the API; the operator key
+  is the only privilege split.
+
+## Tool governance limitations (Phase 3 Increment 3)
+
+- **Risk levels are declared, not inferred** — the level comes from the
+  `ToolSpec` an operator or tool author wrote; nothing inspects a tool's code
+  to verify it. An extension's declared level is only ever raised (to at
+  least `high`), never trusted to be lower.
+- **Enable state is process-local and per registry** — it is not persisted,
+  not shared between processes, and lost on restart. Disabling a tool does not
+  cancel tasks already running it or revoke grants made earlier.
+- **Output validation checks shape, not truth** — a tool can return
+  well-typed wrong data; the schema cannot tell. Validation runs after the
+  tool has already run, so it contains the result, it does not prevent side
+  effects.
+- **Extensions run in-process** — the host enforces allowlist, capabilities,
+  namespacing and the approval gate, but provides no isolation, resource
+  limits or sandbox. An activated extension has the privileges of the
+  API/runtime process.
+- **Extension activation is programmatic** — there is no HTTP endpoint to
+  list or activate extensions; an embedder calls
+  `container.extensions.activate(...)` at startup.
+- **Audit categories are fixed** — the seven categories are a constant
+  mapping in `events/contracts.py`; adding one is a code change, and events
+  that belong to no category are only visible through `GET /v1/events` or an
+  unfiltered `GET /v1/audit`.
+- **The audit cursor is the event id** — ids are monotonic per database, so a
+  cursor stays valid across restarts, but it is not a snapshot: events
+  inserted between two page requests appear on the later page.
+
+## Observability and API hardening limitations (Phase 3 Increment 4)
+
+- **In-process metrics reset on restart** — request counts, latencies,
+  rate-limit rejections and worker cycle counters live in memory. The domain
+  figures (`agent_core_tasks`, `agent_core_tool_executions_total`, …) are
+  derived from the database at scrape time and therefore survive, but they are
+  `GROUP BY` scans: there is no incremental counter and no cache, so scrape at
+  a human pace.
+- **No OpenTelemetry, no push, no log shipping** — logs go to stdout, metrics
+  are pulled from two endpoints, and spans stay in a bounded in-memory deque.
+- **Rate limiting is a guard rail** — per process, per socket address, lost on
+  restart; forwarding headers are not trusted, so every client behind one
+  proxy shares a window.
+- **Redaction is best-effort** — it removes credential-shaped values and
+  registered secrets from logs, diagnostics and model context, but a secret
+  with an unusual shape placed in text can still pass.
+- **The OpenAPI document is generated, not hand-written** — it describes
+  paths, methods, auth and summaries; request and response schemas are not
+  modelled in detail.
+- **`production` is a startup profile, not a deployment** — it refuses insecure
+  settings; it does not add TLS, a secrets manager, per-user identity or
+  multi-tenancy.
+
+## Agent lifecycle and coordination limitations (Phase 3 Increment 5)
+
+- **Shutdown is cooperative** — a running tool call is not preempted; the task
+  stops at the next step boundary. The response says which tasks were running.
+- **The per-agent limit is global, not per agent** —
+  `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` applies to every agent; there is no
+  per-agent override, no fairness between agents and no priority inheritance
+  for a blocked agent's queue.
+- **Concurrency shares one process** — worker threads share the SQLite
+  connection (serialized behind a lock), the tool registry and the provider
+  clients. A tool that blocks a thread blocks that worker slot; there is no
+  isolation between concurrent tasks.
+- **Orphan recovery still assumes one executor** — an agent left `busy` is
+  released by the same recovery that resets interrupted tasks, with the same
+  caveat: it cannot tell an orphan from a task executing elsewhere.
+- **Health is a snapshot** — `GET /v1/agents/{id}/health` computes counts on
+  each call; it is not a history. Use the metrics endpoints for trends.
+- **The lifecycle stream is the event log** — it returns only lifecycle
+  events, paged by offset; it is not a separate journal.
+
+## Operational
+
+- Metrics endpoints exist (`GET /v1/metrics`, `GET /v1/metrics/prometheus`)
+  and `GET /v1/diagnostics` summarises an instance, but there is no
+  OpenTelemetry exporter, no alerting and no log shipping.
+- No container image, systemd unit, or deployment manifests.

@@ -1,0 +1,869 @@
+# HTTP API reference (`/v1`)
+
+Base URL: `http://127.0.0.1:8430` (configurable via `AGENT_CORE_API_HOST` /
+`AGENT_CORE_API_PORT`). All bodies are JSON. The endpoint inventory is also
+served at `GET /v1/docs`.
+
+## Authentication
+
+| Surface | Requirement |
+|---|---|
+| `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
+| everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/approvals/{id}/decision`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+
+If no token is configured the server refuses to bind any non-loopback address
+(`ConfigError`). Tokens are compared in constant time and never logged or
+returned (config output exposes only `*_configured` booleans).
+
+## Conventions
+
+### Errors
+
+```json
+{"error": {"code": "invalid_transition", "message": "invalid task transition: created -> succeeded",
+           "details": {"entity": "task", "from": "created", "to": "succeeded", "allowed": ["queued", "cancelled"]}}}
+```
+
+| HTTP | `code` | When |
+|---|---|---|
+| 400 | `validation_error` | malformed JSON, wrong types, missing/invalid fields |
+| 401 | `unauthorized` | missing/invalid bearer token, missing/invalid operator key |
+| 403 | `permission_denied` | agent not granted the tool |
+| 404 | `not_found`, `tool_not_found`, `approval_not_found` | unknown entity or route |
+| 405 | `method_not_allowed` | wrong verb for an existing path |
+| 409 | `conflict`, `invalid_transition`, `duplicate_execution`, `agent_busy`, `approval_required`, `approval_rejected`, `approval_expired`, `no_compatible_provider`, `unsupported_capability`, `dependencies_unsatisfied`, `task_not_runnable`, `tool_disabled` | state conflicts; concurrent decision/transition races surface as `409 conflict`; routing errors; a task whose dependencies have not succeeded or whose schedule/backoff is in the future; a grant that names a disabled tool; `agent_busy` when the agent already runs `agent_max_concurrent_tasks` tasks |
+| 413 | `body_too_large` | body exceeds `AGENT_CORE_MAX_BODY_BYTES` (256 KiB default) |
+| 429 | `rate_limited` | more than `AGENT_CORE_API_RATE_LIMIT_PER_MINUTE` requests from this client in the current window (`details.limit_per_minute`, `details.retry_after_seconds`; `Retry-After` header) |
+| 500 | `internal_error` | unexpected; details logged server-side only, never returned |
+| 502 | `tool_execution_failed` | reserved for tool runtime errors surfaced as exceptions |
+| 503 | `*` | `/v1/health` when a check is failing |
+
+`ValidationError` details include `path`/`field`/`reason` so clients can fix
+the request without guessing. Task-level failures are **not** HTTP errors:
+`POST /v1/tasks/{id}/execute` returns 200 with `task.status = "failed"` and
+`task.error = {code, message}`. Judge task success on `task.status`.
+
+### Pagination
+
+Every list endpoint accepts `limit` and `offset` and answers with the same
+envelope:
+
+```json
+{"<items>": [...], "count": 2, "limit": 100, "offset": 0, "has_more": false}
+```
+
+* `limit` — integer, clamped to `1..1000` (default `100`). Memory search uses
+  `1..100` (default `10`).
+* `offset` — non-negative integer (default `0`). A negative offset, or a
+  `limit`/`offset` that is not an integer, is `400 validation_error`.
+* `count` is the number of items **on this page**; `has_more` says whether a
+  further page exists.
+* Ordering is stable and total (every query ends in a unique key), so two pages
+  of unchanged data never overlap or skip. Offset paging is not a snapshot:
+  rows inserted before the offset shift the page. `GET /v1/audit`
+  additionally accepts the exclusive `cursor`, which is stable under
+  concurrent inserts.
+* **Newest-window lists.** `GET /v1/sessions/{id}/messages` and
+  `GET /v1/traces` return the window that *ends* at the newest item: `offset`
+  counts back from the newest item and the page keeps the newest `limit` rows
+  (ordered oldest → newest inside the page). Page one is therefore always the
+  most recent `limit` items, and `has_more` means older items exist.
+
+### Request identity and rate limiting
+
+* `X-Request-Id` — accepted from the caller when it matches
+  `[A-Za-z0-9._:-]{1,128}`, otherwise generated (`req_` + 16 characters). The
+  id is echoed on **every** response, attached to every log record emitted
+  while the request is handled, and used as the trace id of the events the
+  request produces unless `X-Trace-Id` is supplied. A malformed supplied id is
+  refused with `400 validation_error` and answered with a freshly generated id
+  (the rejected value is never echoed).
+* `X-Trace-Id` — optional; overrides the request id as the trace id for the
+  events and spans of that request.
+* Rate limiting is **off by default**. With
+  `AGENT_CORE_API_RATE_LIMIT_PER_MINUTE=N` (`N > 0`) every request — including
+  unauthenticated ones — counts against a fixed one-minute window per client
+  address. Responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
+  `X-RateLimit-Reset` (seconds); a request over the limit receives
+  `429 rate_limited` with `Retry-After` and is not authenticated, routed or
+  handled. The counters are in-memory and per process, and forwarding headers
+  are not trusted: use an external limiter at the edge for anything stronger.
+
+### Health
+
+`GET /v1/health` (public) → `200` when every check is ok/degraded, `503` if
+any check is failing:
+
+```json
+{"status": "ok", "version": "0.1.0", "api": "v1",
+ "checks": [{"name": "database", "status": "ok", "detail": "0 agent(s)"},
+            {"name": "tool_registry", "status": "ok", "detail": "5 tool(s) registered"},
+            {"name": "model_providers", "status": "ok", "detail": "1/1 provider(s) available"}]}
+```
+
+`GET /v1/version` → `{"name": "self-agent-core", "version": "0.1.0", "api": "v1"}`.
+`GET /v1/docs` → endpoint inventory (with a link to `/v1/openapi.json`).
+`GET /v1/config` → effective config with secrets reduced to presence flags;
+includes `env` (the environment profile), `api` (rate limit per minute,
+request-id header), `diagnostics` (stuck-task threshold), `coordination`
+(tasks an agent may run at once), `model` (defaults, fallbacks, timeout,
+retries, streaming, max output tokens), `context` (max tokens, truncation
+strategy), `tasks` (retry backoff base/cap), `worker` (enabled, poll interval,
+batch size, concurrency), `memory` (retention cap, token budget, retrieval
+limit), `sessions` (default TTL) and `extensions` (allowlist, allowed
+capabilities) blocks.
+
+### Error taxonomy additions (Phase 2)
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `no_compatible_provider` | 409 | no registered/available/capable provider/model for the request |
+| `unsupported_capability` | 409 | a model exists but lacks a required capability |
+| `provider_not_found` | 404 | provider name not registered |
+| `context_overflow` | 400 | prompt/history exceeded the context budget |
+| `provider_*` subclasses (authentication/rate limit/timeout/unavailable/invalid request/invalid response/stream interrupted) | 502 | normalized provider failures (`classification` in details) |
+| `validation_error` | 400 | bad request body/plan/model-task input |
+
+## Observability
+
+See [`OBSERVABILITY.md`](OBSERVABILITY.md) for what each signal means and how
+to use it.
+
+### `GET /v1/openapi.json`
+
+The OpenAPI 3.1 document generated from the declarative route table
+(`agent_core/api/openapi.py`) — the same table the router is built from, so
+the document and the served routes cannot drift. The two non-inventoried
+routes are `GET /` (landing page) and `GET /v1/docs` (the inventory itself).
+
+### `GET /v1/metrics`
+
+→ `200 {"process": {...}, "persisted": {...}}`.
+
+* `process` — the in-process registry: `agent_core_api_requests_total{method,
+  route, status}`, the `agent_core_api_request_duration_seconds` histogram,
+  `agent_core_api_rate_limited_total`, `agent_core_worker_cycles_total`,
+  `agent_core_worker_cycle_outcomes_total{outcome}` and process uptime.
+  `route` is the matched route **template** (`/v1/tasks/{task_id}`), never a
+  path with identifiers; `unmatched`, `method_not_allowed`, `bad_request` and
+  `rate_limited` are used when no handler ran.
+* `persisted` — aggregates computed from the database at scrape time: entities
+  by status, task attempts by outcome, tool executions by tool and outcome,
+  model requests and token usage by provider/model, errors by source and code,
+  events by type, plus duration histograms.
+
+### `GET /v1/metrics/prometheus`
+
+The same series in the Prometheus text exposition format
+(`Content-Type: text/plain; version=0.0.4`): `agent_core_agents`,
+`agent_core_sessions`, `agent_core_tasks`, `agent_core_approvals`,
+`agent_core_memories` (gauges by `status`),
+`agent_core_task_attempts_total{status}`,
+`agent_core_tool_executions_total{tool,outcome}`,
+`agent_core_model_requests_total{provider,model,status}`,
+`agent_core_model_tokens_total{provider,model,kind}`,
+`agent_core_errors_total{source,code}`, `agent_core_events_total{type}` and the
+`agent_core_{task_attempt,tool_execution,model_request}_duration_seconds`
+histograms. Labels always come from bounded sets — never ids or free text.
+
+### `GET /v1/diagnostics?stuck_after_seconds=…`
+
+→ `200`:
+
+```json
+{"status": "ok",
+ "version": "0.1.0", "api": "v1", "checked_at": "2026-…Z",
+ "process": {"started_at": "…Z", "uptime_seconds": 123.4},
+ "database": {"reachable": true, "schema_version": 5, "size_bytes": 217088, "journal_mode": "wal"},
+ "entities": {"agents": {"ready": 1, ...}, "sessions": {...}, "tasks": {...},
+              "approvals": {...}, "memories": {...}},
+ "totals": {"agents": 1, "sessions": 1, "tasks": 1, "memories": 0, "approvals": 0,
+            "messages": 0, "task_attempts": 1, "task_steps": 1, "tool_executions": 1,
+            "model_invocations": 0, "events": 23},
+ "tasks": {"by_status": {...}, "stuck_after_seconds": 900, "stuck": []},
+ "worker": {"running": false, "concurrency": 1, "agent_max_concurrent_tasks": 1, ...},
+ "providers": [{"provider": "mock", "status": "unknown", "available": true, ...}],
+ "tools": {"registered": 7, "enabled": 7, "disabled": []},
+ "recent_errors": {"tasks": [], "tools": [], "models": []},
+ "configuration": {"env": "development", "api": {"rate_limit_per_minute": 0}, ...}}
+```
+
+* `status` is `failing` when the database cannot be read, `degraded` when a
+  task is stuck or a provider that is not disabled is unavailable, `ok`
+  otherwise.
+* `stuck_after_seconds` (a positive integer; default
+  `AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS`) overrides the stuck-task
+  threshold for this call. A non-integer or a value below 1 → `400`.
+* A stuck task (always `running`) is reported with its id, agent, title, timestamps and idle time.
+* `recent_errors` are redacted like log records. `configuration` is the public
+  configuration snapshot **without** `db_path`.
+
+## Agents
+
+### `POST /v1/agents` — register
+
+```json
+{"name": "research-agent", "description": "optional", "version": "0.1.0",
+ "capabilities": ["echo", "arithmetic"],
+ "allowed_tools": ["echo", "math.evaluate"],
+ "max_tool_calls_per_task": 10, "metadata": {}, "activate": true,
+ "system_prompt": "optional <= 16000 chars (kept separate from messages)",
+ "preferred_provider": "optional provider name or null",
+ "preferred_model": "optional model name or null"}
+```
+
+- `name`: `^[a-z0-9][a-z0-9_-]{0,63}$`, unique. `version`: `^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$`.
+- `allowed_tools`: **default empty = deny all**. Every listed tool must exist
+  in the registry (`404 tool_not_registered` otherwise).
+- `max_tool_calls_per_task`: 0..1000, default 10.
+- `activate=true` transitions `registered → ready`; `false` leaves it
+  `registered` (cannot open sessions until activated).
+
+→ `201 {"agent": {...}}`. Duplicate name → `409 conflict`.
+
+### `GET /v1/agents` · `GET /v1/agents/{agent_id}`
+
+→ `200 {"agents": [...], "count": n, "limit": 100, "offset": 0, "has_more": false}`
+(oldest first) · `200 {"agent": {...}}`. Unknown id → `404 not_found`.
+
+### `GET /v1/agents/{agent_id}/configuration`
+
+→ `200`:
+
+```json
+{"agent": {...},
+ "effective_permissions": {"allowed_tools": ["echo", "math.evaluate"],
+                           "disabled_tools": [],
+                           "max_tool_calls_per_task": 10, "default_policy": "deny"},
+ "tool_schemas": [{"name": "echo", "description": "...", "input_schema": {...},
+                   "output_schema": {...}, "sensitive": false, "risk": "low",
+                   "requires_approval": false, "enabled": true,
+                   "version": "1.0", "tags": ["mock","safe"]}],
+ "model_configuration": {"system_prompt_configured": true,
+                         "preferred_provider": null, "preferred_model": null}}
+```
+
+`tool_schemas` lists only granted tools. A tool that was disabled after it was
+granted stays listed with `"enabled": false` and appears in
+`effective_permissions.disabled_tools`; it is never advertised to a model and
+cannot execute.
+
+### `POST /v1/agents/{agent_id}/status` — lifecycle transition
+
+Body `{"status": "suspended", "reason": "optional"}`. Valid transitions per
+[LIFECYCLE.md](LIFECYCLE.md). Invalid → `409 invalid_transition`.
+
+### `POST /v1/agents/{agent_id}/initialize`
+
+Validates the agent's grants against the tool registry and moves it
+`registered → ready`.
+
+→ `200 {"agent": {...}, "initialized": true, "checks": [{"name": "tool_grants",
+"status": "ok", "detail": "1 tool(s) granted, registered and enabled"},
+{"name": "tool_budget", ...}, {"name": "model_preference", ...}]}`.
+
+An agent that is not `registered` → `409 invalid_transition`; a grant naming
+an unknown tool → `404 tool_not_registered`; a grant naming a disabled tool →
+`409 tool_disabled` (`details.tools`); unknown agent → `404`. A failed check
+changes nothing — the agent stays `registered` and no lifecycle event is
+emitted. An unregistered `preferred_provider` is a `warning` check, not a
+failure (the router default applies). The new lifecycle events are
+`agent.initialized` and `agent.ready`.
+
+### `POST /v1/agents/{agent_id}/shutdown` — operator only
+
+Header `X-Operator-Key` required. Body `{"mode": "suspend" | "archive",
+"reason": "optional"}` (default `suspend`). Cancels every non-terminal task of
+the agent together with its pending approvals, then suspends or archives the
+agent.
+
+→ `200 {"agent": {...}, "mode": "suspend", "already_shut_down": false,
+"cancelled_tasks": ["tsk_…"], "cancelled_count": 1,
+"running_tasks_cancelled": [], "note": null}`.
+
+* **Idempotent.** A second call on a suspended, archived or failed agent
+  returns `already_shut_down: true`, an empty `cancelled_tasks` and emits no
+  event. Archiving a suspended agent is a real transition; archiving a failed
+  agent goes straight to `archived`.
+* A task that is already running is cancelled cooperatively (it stops at the
+  next step boundary; `note` says so) — nothing is preempted.
+* Invalid `mode` → `400` (`details.allowed`); unknown agent → `404`.
+* Events: `agent.shutdown_requested`, `agent.suspended` / `agent.archived`,
+  `agent.shutdown_completed`.
+
+### `GET /v1/agents/{agent_id}/health?stuck_after_seconds=…`
+
+→ `200`:
+
+```json
+{"agent_id": "agt_…", "name": "research-agent", "status": "ready",
+ "status_reason": "…", "health": "ok", "reasons": [], "checked_at": "…Z",
+ "last_activity_at": "…Z",
+ "tasks": {"by_status": {"queued": 0, "running": 1, ...}, "total": 1, "active": 1,
+           "stuck": [], "stuck_after_seconds": 900, "recent_failures": []},
+ "sessions": {"by_status": {...}, "total": 1, "open": 1},
+ "memories": {"active": 3},
+ "tools": {"granted": ["echo"], "enabled": ["echo"], "disabled": []},
+ "pending_approvals": 0}
+```
+
+`health` is `ok`, `degraded` (`reasons`: `agent_failed`, `stuck_tasks:<n>`) or
+`inactive` (the agent is `registered`, `suspended` or `archived`).
+`stuck_after_seconds` is a positive integer overriding the configured
+threshold; an invalid value → `400`. Unknown agent → `404`.
+
+### `GET /v1/agents/{agent_id}/lifecycle?limit=…&offset=…`
+
+The agent's lifecycle events in order (paged envelope, key `events`):
+
+```json
+{"events": [{"id": 2, "event": "initialized", "type": "agent.initialized",
+             "at": "…Z", "from": null, "to": null, "reason": null,
+             "actor": "operator", "task_id": null, "error_code": null,
+             "trace_id": null}, ...],
+ "count": 1, "limit": 100, "offset": 0, "has_more": false}
+```
+
+`event` is the phase: `created`, `initialized`, `ready`, `degraded`, `failed`,
+`shutdown_requested`, `suspended`, `archived`, `shutdown_completed`. Only
+lifecycle events are returned — not every `agent.*` event. Unknown agent →
+`404`.
+
+### `PUT /v1/agents/{agent_id}/permissions` — operator only
+
+Header `X-Operator-Key` required. Body
+`{"allowed_tools": ["echo"], "max_tool_calls_per_task": 5}` (the second is
+optional). Replaces the allowlist wholesale; unknown tools → `404
+tool_not_registered`; disabled tools → `409 tool_disabled` with
+`details.tools` (the stored grants are left unchanged). Emits
+`agent.permissions_changed`. **There is no agent endpoint that calls this** —
+an agent cannot grant itself tools.
+
+### `PUT /v1/agents/{agent_id}/model-config` — operator only
+
+Header `X-Operator-Key` required. Body (at least one field):
+`{"system_prompt": "...", "preferred_provider": "mock", "preferred_model": "mock-fast"}`.
+Updates the agent's system prompt (<= 16000 chars) and model preference; emits
+`agent.model_config_changed`. Empty body or invalid values → `400`. There is no
+agent endpoint that calls this, and an agent cannot change its own prompt,
+grants or model preference.
+
+## Sessions
+
+### `POST /v1/sessions`
+
+`{"agent_id": "agt_…", "title": "optional ≤200 chars", "metadata": {},
+"ttl_seconds"?: int(1..31536000), "expires_at"?: ISO-8601}` →
+`201 {"session": {...}}` with `status = "created"`. `ttl_seconds` and
+`expires_at` are mutually exclusive and must be in the future; without either,
+`AGENT_CORE_SESSION_TTL_SECONDS` applies (default 0 = no expiry). The session
+carries `expires_at` and `last_activity_at` (`null` when there is no deadline).
+Unknown agent → 404. Suspended/archived agent → 409. Invalid deadline → `400`.
+
+### `GET /v1/sessions?agent_id=…` · `GET /v1/sessions/{session_id}`
+
+→ `200 {"sessions": [...], "count": n, "limit": 100, "offset": 0, "has_more":
+false}` (oldest first) · `200 {"session": {...}}`. Unknown id → `404`.
+
+### `POST /v1/sessions/{session_id}/{activate|idle|close|fail}`
+
+The four routes are `POST /v1/sessions/{session_id}/activate`,
+`POST /v1/sessions/{session_id}/idle`, `POST /v1/sessions/{session_id}/close`
+and `POST /v1/sessions/{session_id}/fail`. Optional body `{"reason": "..."}`
+→ `200 {"session": {...}}`. Invalid transition → `409 invalid_transition`.
+`close`/`fail` set `ended_at`.
+
+### `GET /v1/sessions/{session_id}/messages?limit=…`
+
+→ `200 {"messages": [...], "count": n, "limit": 100, "offset": 0, "has_more":
+false}` from the persisted transcript (`user`/`assistant`/`tool`; no `system`
+role), oldest → newest **within the page**. The page is the newest window:
+`offset` counts back from the newest message, so `offset=0` returns the most
+recent `limit` messages and `has_more` means older ones exist. `limit` clamps
+to 1..1000 (default 100). Unknown session → `404 not_found`. Each message carries
+`id`, `session_id`, `task_id`, `role`, `content`, `tool_calls`, `metadata`,
+`dedupe_key`, `created_at`.
+
+### `POST /v1/sessions/expire` — operator only
+
+Closes every open session past its `expires_at` (reason `expired`, event
+`session.expired`) → `200 {"expired": [session, ...], "count": n}`. Requires
+`X-Operator-Key`. The worker runs the same sweep each cycle. Creating a task
+in an expired session → `409 conflict` with `details.reason =
+"session_expired"` (the session is closed on the spot).
+
+## Memories
+
+Memory records are owned by an agent and have a scope (`agent`, `session`,
+`shared`). A request acts as the agent named by `agent_id` (query parameter
+or body field); presenting `X-Operator-Key` acts as an operator (the only way
+to create, edit or delete `shared` records). See
+[`docs/MEMORY.md`](MEMORY.md) for the rules.
+
+### `POST /v1/memories`
+
+`{"agent_id": "agt_…", "content": "1..8000 chars", "scope"?: "agent" |
+"session" | "shared", "session_id"?: "ses_…", "kind"?: "fact", "key"?:
+"a-z0-9_.:-", "data"?: {…}, "tags"?: [..≤20], "importance"?: 0..1,
+"confidence"?: 0..1, "source"?: "api", "expires_at"?: ISO-8601,
+"ttl_seconds"?: int, "on_conflict"?: "supersede" | "keep_existing" |
+"merge"}` → `201 {"memory": {...}, "created": true, "superseded_id": …}`
+when a record was created; `200` with `"created": false` when
+`keep_existing` / `merge` kept the existing record. `scope: "session"`
+requires `session_id` of a session owned by `agent_id`. Unknown agent → 404,
+`shared` without the operator key → `403 permission_denied`.
+
+### `GET /v1/memories?agent_id=…&q=…`
+
+Search the records the acting agent may read (own + `shared`).
+Optional: `session_id`, `owner_agent_id`, `scope`, `kind`, `tags`
+(comma-separated; all listed tags must be present), `include_superseded=true`,
+`limit` (1..100, default 10), `offset` → `200 {"memories": [{…record…,
+"score": n, "score_components": {...}}], "count": n, "limit": 10, "offset": 0,
+"has_more": false}`. Paging walks the deterministic ranking, so consecutive
+pages of unchanged data neither overlap nor skip. A query with searchable terms
+returns only matching records; an empty `q` lists by importance, confidence
+and recency. Without `agent_id` and without the operator key → `400`.
+
+### `GET /v1/memories/{memory_id}` · `PATCH /v1/memories/{memory_id}` · `DELETE /v1/memories/{memory_id}`
+
+`GET` → `200 {"memory": {...}}`. `PATCH` requires `expected_version` and at
+least one of `content`, `data`, `tags`, `importance`, `confidence`, `source`,
+`expires_at`, `ttl_seconds` → `200 {"memory": {...}}` with `version + 1`; a
+stale `expected_version` → `409 conflict` (`details.current_version`).
+`DELETE` → `200 {"deleted": true, "memory_id": …}`. Foreign record → `403`;
+unknown id → `404`; a `superseded` or `expired` record cannot be edited
+(`409`).
+
+### `GET /v1/agents/{agent_id}/memories?q=…`
+
+The records visible to an agent (its own + `shared`), with the same filters as
+`GET /v1/memories`. Unknown agent → 404.
+
+## Tasks
+
+### `POST /v1/tasks`
+
+```json
+{"agent_id": "agt_…", "session_id": "ses_…", "title": "≤200 chars",
+ "input": {"tool": "echo", "arguments": {"message": "hi"}},
+ "metadata": {},
+ "priority": "normal",
+ "depends_on": [],
+ "not_before": null,
+ "timeout_seconds": null,
+ "max_attempts": 1}
+```
+
+**Scheduling fields** (all optional):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `priority` | `low` \| `normal` \| `high` \| `urgent` | queue order; default `normal` |
+| `depends_on` | array of task ids | the task is runnable only when every listed task has `succeeded` (ids may belong to other agents); unknown ids → 400; at most 50 |
+| `not_before` | ISO-8601 timestamp | earliest time the task may be claimed |
+| `timeout_seconds` | number in `(0, 86400]` | bounds the active execution time of one attempt (approval waits do not count) |
+| `max_attempts` | integer `1..10` | how many attempts may start; default `1` (no retry) |
+
+**Task input contract** (validated at creation; malformed → 400):
+
+- **tool plan** (executed by the sequential executor):
+  - single step: `{"tool": "<name>", "arguments": {...}}` (`arguments` defaults to `{}`)
+  - multi step: `{"steps": [{"tool": "...", "arguments": {...}}, ...]}` — 1..20 steps
+  - unknown keys at either level → 400; `tool` must be a non-empty string.
+  - a step may declare `"id"` (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, unique) and
+    `"depends_on": ["<id of an earlier step>", ...]`; a step runs only after its
+    dependencies succeeded. An argument value of the form
+    `{"$from": "<step id>", "path": "a.b[0]"}` is a reference to the
+    checkpointed output of a declared dependency, resolved immediately before
+    the permission/approval gate (so the approval is bound to the resolved
+    value). References to undeclared or later steps → 400; a reference that
+    cannot be resolved at run time fails the task with `unresolved_reference`.
+- **model task** (executed by the model runtime):
+  - `{"prompt": "non-empty <= 32000 chars", "provider"?: "name", "model"?: "name",
+    "max_output_tokens"?: 1..32000}` — unknown keys are ignored.
+  - The model is called once; any tool calls it returns become **proposals**
+    gated by the permission/approval system. See [`REQUEST_LIFECYCLE.md`](REQUEST_LIFECYCLE.md).
+
+The session must belong to the agent, be open (not `closed`/`failed`), and the
+agent must not be `suspended`/`archived` (→ 409). Task starts in `created`
+and the creation transition is recorded.
+
+→ `201 {"task": {...}}`.
+
+### `GET /v1/tasks?agent_id=…&session_id=…&status=…&limit=…` · `GET /v1/tasks/{task_id}`
+
+`status` filters by task state (unknown value → 400); `limit` clamps to
+1..1000 (default 100) and `offset` pages through the list (oldest first).
+→ `200 {"tasks": [...], "count": n, "limit": 100, "offset": 0, "has_more":
+false}`. Every task carries `priority`, `depends_on`, `timeout_seconds`,
+`max_attempts`, `attempt`, `next_attempt_at` and `not_before`.
+
+### `GET /v1/tasks/{task_id}/history`
+
+→ `200`:
+
+```json
+{"task": {...},
+ "transitions": [{"id": 1, "task_id": "tsk_…", "from": null, "to": "created",
+                  "reason": "created", "actor": "operator", "trace_id": null,
+                  "occurred_at": "2026-…Z"}, ...],
+ "tool_executions": [{"id": "exe_…", "tool_name": "echo", "arguments": {...}, "ok": true,
+                      "output": {...}, "error": null, "duration_ms": 0.01,
+                      "approval_id": null, "trace_id": "trc_…", "created_at": "…Z"}],
+ "approvals": [{"id": "apr_…", "tool_name": "mock.publish_report", "status": "approved", ...}],
+ "model_invocations": [{"id": "minv_…", "request_id": "req_…", "provider": "mock",
+                        "model": "mock-fast", "status": "succeeded", "request_status": "sent",
+                        "response_status": "ok", "finish_reason": "stop", "usage": {...},
+                        "latency_ms": 0.02, "attempts": 1, "retry_count": 0,
+                        "error_code": null, "error_classification": null,
+                        "routing": {"provider": "mock", "model": "mock-fast",
+                                    "source": "requested", "explanation": "...",
+                                    "candidates": [...]}}],
+ "proposals": [{"id": "prp_…", "position": 0, "tool_name": "echo", "arguments": {...},
+                "status": "executed", "approval_id": null, "execution_id": "exe_…", ...}],
+ "attempts": [{"id": 1, "task_id": "tsk_…", "attempt": 1, "status": "succeeded",
+               "reason": "all steps completed", "error": null, "result": {...},
+               "started_at": "…Z", "ended_at": "…Z"}],
+ "steps": [{"id": "stp_…", "task_id": "tsk_…", "position": 0, "step_id": "fetch",
+            "tool": "echo", "arguments": {...unresolved template...},
+            "depends_on": [], "status": "succeeded", "attempt": 1,
+            "approval_id": null, "execution_id": "exe_…", "output": {...},
+            "error": null, "started_at": "…Z", "ended_at": "…Z", "updated_at": "…Z"}]}
+```
+
+For tool-plan tasks `model_invocations` and `proposals` are empty lists.
+Invocation metadata never contains prompt or response text or credentials.
+Attempt `status` is one of `running`, `succeeded`, `failed`, `timed_out`,
+`cancelled`, `interrupted`. Step `status` is one of `pending`, `running`,
+`awaiting_approval`, `succeeded`, `failed`, `cancelled`.
+
+### `GET /v1/tasks/{task_id}/steps` · `GET /v1/tasks/{task_id}/attempts`
+
+→ `200 {"steps": [...], "count": n, "limit": …, "offset": …, "has_more": …}` ·
+`200 {"attempts": [...], "count": n, ...}` (both paged envelopes). Unknown
+task → `404`.
+
+### `POST /v1/tasks/{task_id}/execute`
+
+Enqueues the task if it is `created`, then executes it. Idempotent for
+`waiting_approval` (returns the same `pending_approval_id`). For `running`
+(another worker) or terminal tasks → `409 duplicate_execution`; when the agent
+already runs `agent_max_concurrent_tasks` tasks → `409 agent_busy`
+(`details.max_concurrent_tasks`), and the task stays `queued`.
+
+→ `200`:
+
+```json
+{"task": {"status": "succeeded", "result": {"steps_executed": 1, "outputs": [{"message": "hi"}]}, ...},
+ "completed": true,
+ "tool_executions": [...],
+ "pending_approval_id": null,
+ "attempt": 1,
+ "steps": [...],
+ "next_attempt_at": null}
+```
+
+`tool_executions` lists the executions performed by **this** call; `steps` is
+the full persisted checkpoint state; `next_attempt_at` is set when the task
+was parked as `retry_scheduled`. Execution is refused with `409
+dependencies_unsatisfied` while a dependency has not succeeded and with `409
+task_not_runnable` before `not_before`.
+
+For a **model task**, `task.result` is the normalized model payload:
+`{"type": "model", "text": "...", "provider": "...", "model": "...",
+"request_id": "req_…", "model_invocation_id": "minv_…", "finish_reason": "stop",
+"usage": {...}, "proposals": [...], "tool_executions": n}`. A model task with
+no tool proposals completes `succeeded`; with a safe proposal it executes the
+proposal (still gated) and completes; with a sensitive proposal it returns
+`waiting_approval` with `pending_approval_id`.
+
+For a sensitive tool the response is `task.status = "waiting_approval"`,
+`completed = false`, `pending_approval_id = "apr_…"`.
+
+**Repeated sensitive calls.** Every sensitive tool invocation needs its own
+approval. If a task plan calls the same sensitive tool twice, the first call
+consumes the first approval (`status = "consumed"`) and the second call returns
+another `waiting_approval` with a **new** `pending_approval_id`. A consumed
+approval neither authorizes the second call nor blocks a new approval request.
+An approval is also bound to the exact arguments that were requested: an
+approval for `{"title": "A"}` never authorizes a call with `{"title": "B"}`.
+
+### `POST /v1/tasks/{task_id}/resume`
+
+Resumes a `waiting_approval` task after its approval was decided. Still
+pending → `200` with the same pending approval; approved → executes the step
+(and either finishes or parks again for a subsequent sensitive step);
+rejected/expired → task fails with `permission_denied`.
+Not waiting → `409 duplicate_execution`. A task with no remaining steps (for
+example after a rejection on the final step) also returns
+`409 duplicate_execution` rather than re-failing. Resuming while the agent
+runs another task → `409 agent_busy` (the task stays `waiting_approval`).
+
+### `POST /v1/tasks/{task_id}/cancel`
+
+Optional body `{"reason": "..."}`. Allowed from non-terminal states; cancels
+pending approvals → `200 {"task": {... status: "cancelled"}}`. Terminal task →
+`409 conflict`; a concurrent change to the task (for example the runtime
+finishing it) → `409 conflict` with `expected_status` / `current_status`.
+
+**Cancellation semantics.** Cancellation is cooperative: a tool step that is
+already running is allowed to finish and is recorded; no further step starts;
+the task stays `cancelled` even if the runtime reaches the end of the plan; and
+the agent is restored from `busy` to `ready` (a suspension is preserved). See
+[cancellation in LIFECYCLE.md](LIFECYCLE.md#cancellation).
+
+### `POST /v1/tasks/{task_id}/retry`
+
+Releases a `retry_scheduled` task immediately (`→ queued`) instead of waiting
+for its backoff. → `200 {"task": {...}}`. A task in any other state → `409
+conflict`. This never bypasses the approval gate: a retry re-runs the
+permission/approval check and a sensitive step whose approval was spent asks
+again. Terminal tasks are not re-runnable.
+
+### `POST /v1/tasks/recover` — operator only
+
+Header `X-Operator-Key` required and body `{"confirm": true}`. Recovers tasks
+left `running` by a terminated executor: the open attempt is closed as
+`interrupted`, unfinished steps return to `pending`, the agent is released and
+the task is scheduled for retry or failed; an agent left `busy` without a
+running task is returned to `ready`. → `200 {"recovered": [...],
+"count": n}`. **Only call this when no executor is running against the
+database** (stop the worker first); it cannot distinguish an orphan from a
+task that is executing in another process.
+
+## Queue and worker
+
+### `GET /v1/queue?limit=…&offset=…` (`limit` 1..500, default 100)
+
+→ `200`:
+
+```json
+{"runnable": [task, ...], "count": 1, "limit": 100, "offset": 0, "has_more": false,
+ "stats": {"counts": {"queued": 2, "running": 1, ...}, "runnable": 1, "blocked": 1,
+           "due_retries": 0, "agent_max_concurrent_tasks": 1},
+ "blocked": [{"task_id": "tsk_…", "reason": "agent_busy", "unmet_dependencies": [], "not_before": null}],
+ "due_retries": [task, ...],
+ "has_more_by_list": {"runnable": false, "blocked": false, "due_retries": false},
+ "scan_limit": 500, "truncated": false}
+```
+
+Dispatch order is priority (`urgent`, `high`, `normal`, `low`), then schedule,
+then age. Blocked reasons, most severe first: `status_*` (the task is not
+`queued`), `dependencies_unsatisfied`, `scheduled_for_later`, `agent_busy` (the
+agent already runs `agent_max_concurrent_tasks` tasks). `limit` / `offset` page
+each of the three lists independently; `has_more_by_list` reports them
+separately (`has_more` is the OR). The scan reads at most `scan_limit` queued
+tasks; `truncated` says whether older queued tasks were left out of this view.
+
+### `GET /v1/worker`
+
+→ `200 {"worker": {"running": bool, "recover_on_start": bool,
+"poll_interval_seconds": n, "batch_size": n, "concurrency": n,
+"agent_max_concurrent_tasks": n, "cycles": n, "started_at": …,
+"last_report": {...} | null, "totals": {...}}}`.
+
+A report also counts `skipped` — tasks another executor or a busy agent won
+between the queue query and the claim. A skip is not an error.
+
+### `POST /v1/worker/start` · `POST /v1/worker/stop` — operator only
+
+Start/stop the in-process dispatch loop (it shares the runtime and database
+with the API). The embedded worker never auto-recovers orphaned tasks.
+`AGENT_CORE_WORKER_ENABLED=true` starts it with `python -m agent_core serve`.
+
+## Approvals
+
+### `GET /v1/approvals?task_id=…&status=…` · `GET /v1/approvals/{approval_id}`
+
+→ `200 {"approvals": [...], "count": n, "limit": 100, "offset": 0, "has_more":
+false}` (insertion order) · `200 {"approval": {...}}`. Reading lazily expires
+overdue pending approvals. Every approval carries
+`risk` (`low` / `medium` / `high` / `critical`): the risk level of the tool at
+the moment the approval was requested. An approval is requested for every tool
+whose `sensitive` flag is set **or** whose risk is `high` or `critical`.
+
+### `POST /v1/approvals/{approval_id}/decision` — operator only
+
+Header `X-Operator-Key` required. Body `{"approve": true|false, "reason": "..."}`.
+→ `200 {"approval": {... status: "approved"|"rejected", "decided_by": "operator"}}`.
+Already decided → `409 conflict`; expired → `409 approval_expired`. The decision
+is an atomic compare-and-set from `pending`: of several concurrent decisions on
+one approval exactly one succeeds and the others receive `409 conflict`.
+`rejected`, `cancelled`, `expired` and `consumed` approvals are immutable.
+
+## Providers and models
+
+### `GET /v1/providers`
+
+→ `200 {"providers": [{"name": "mock", "config": {...public config...},
+"health": {"provider": "mock", "status": "unknown|healthy|degraded|unavailable|disabled|credentials_missing",
+"available": true, "unavailable_reason": null, "consecutive_failures": 0,
+"failure_threshold": 3, "cooldown_until": null, "last_success_at": null,
+"last_failure_at": null, "last_error": null, "last_latency_ms": null},
+"models": [{"name": "mock-fast", "description": "...", "capabilities": {...}}]}], "count": n}`.
+
+Public config includes `name`, `kind`, `base_url`, `timeout_seconds`,
+`max_output_tokens`, `default_model`, `enabled`, `max_retries`,
+`failure_threshold`, `cooldown_seconds`, `priority`, and
+`api_key_configured` — never the API key or auth headers.
+
+### `GET /v1/models`
+
+→ `200 {"models": [{"provider": "mock", "model": "mock-fast", "description": "...",
+"capabilities": {"max_context_tokens": 8192, "max_output_tokens": 1024,
+"streaming": true, "structured_output": true, "tool_calls": true,
+"input_cost_per_1k_tokens": 0.001, "output_cost_per_1k_tokens": 0.002},
+"provider_available": true, "provider_status": "unknown"}], "count": n}`.
+
+### `POST /v1/models/route` — dry-run routing explanation
+
+Body: `{"provider"?: "name", "model"?: "name", "streaming"?: bool,
+"structured_output"?: bool, "tool_calls"?: bool, "min_context_tokens"?: int,
+"min_output_tokens"?: int, "max_output_tokens"?: int (default 1024)}`.
+No provider is called.
+
+→ `200 {"routing": {"request_id": "route_probe", "provider": "mock",
+"model": "mock-fast", "source": "requested|default|fallback", "explanation": "...",
+"candidates": [{"provider": "...", "model": "...", "source": "...",
+"compatible": true, "reasons": []}]}}`.
+
+No compatible provider → `409 no_compatible_provider`; a model exists but lacks
+a required capability → `409 unsupported_capability`; both include
+`details.candidates[]` with explicit `reasons` (e.g.
+`missing_capability:streaming`). Invalid boolean/token fields → `400`.
+
+## Tools, Events, Traces
+
+- `GET /v1/tools` → `200 {"tools": [ToolSpec...], "count": n}` — every tool
+  with `risk`, `requires_approval` and `enabled`
+- `GET /v1/tools/{name}` → `200 {"tool": ToolSpec}` / `404 not_found`
+- `PATCH /v1/tools/{name}` — operator only, see below
+- `GET /v1/events?aggregate_id=…&type=…&limit=…&offset=…` → append-only event
+  log, oldest first, paged envelope (`events`, `count`, `limit`, `offset`,
+  `has_more`)
+- `GET /v1/audit?category=…&cursor=…` — operator only, see below
+- `GET /v1/traces?limit=…&offset=…` → recent in-memory spans (trace_id, name,
+  duration_ms, attributes, recorded_at) in a paged envelope (key `spans`).
+  Newest window: `offset` counts back from the newest span, the page keeps the
+  newest `limit` spans, oldest → newest inside the page. Spans are bounded in
+  memory and lost on restart.
+
+### `PATCH /v1/tools/{name}` — operator only
+
+Header `X-Operator-Key` required. Body `{"enabled": true|false}`.
+→ `200 {"tool": ToolSpec}` with the new `enabled` value. Unknown tool → `404`;
+a non-boolean `enabled` → `400`. A change emits `tool.enabled` or
+`tool.disabled` (aggregate `tool`, payload `tool_name`, `enabled`, `risk`,
+`actor`); setting the state it already has emits nothing.
+
+A disabled tool stays registered and discoverable, but
+
+* the registry refuses to execute it (`tool_disabled` failure, the tool body
+  never runs), so a step task or a model proposal fails with
+  `task.error.code = "tool_disabled"` — a hard failure, never retried;
+* it cannot be granted to an agent (`409 tool_disabled`); grants made before
+  it was disabled are kept and become effective again when it is re-enabled;
+* it is not advertised to a model.
+
+The enable state is process-local: it is not persisted and does not survive a
+restart.
+
+### `GET /v1/audit?category=…&cursor=…&limit=…&aggregate_type=…&aggregate_id=…` — operator only
+
+Header `X-Operator-Key` required. A filtered, paged view of the append-only
+event log — the same events the runtime emits, not a second store.
+
+| `category` | Event types |
+|---|---|
+| `permissions` | `agent.registered`, `agent.permissions_changed`, `agent.model_config_changed`, `tool.enabled`, `tool.disabled`, `extension.activated`, `extension.deactivated` |
+| `approvals` | `approval.requested`, `approval.decided`, `task.step_awaiting_approval`, `proposal.awaiting_approval`, `proposal.rejected` |
+| `tools` | `tool.executed`, `tool.denied` |
+| `memory` | `memory.created`, `memory.updated`, `memory.superseded`, `memory.deleted`, `memory.expired`, `memory.evicted`, `memory.access_denied` |
+| `sessions` | `session.created`, `session.status_changed`, `session.expired` |
+| `agent_lifecycle` | `agent.status_changed`, `agent.initialized`, `agent.ready`, `agent.degraded`, `agent.failed`, `agent.shutdown_requested`, `agent.shutdown_completed`, `agent.suspended`, `agent.archived` |
+| `tasks` | `task.created`, `task.status_changed`, `task.attempt_started`, `task.attempt_finished`, `task.retry_scheduled`, `task.recovered`, `task.steps_created`, `task.step_started`, `task.step_succeeded`, `task.step_failed`, `task.step_cancelled`, `task.step_reset` |
+
+```json
+{"events": [{"id": 41, "type": "tool.executed", "aggregate_type": "task",
+             "aggregate_id": "tsk_…", "payload": {...}, "trace_id": "trc_…",
+             "occurred_at": "2026-12-14T12:00:00Z"}],
+ "count": 1, "category": "tools", "next_cursor": 41, "has_more": true,
+ "limit": 100, "offset": 0}
+```
+
+* Omit `category` for the whole log. An unknown category → `400` with
+  `details.allowed` listing the categories.
+* `cursor` is the `id` of the last event already seen; the next page starts
+  strictly after it. `next_cursor` is `null` on the last page and `has_more`
+  says whether another page exists. A non-integer or negative cursor → `400`.
+* `limit` is 1..1000 (default 100) and `offset` skips that many events of the
+  cursor-relative result. Events are returned in `id` (insertion) order, oldest
+  first. `next_cursor` is only meaningful together with `cursor`: prefer
+  `cursor` when new events keep arriving.
+* `aggregate_type` / `aggregate_id` narrow the result further (for example
+  `aggregate_type=task&aggregate_id=tsk_…`).
+* Event payloads can contain tool arguments, approval arguments and memory
+  content, which is why the endpoint requires the operator key.
+
+## Built-in tools and their schemas
+
+| Tool | Sensitive | Risk | Input schema | Output |
+|---|---|---|---|---|
+| `echo` | no | `low` | `{message: string(1..2000)}` | `{message}` |
+| `time.now` | no | `low` | `{}` | `{utc: ISO-8601}` |
+| `math.evaluate` | no | `low` | `{expression: string(1..256)}` — `+ - * / // % **`, parentheses, numbers | `{result: number}` |
+| `text.summarize` | no | `low` | `{text: string(1..10000), max_words?: int(1..100)}` | `{words, characters, preview}` |
+| `mock.publish_report` | **yes** | `high` | `{title: string(1..200), body: string(1..5000), channel?: enum(mock-email, mock-slack, mock-webhook)}` | `{published, channel, title, body_length, simulated, task_id}` |
+| `memory.remember` | no | `medium` | `{content: string(1..8000), kind?, key?, scope?: agent\|session, tags?, importance?, confidence?, data?, ttl_seconds?, on_conflict?}` | `{memory_id, created, superseded_id, key, scope, kind, version, expires_at}` |
+| `memory.recall` | no | `low` | `{query: string(1..2000), limit?: int(1..20), kind?, tags?, scope?}` | `{memories: [{id, scope, kind, key, content, data, tags, importance, confidence, score, updated_at}], count}` |
+
+`memory.remember` and `memory.recall` are registered on the container's tool
+registry (not in `make_default_registry()`) and act as the executing agent in
+the executing session; an agent must be granted them explicitly. See
+[`docs/MEMORY.md`](MEMORY.md).
+
+All schemas reject unknown properties. Risk levels are `low`, `medium`, `high`
+and `critical`; a tool needs an operator approval when it is `sensitive` **or**
+its risk is `high`/`critical` (`requires_approval`). `math.evaluate` parses with `ast` and
+allows only numeric literals and arithmetic operators — no names, calls,
+attributes, subscripting or comprehensions; exponent/base/result magnitudes are
+bounded; division by zero is a structured error.
+
+## Tool result / error contract
+
+```json
+{"ok": true,  "output": {...}, "error": null}
+{"ok": false, "output": null, "error": {"code": "division_by_zero", "message": "...", "details": {...}}}
+```
+
+Tools never raise across the interface. Failure codes emitted by the registry:
+`invalid_arguments` (input schema validation), `tool_disabled` (the tool is
+disabled; its body never runs), `invalid_output` (a successful result does not
+match the declared `output_schema`; `details.path` names the offending value
+and the output itself is never echoed), `internal_tool_error` (unexpected
+exception; message not leaked), `tool_timeout` (the call outlived its
+`ToolSpec.timeout_seconds`, the registry default, or the remaining task
+deadline; the late result is discarded), plus any `ToolError` code a tool
+raises. A tool may mark a failure transient with
+`ToolError(code, message, retryable=True)`; the task then retries when
+attempts remain. `tool_disabled` and `invalid_output` are deterministic and
+are never retried automatically.
+
+Output validation runs on every successful result whose `ToolSpec` declares an
+`output_schema`; the same JSON-Schema subset as input validation applies
+(`type` may also be a list, for example `["string", "null"]`), and unknown
+properties are rejected. A tool without an `output_schema` is not checked.
+
+## Deep Integration Endpoints
+| Method | Path | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/v1/tokens` | Operator | Issue a scoped HMAC-SHA256 agent token |
+| `POST` | `/v1/goals` | Bearer | Create a reasoning goal |
+| `GET` | `/v1/goals` | Bearer | List reasoning goals (paginated) |
+| `POST` | `/v1/goals/{goal_id}/plan` | Bearer | Generate and optionally execute a reasoning plan |
+| `POST` | `/v1/workflows` | Bearer | Execute a tool-step workflow via `TaskService` |
+| `GET` | `/v1/workflows` | Bearer | List persisted workflows (paginated) |
+| `POST` | `/v1/supervisor/coordinate` | Bearer | Delegate steps via `SupervisorAgent` |
+| `GET` | `/v1/evaluation/report` | Bearer | Run behavioral `SystemEvaluator` report |

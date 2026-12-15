@@ -1,0 +1,1432 @@
+"""Route table for the ``/v1`` API.
+
+Handlers are thin: parse/validate the request, call one service method, and
+return a JSON response.  Error mapping happens in :mod:`agent_core.api.server`.
+
+Auth model
+----------
+* Every ``/v1`` route except ``GET /v1/health`` and ``GET /v1/version``
+  requires the bearer token when one is configured.
+* Operator-only operations additionally require the **operator key**
+  (``X-Operator-Key``): permission and model-config changes, tool
+  enable/disable, approval decisions, the audit trail, task recovery, session
+  expiry sweeps and worker start/stop.  They are disabled unless
+  ``AGENT_CORE_OPERATOR_KEY`` is configured — an agent that holds the bearer
+  token still cannot grant itself tools, re-enable a disabled tool, read the
+  audit trail or approve its own sensitive operations.
+"""
+
+from __future__ import annotations
+
+import hmac
+from typing import TYPE_CHECKING, Any
+
+from .. import __version__
+from ..clock import parse_iso
+from ..errors import AuthenticationError, NotFoundError, ValidationError
+from ..events.contracts import AUDIT_CATEGORIES
+from ..memory.permissions import MemoryActor
+from ..models import AgentStatus, ApprovalStatus, TaskStatus
+from ..permissions.authorization import enforce_agent_ownership
+from ..observability.context import (
+    TRACE_ID_HEADER,
+    current_request_id,
+    validate_request_id,
+)
+from ..observability.metrics import PROMETHEUS_CONTENT_TYPE
+from ..tasks.service import TaskHistory
+from .openapi import build_openapi_document, endpoint_inventory
+from .pagination import (
+    DEFAULT_PAGE_LIMIT,
+    MAX_PAGE_LIMIT,
+    Page,
+    page_envelope,
+    paginate,
+    parse_page,
+)
+from .router import Request, Response, Router
+
+if TYPE_CHECKING:
+    from ..bootstrap import Container
+
+PUBLIC_PATHS = frozenset({"/", "/v1/health", "/v1/version"})
+
+_LANDING_HTML = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>SELF Agent Core</title></head>
+<body>
+<h1>SELF Agent Core</h1>
+<p>Runtime foundation for registerable, permissioned agents.</p>
+<ul>
+<li><a href="/v1/health">/v1/health</a></li>
+<li><a href="/v1/version">/v1/version</a></li>
+<li><a href="/v1/docs">/v1/docs</a> (endpoint inventory)</li>
+</ul>
+</body>
+</html>
+"""
+
+
+def _body_str(body: dict[str, Any], key: str, *, default: str | None = None) -> str | None:
+    value = body.get(key, default)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"{key} must be a string", details={"field": key})
+    return value
+
+
+def _body_dict(body: dict[str, Any], key: str) -> dict[str, Any]:
+    value = body.get(key, {})
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValidationError(f"{key} must be an object", details={"field": key})
+    return value
+
+
+def _body_str_list(body: dict[str, Any], key: str) -> tuple[str, ...]:
+    value = body.get(key, [])
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValidationError(f"{key} must be an array of strings", details={"field": key})
+    return tuple(value)
+
+
+def _body_int(body: dict[str, Any], key: str, *, default: int | None = None) -> int | None:
+    value = body.get(key, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{key} must be an integer", details={"field": key})
+    return value
+
+
+def _body_number(body: dict[str, Any], key: str) -> float | None:
+    value = body.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValidationError(f"{key} must be a number", details={"field": key})
+    return float(value)
+
+
+def _body_timestamp(body: dict[str, Any], key: str) -> Any:
+    value = body.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"{key} must be an ISO-8601 timestamp string", details={"field": key})
+    try:
+        return parse_iso(value)
+    except ValueError as exc:
+        raise ValidationError(
+            f"{key} must be an ISO-8601 timestamp string", details={"field": key}
+        ) from exc
+
+
+def _page(
+    request: Request, *, default: int = DEFAULT_PAGE_LIMIT, maximum: int = MAX_PAGE_LIMIT
+) -> Page:
+    """The validated ``limit`` / ``offset`` window of a list request."""
+    return parse_page(request, default=default, maximum=maximum)
+
+
+def json_response(body: Any, *, status: int = 200) -> Response:
+    return Response(status=status, body=body)
+
+
+def _paged(
+    items: list[Any], key: str, page: Page, *, extra: dict[str, Any] | None = None
+) -> Response:
+    """List response for an in-memory sequence."""
+    window, has_more = paginate(items, page)
+    return Response(
+        status=200, body=page_envelope(window, key, page, has_more=has_more, extra=extra)
+    )
+
+
+def _paged_rows(
+    rows: list[Any],
+    key: str,
+    page: Page,
+    *,
+    extra: dict[str, Any] | None = None,
+    keep: str = "first",
+) -> Response:
+    """List response for rows fetched with ``limit=page.fetch, offset=page.offset``.
+
+    ``keep="last"`` is for windows that end at the newest row (a transcript,
+    recent spans): the extra row that reveals ``has_more`` is then the oldest
+    of the fetched rows, so the page keeps the newest ``limit`` rows.
+    """
+    has_more = len(rows) > page.limit
+    items = rows[-page.limit :] if keep == "last" else rows[: page.limit]
+    return Response(
+        status=200,
+        body=page_envelope(items, key, page, has_more=has_more, extra=extra),
+    )
+
+
+def _trace_id(request: Request) -> str | None:
+    """The trace id of this request: ``X-Trace-Id`` when given, else the request id.
+
+    Using the request id when no trace is supplied ties every event, span and
+    log record of a request to the ``X-Request-Id`` the caller got back.
+    """
+    supplied = request.header(TRACE_ID_HEADER.lower())
+    if supplied is None:
+        return current_request_id()
+    return validate_request_id(supplied, field=TRACE_ID_HEADER)
+
+
+def _query_int(request: Request, name: str) -> int | None:
+    raw = request.query_one(name)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValidationError(f"{name} must be an integer", details={"field": name}) from exc
+
+
+def build_router(container: Container) -> Router:
+    router = Router()
+    ctx = container
+
+    # -- public -------------------------------------------------------------
+    def landing(_: Request) -> Response:
+        return Response(
+            status=200,
+            body=_LANDING_HTML,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+        )
+
+    def health(_: Request) -> Response:
+        checks: list[dict[str, Any]] = []
+        try:
+            row = ctx.db.query_one("SELECT COUNT(*) AS n FROM agents")
+            checks.append(
+                {"name": "database", "status": "ok", "detail": f"{row['n'] if row else 0} agent(s)"}
+            )
+        except Exception as exc:
+            checks.append({"name": "database", "status": "failing", "detail": type(exc).__name__})
+        checks.append(
+            {
+                "name": "tool_registry",
+                "status": "ok" if ctx.registry.list_specs() else "degraded",
+                "detail": f"{len(ctx.registry.list_specs())} tool(s) registered",
+            }
+        )
+        if ctx.providers is not None:
+            names = ctx.providers.names()
+            available = [n for n in names if ctx.providers.is_available(n)]
+            checks.append(
+                {
+                    "name": "model_providers",
+                    "status": "ok" if available else "degraded",
+                    "detail": f"{len(available)}/{len(names)} provider(s) available",
+                }
+            )
+        failing = any(c["status"] == "failing" for c in checks)
+        return Response(
+            status=503 if failing else 200,
+            body={
+                "status": "failing" if failing else "ok",
+                "version": __version__,
+                "api": "v1",
+                "checks": checks,
+            },
+        )
+
+    def version(_: Request) -> Response:
+        return Response(
+            status=200,
+            body={"name": "self-agent-core", "version": __version__, "api": "v1"},
+        )
+
+    def docs(_: Request) -> Response:
+        return Response(
+            status=200,
+            body={
+                "api": "v1",
+                "endpoints": [
+                    {"method": m, "path": p, "description": d} for m, p, d in endpoint_inventory()
+                ],
+                "openapi": "/v1/openapi.json",
+            },
+        )
+
+    def openapi_document(_: Request) -> Response:
+        return Response(status=200, body=build_openapi_document(version=__version__))
+
+    # -- observability ------------------------------------------------------
+    def metrics_json(_: Request) -> Response:
+        return Response(
+            status=200,
+            body={
+                "process": ctx.metrics.snapshot() if ctx.metrics is not None else {},
+                "persisted": ctx.statistics.snapshot() if ctx.statistics is not None else {},
+            },
+        )
+
+    def metrics_prometheus(_: Request) -> Response:
+        if ctx.metrics is None:
+            raise NotFoundError("metrics registry is not configured")
+        extra = ctx.statistics.prometheus_samples() if ctx.statistics is not None else ()
+        return Response(
+            status=200,
+            body=ctx.metrics.render_prometheus(extra),
+            headers={"Content-Type": PROMETHEUS_CONTENT_TYPE},
+        )
+
+    def diagnostics(request: Request) -> Response:
+        if ctx.diagnostics is None:
+            raise NotFoundError("diagnostics are not configured")
+        return Response(
+            status=200,
+            body=ctx.diagnostics.snapshot(
+                stuck_after_seconds=_query_int(request, "stuck_after_seconds")
+            ),
+        )
+
+    # -- config -------------------------------------------------------------
+    def get_config(_: Request) -> Response:
+        return Response(status=200, body={"config": ctx.settings.to_public_dict()})
+
+    # -- agents -------------------------------------------------------------
+    def register_agent(request: Request) -> Response:
+        from ..agents.service import RegisterAgentRequest
+
+        body = request.json()
+        name = _body_str(body, "name")
+        if not name:
+            raise ValidationError("name is required", details={"field": "name"})
+        allowed = _body_str_list(body, "allowed_tools")
+        max_calls = _body_int(body, "max_tool_calls_per_task", default=10)
+        activate = body.get("activate", True)
+        if not isinstance(activate, bool):
+            raise ValidationError("activate must be a boolean", details={"field": "activate"})
+        agent = ctx.agents.register(
+            RegisterAgentRequest(
+                name=name,
+                description=_body_str(body, "description", default="") or "",
+                version=_body_str(body, "version", default="0.1.0") or "0.1.0",
+                capabilities=_body_str_list(body, "capabilities"),
+                allowed_tools=frozenset(allowed),
+                max_tool_calls_per_task=max_calls if max_calls is not None else 10,
+                metadata=_body_dict(body, "metadata"),
+                activate=activate,
+                system_prompt=_body_str(body, "system_prompt", default="") or "",
+                preferred_provider=_body_str(body, "preferred_provider"),
+                preferred_model=_body_str(body, "preferred_model"),
+            ),
+            trace_id=_trace_id(request),
+        )
+        return Response(status=201, body={"agent": agent.to_dict()})
+
+    def list_agents(request: Request) -> Response:
+        page = _page(request)
+        agents = [a.to_dict() for a in ctx.agents.list(limit=page.fetch, offset=page.offset)]
+        if request.agent_identity is not None:
+            agents = [a for a in agents if a["id"] == request.agent_identity.agent_id]
+        return _paged_rows(agents, "agents", page)
+
+    def get_agent(request: Request) -> Response:
+        agent = ctx.agents.get(request.params["agent_id"])
+        return Response(status=200, body={"agent": agent.to_dict()})
+
+    def agent_configuration(request: Request) -> Response:
+        agent_id = request.params["agent_id"]
+        enforce_agent_ownership(request.agent_identity, agent_id, resource_type="agent", resource_id=agent_id)
+        return Response(status=200, body=ctx.agents.configuration(agent_id))
+
+    def transition_agent(request: Request) -> Response:
+        body = request.json()
+        target_raw = _body_str(body, "status")
+        if target_raw is None:
+            raise ValidationError("status is required", details={"field": "status"})
+        try:
+            target = AgentStatus(target_raw)
+        except ValueError as exc:
+            raise ValidationError(
+                f"unknown agent status: {target_raw}",
+                details={"field": "status", "allowed": [s.value for s in AgentStatus]},
+            ) from exc
+        agent = ctx.agents.transition(
+            request.params["agent_id"],
+            target,
+            reason=_body_str(body, "reason"),
+            actor="operator",
+            trace_id=_trace_id(request),
+        )
+        return Response(status=200, body={"agent": agent.to_dict()})
+
+    def _lifecycle() -> Any:
+        if ctx.agent_lifecycle is None:
+            raise NotFoundError("agent lifecycle service is not configured")
+        return ctx.agent_lifecycle
+
+    def initialize_agent(request: Request) -> Response:
+        result = _lifecycle().initialize(
+            request.params["agent_id"], actor="operator", trace_id=_trace_id(request)
+        )
+        return Response(status=200, body=result.to_dict())
+
+    def shutdown_agent(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        result = _lifecycle().shutdown(
+            request.params["agent_id"],
+            mode=_body_str(body, "mode", default="suspend") or "suspend",
+            reason=_body_str(body, "reason"),
+            actor="operator",
+            trace_id=_trace_id(request),
+        )
+        return Response(status=200, body=result.to_dict())
+
+    def agent_health(request: Request) -> Response:
+        return Response(
+            status=200,
+            body=_lifecycle().health(
+                request.params["agent_id"],
+                stuck_after_seconds=_query_int(request, "stuck_after_seconds"),
+            ),
+        )
+
+    def agent_lifecycle(request: Request) -> Response:
+        page = _page(request)
+        items, has_more = _lifecycle().lifecycle(
+            request.params["agent_id"], limit=page.limit, offset=page.offset
+        )
+        return Response(status=200, body=page_envelope(items, "events", page, has_more=has_more))
+
+    def update_model_config(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        agent = ctx.agents.update_model_config(
+            request.params["agent_id"],
+            system_prompt=_body_str(body, "system_prompt"),
+            preferred_provider=_body_str(body, "preferred_provider"),
+            preferred_model=_body_str(body, "preferred_model"),
+            actor="operator",
+            trace_id=_trace_id(request),
+        )
+        return Response(status=200, body={"agent": agent.to_dict()})
+
+    def update_permissions(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        if "allowed_tools" not in body:
+            raise ValidationError("allowed_tools is required", details={"field": "allowed_tools"})
+        allowed = frozenset(_body_str_list(body, "allowed_tools"))
+        max_calls = _body_int(body, "max_tool_calls_per_task")
+        agent = ctx.agents.update_permissions(
+            request.params["agent_id"],
+            allowed_tools=allowed,
+            max_tool_calls_per_task=max_calls,
+            actor="operator",
+            trace_id=_trace_id(request),
+        )
+        return Response(status=200, body={"agent": agent.to_dict()})
+
+    # -- sessions -----------------------------------------------------------
+    def create_session(request: Request) -> Response:
+        body = request.json()
+        agent_id = _body_str(body, "agent_id")
+        if not agent_id:
+            raise ValidationError("agent_id is required", details={"field": "agent_id"})
+        enforce_agent_ownership(request.agent_identity, agent_id, resource_type="session")
+        session = ctx.sessions.create(
+            agent_id=agent_id,
+            title=_body_str(body, "title", default="") or "",
+            metadata=_body_dict(body, "metadata"),
+            trace_id=_trace_id(request),
+            ttl_seconds=_body_int(body, "ttl_seconds"),
+            expires_at=_body_timestamp(body, "expires_at"),
+        )
+        return Response(status=201, body={"session": session.to_dict()})
+
+    def expire_sessions(request: Request) -> Response:
+        require_operator(ctx, request)
+        expired = [s.to_dict() for s in ctx.sessions.expire_due()]
+        return Response(status=200, body={"expired": expired, "count": len(expired)})
+
+    def list_sessions(request: Request) -> Response:
+        page = _page(request)
+        q_agent = request.query_one("agent_id")
+        if request.agent_identity is not None:
+            if q_agent is not None:
+                enforce_agent_ownership(request.agent_identity, q_agent, resource_type="session")
+            q_agent = request.agent_identity.agent_id
+        sessions = [
+            s.to_dict()
+            for s in ctx.sessions.list(
+                agent_id=q_agent, limit=page.fetch, offset=page.offset
+            )
+        ]
+        return _paged_rows(sessions, "sessions", page)
+
+    def get_session(request: Request) -> Response:
+        session = ctx.sessions.get(request.params["session_id"])
+        enforce_agent_ownership(request.agent_identity, session.agent_id, resource_type="session", resource_id=session.id)
+        return Response(status=200, body={"session": session.to_dict()})
+
+    def _session_transition(action: str) -> Any:
+        def handler(request: Request) -> Response:
+            body = request.json()
+            reason = _body_str(body, "reason")
+            trace_id = _trace_id(request)
+            session_id = request.params["session_id"]
+            sess = ctx.sessions.get(session_id)
+            enforce_agent_ownership(request.agent_identity, sess.agent_id, resource_type="session", resource_id=session_id)
+            if action == "activate":
+                session = ctx.sessions.activate(session_id, trace_id=trace_id)
+            elif action == "idle":
+                session = ctx.sessions.idle(session_id, trace_id=trace_id)
+            elif action == "close":
+                session = ctx.sessions.close(session_id, reason=reason, trace_id=trace_id)
+            else:
+                session = ctx.sessions.fail(session_id, reason=reason, trace_id=trace_id)
+            return Response(status=200, body={"session": session.to_dict()})
+
+        return handler
+
+    # -- tasks --------------------------------------------------------------
+    def create_task(request: Request) -> Response:
+        from ..tasks.plan import MAX_TITLE_LENGTH, validate_task_input
+
+        body = request.json()
+        agent_id = _body_str(body, "agent_id")
+        session_id = _body_str(body, "session_id")
+        title = _body_str(body, "title")
+        if not agent_id or not session_id or not title:
+            raise ValidationError(
+                "agent_id, session_id and title are required",
+                details={"fields": ["agent_id", "session_id", "title"]},
+            )
+        if len(title) > MAX_TITLE_LENGTH:
+            raise ValidationError("title too long", details={"field": "title"})
+        enforce_agent_ownership(request.agent_identity, agent_id, resource_type="task")
+        task_input = _body_dict(body, "input")
+        validate_task_input(task_input)  # validate the plan at creation time
+        task = ctx.tasks.create(
+            agent_id=agent_id,
+            session_id=session_id,
+            title=title,
+            input=task_input,
+            metadata=_body_dict(body, "metadata"),
+            trace_id=_trace_id(request),
+            priority=_body_str(body, "priority", default="normal") or "normal",
+            depends_on=_body_str_list(body, "depends_on"),
+            timeout_seconds=_body_number(body, "timeout_seconds"),
+            max_attempts=_body_int(body, "max_attempts", default=1) or 1,
+            not_before=_body_timestamp(body, "not_before"),
+        )
+        return Response(status=201, body={"task": task.to_dict()})
+
+    def list_tasks(request: Request) -> Response:
+        status_raw = request.query_one("status")
+        status: TaskStatus | None = None
+        if status_raw is not None:
+            try:
+                status = TaskStatus(status_raw)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"unknown task status: {status_raw}",
+                    details={"field": "status", "allowed": [s.value for s in TaskStatus]},
+                ) from exc
+        page = _page(request)
+        q_agent = request.query_one("agent_id")
+        if request.agent_identity is not None:
+            if q_agent is not None:
+                enforce_agent_ownership(request.agent_identity, q_agent, resource_type="task")
+            q_agent = request.agent_identity.agent_id
+        tasks = [
+            t.to_dict()
+            for t in ctx.tasks.list(
+                agent_id=q_agent,
+                session_id=request.query_one("session_id"),
+                status=status,
+                limit=page.fetch,
+                offset=page.offset,
+            )
+        ]
+        return _paged_rows(tasks, "tasks", page)
+
+    def get_task(request: Request) -> Response:
+        task = ctx.tasks.get(request.params["task_id"])
+        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task.id)
+        return Response(status=200, body={"task": task.to_dict()})
+
+    def task_history(request: Request) -> Response:
+        task = ctx.tasks.get(request.params["task_id"])
+        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task.id)
+        history: TaskHistory = ctx.tasks.history(task.id)
+        return Response(status=200, body=history.to_dict())
+
+    def task_steps(request: Request) -> Response:
+        task_id = request.params["task_id"]
+        task = ctx.tasks.get(task_id)  # 404 for unknown task
+        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task_id)
+        steps = ctx.steps.list(task_id) if ctx.steps is not None else []
+        return _paged([step.to_dict() for step in steps], "steps", _page(request))
+
+    def task_attempts(request: Request) -> Response:
+        task = ctx.tasks.get(request.params["task_id"])
+        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task.id)
+        attempts = ctx.tasks.attempts(task.id)
+        return _paged([a.to_dict() for a in attempts], "attempts", _page(request))
+
+    def retry_task(request: Request) -> Response:
+        existing = ctx.tasks.get(request.params["task_id"])
+        enforce_agent_ownership(request.agent_identity, existing.agent_id, resource_type="task", resource_id=existing.id)
+        task = ctx.tasks.retry(
+            request.params["task_id"],
+            actor="operator",
+            trace_id=_trace_id(request),
+        )
+        return Response(status=200, body={"task": task.to_dict()})
+
+    def recover_tasks(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        if body.get("confirm") is not True:
+            raise ValidationError(
+                'recovering orphaned tasks requires {"confirm": true}; '
+                "only do this when no executor is running against the database",
+                details={"field": "confirm"},
+            )
+        recovered = ctx.tasks.recover_interrupted_tasks(trace_id=_trace_id(request))
+        return Response(
+            status=200,
+            body={"recovered": [t.to_dict() for t in recovered], "count": len(recovered)},
+        )
+
+    def queue_view(request: Request) -> Response:
+        if ctx.queue is None:
+            raise NotFoundError("task queue is not configured")
+        from ..tasks.queue import MAX_QUEUE_LIMIT
+
+        # the queue scans at most MAX_QUEUE_LIMIT queued tasks, so the page
+        # limit is capped there too: the echoed ``limit`` is what was applied
+        page = _page(request, maximum=MAX_QUEUE_LIMIT)
+        view = ctx.queue.view(limit=page.limit, offset=page.offset)
+        more = view.pop("has_more")
+        view.pop("limit")
+        view.pop("offset")
+        return Response(
+            status=200,
+            body=page_envelope(
+                view.pop("runnable"),
+                "runnable",
+                page,
+                has_more=any(more.values()),
+                extra={**view, "has_more_by_list": more},
+            ),
+        )
+
+    def worker_status(_: Request) -> Response:
+        if ctx.worker is None:
+            raise NotFoundError("worker is not configured")
+        return Response(status=200, body={"worker": ctx.worker.status()})
+
+    def worker_start(request: Request) -> Response:
+        require_operator(ctx, request)
+        if ctx.worker is None:
+            raise NotFoundError("worker is not configured")
+        ctx.worker.start()
+        return Response(status=200, body={"worker": ctx.worker.status()})
+
+    def worker_stop(request: Request) -> Response:
+        require_operator(ctx, request)
+        if ctx.worker is None:
+            raise NotFoundError("worker is not configured")
+        ctx.worker.stop()
+        return Response(status=200, body={"worker": ctx.worker.status()})
+
+    def execute_task(request: Request) -> Response:
+        trace_id = _trace_id(request)
+        task_id = request.params["task_id"]
+        task = ctx.tasks.get(task_id)
+        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task_id)
+        if task.status is TaskStatus.CREATED:
+            ctx.tasks.enqueue(task_id, trace_id=trace_id)
+        report = ctx.runtime.execute(task_id, trace_id=trace_id)
+        return Response(status=200, body=report.to_dict())
+
+    def resume_task(request: Request) -> Response:
+        task = ctx.tasks.get(request.params["task_id"])
+        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task.id)
+        report = ctx.runtime.resume_after_approval(
+            request.params["task_id"], trace_id=_trace_id(request)
+        )
+        return Response(status=200, body=report.to_dict())
+
+    def cancel_task(request: Request) -> Response:
+        existing = ctx.tasks.get(request.params["task_id"])
+        enforce_agent_ownership(request.agent_identity, existing.agent_id, resource_type="task", resource_id=existing.id)
+        body = request.json()
+        task = ctx.tasks.cancel(
+            request.params["task_id"],
+            reason=_body_str(body, "reason"),
+            actor="operator",
+            trace_id=_trace_id(request),
+        )
+        return Response(status=200, body={"task": task.to_dict()})
+
+    # -- approvals ----------------------------------------------------------
+    def list_approvals(request: Request) -> Response:
+        status_raw = request.query_one("status")
+        status: ApprovalStatus | None = None
+        if status_raw is not None:
+            try:
+                status = ApprovalStatus(status_raw)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"unknown approval status: {status_raw}",
+                    details={"field": "status"},
+                ) from exc
+        page = _page(request)
+        approvals = [
+            a.to_dict()
+            for a in ctx.approvals.list(
+                task_id=request.query_one("task_id"),
+                status=status,
+                limit=page.fetch,
+                offset=page.offset,
+            )
+        ]
+        return _paged_rows(approvals, "approvals", page)
+
+    def get_approval(request: Request) -> Response:
+        approval = ctx.approvals.get(request.params["approval_id"])
+        return Response(status=200, body={"approval": approval.to_dict()})
+
+    def decide_approval(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        approve = body.get("approve")
+        if not isinstance(approve, bool):
+            raise ValidationError("approve must be a boolean", details={"field": "approve"})
+        approval = ctx.approvals.decide(
+            request.params["approval_id"],
+            approve=approve,
+            actor="operator",
+            decision_reason=_body_str(body, "reason"),
+            trace_id=_trace_id(request),
+        )
+        return Response(status=200, body={"approval": approval.to_dict()})
+
+    # -- sessions transcript ---------------------------------------------------
+    def list_session_messages(request: Request) -> Response:
+        session_id = request.params["session_id"]
+        ctx.sessions.get(session_id)  # 404 for unknown session
+        conversation = ctx.conversation
+        if conversation is None:
+            raise NotFoundError("conversation service is not configured")
+        page = _page(request)
+        messages = [
+            m.to_dict()
+            for m in conversation.history(session_id, limit=page.fetch, offset=page.offset)
+        ]
+        return _paged_rows(messages, "messages", page, keep="last")
+
+    # -- providers / models ------------------------------------------------------
+    def list_providers(request: Request) -> Response:
+        if ctx.providers is None:
+            return _paged([], "providers", _page(request))
+        items: list[dict[str, Any]] = []
+        for name in ctx.providers.names():
+            config = ctx.providers.config(name)
+            health = ctx.providers.health(name)
+            items.append(
+                {
+                    "name": name,
+                    "config": config.to_public_dict(),
+                    "health": health.to_dict(),
+                    "models": [m.to_dict() for m in ctx.providers.models(name)],
+                }
+            )
+        return _paged(items, "providers", _page(request))
+
+    def list_models(request: Request) -> Response:
+        if ctx.providers is None:
+            return _paged([], "models", _page(request))
+        models: list[dict[str, Any]] = []
+        for name in ctx.providers.names():
+            health = ctx.providers.health(name)
+            for spec in ctx.providers.models(name):
+                models.append(
+                    {
+                        "provider": name,
+                        "model": spec.name,
+                        "description": spec.description,
+                        "capabilities": spec.capabilities.to_dict(),
+                        "provider_available": health.available,
+                        "provider_status": health.status,
+                    }
+                )
+        return _paged(models, "models", _page(request))
+
+    def route_model(request: Request) -> Response:
+        from ..providers.base import ModelRequest, ModelRequirements
+
+        if ctx.providers is None or ctx.router is None:
+            raise NotFoundError("model router is not configured")
+        body = request.json()
+        provider = _body_str(body, "provider")
+        model = _body_str(body, "model")
+        streaming = body.get("streaming", False)
+        structured = body.get("structured_output", False)
+        tool_calls = body.get("tool_calls", False)
+        for field_name, value in (
+            ("streaming", streaming),
+            ("structured_output", structured),
+            ("tool_calls", tool_calls),
+        ):
+            if not isinstance(value, bool):
+                raise ValidationError(
+                    f"{field_name} must be a boolean", details={"field": field_name}
+                )
+        min_context = _body_int(body, "min_context_tokens", default=0) or 0
+        min_output = _body_int(body, "min_output_tokens", default=0) or 0
+        max_output = _body_int(body, "max_output_tokens", default=1024) or 1024
+        if min_context < 0 or min_output < 0 or max_output < 1:
+            raise ValidationError(
+                "token requirement fields must be non-negative",
+                details={
+                    "fields": ["min_context_tokens", "min_output_tokens", "max_output_tokens"]
+                },
+            )
+        probe = ModelRequest(
+            request_id="route_probe",
+            messages=(),
+            provider=provider,
+            model=model,
+            max_output_tokens=max_output,
+            requirements=ModelRequirements(
+                streaming=streaming,
+                structured_output=structured,
+                tool_calls=tool_calls,
+                min_context_tokens=min_context,
+                min_output_tokens=min_output,
+            ),
+        )
+        # plan() raises NoCompatibleProviderError / UnsupportedCapabilityError
+        decision = ctx.router.plan(probe)
+        return Response(status=200, body={"routing": decision.to_dict()})
+
+    # -- tools / events / traces ---------------------------------------------
+    def list_tools(request: Request) -> Response:
+        return _paged(ctx.tool_governance.list_tools(), "tools", _page(request))
+
+    def get_tool(request: Request) -> Response:
+        name = request.params["name"]
+        if not ctx.registry.has(name):
+            raise NotFoundError(f"tool not found: {name}", details={"tool": name})
+        return Response(status=200, body={"tool": ctx.tool_governance.describe(name)})
+
+    def update_tool(request: Request) -> Response:
+        require_operator(ctx, request)
+        body = request.json()
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValidationError("enabled must be a boolean", details={"field": "enabled"})
+        name = request.params["name"]
+        if not ctx.registry.has(name):
+            raise NotFoundError(f"tool not found: {name}", details={"tool": name})
+        tool = ctx.tool_governance.set_enabled(
+            name,
+            enabled=enabled,
+            actor="operator",
+            trace_id=_trace_id(request),
+        )
+        return Response(status=200, body={"tool": tool})
+
+    def list_events(request: Request) -> Response:
+        page = _page(request)
+        events = ctx.events.list(
+            aggregate_id=request.query_one("aggregate_id"),
+            event_type=request.query_one("type"),
+            limit=page.fetch,
+            offset=page.offset,
+        )
+        return _paged_rows(events, "events", page)
+
+    def audit(request: Request) -> Response:
+        """Audit trail: a category slice of the append-only event log, paged by cursor.
+
+        ``cursor`` is the id of the last event already seen; the next page
+        starts strictly after it.  ``next_cursor`` is ``null`` on the last page.
+        """
+        require_operator(ctx, request)
+        category = request.query_one("category")
+        event_types: tuple[str, ...] | None = None
+        if category is not None:
+            event_types = AUDIT_CATEGORIES.get(category)
+            if event_types is None:
+                raise ValidationError(
+                    f"unknown audit category: {category}",
+                    details={"field": "category", "allowed": sorted(AUDIT_CATEGORIES)},
+                )
+        cursor_raw = request.query_one("cursor")
+        cursor: int | None = None
+        if cursor_raw is not None:
+            try:
+                cursor = int(cursor_raw)
+            except ValueError as exc:
+                raise ValidationError(
+                    "cursor must be an integer event id", details={"field": "cursor"}
+                ) from exc
+            if cursor < 0:
+                raise ValidationError(
+                    "cursor must be a non-negative event id", details={"field": "cursor"}
+                )
+        window = _page(request)
+        events = ctx.events.list(
+            aggregate_type=request.query_one("aggregate_type"),
+            aggregate_id=request.query_one("aggregate_id"),
+            event_types=event_types,
+            after_id=cursor,
+            limit=window.fetch,  # one extra row tells us whether another page exists
+            offset=window.offset,
+        )
+        has_more = len(events) > window.limit
+        items = events[: window.limit]
+        next_cursor = items[-1]["id"] if has_more and items else None
+        return Response(
+            status=200,
+            body=page_envelope(
+                items,
+                "events",
+                window,
+                has_more=has_more,
+                extra={"category": category, "next_cursor": next_cursor},
+            ),
+        )
+
+    def list_traces(request: Request) -> Response:
+        page = _page(request)
+        spans = ctx.tracer.export(page.fetch, offset=page.offset)
+        return _paged_rows(spans, "spans", page, keep="last")
+
+    # -- memories -----------------------------------------------------------
+    def _memory_actor(request: Request, body: dict[str, Any] | None = None) -> MemoryActor:
+        """Who is acting: the authenticated agent identity, named agent (with static token), or operator."""
+        source = body or {}
+        supplied_agent = source.get("agent_id") or request.query_one("agent_id")
+        if request.agent_identity is not None:
+            if isinstance(supplied_agent, str) and supplied_agent:
+                enforce_agent_ownership(request.agent_identity, supplied_agent, resource_type="memory")
+            agent_id: str | None = request.agent_identity.agent_id
+        else:
+            agent_id = supplied_agent if isinstance(supplied_agent, str) and supplied_agent else None
+        session_id = source.get("session_id") or request.query_one("session_id")
+        return MemoryActor(
+            agent_id=agent_id,
+            session_id=session_id if isinstance(session_id, str) and session_id else None,
+            is_operator=_has_operator_key(ctx, request),
+        )
+
+    def _require_actor(actor: MemoryActor) -> None:
+        if not actor.is_operator and not actor.agent_id:
+            raise ValidationError(
+                "agent_id is required: memory is accessed as an agent (or with the operator key)",
+                details={"field": "agent_id"},
+            )
+
+    def _memory_filters(request: Request) -> dict[str, Any]:
+        def _list(name: str) -> list[str] | None:
+            raw = request.query_one(name)
+            values = [item.strip() for item in raw.split(",") if item.strip()] if raw else []
+            return values or None
+
+        return {
+            "scopes": _list("scope"),
+            "kinds": _list("kind"),
+            "tags": _list("tags"),
+            "include_superseded": (request.query_one("include_superseded") or "").lower()
+            in ("1", "true", "yes"),
+        }
+
+    def _search_response(actor: MemoryActor, request: Request, owner: str | None) -> Response:
+        page = _page(request, default=10, maximum=100)
+        results, has_more = ctx.memories.search_page(
+            actor=actor,
+            query=request.query_one("q") or "",
+            owner_agent_id=owner,
+            limit=page.limit,
+            offset=page.offset,
+            **_memory_filters(request),
+        )
+        return Response(
+            status=200,
+            body=page_envelope(
+                [item.to_dict() for item in results], "memories", page, has_more=has_more
+            ),
+        )
+
+    def create_memory(request: Request) -> Response:
+        body = request.json()
+        actor = _memory_actor(request, body)
+        owner = _body_str(body, "agent_id")
+        if not owner:
+            raise ValidationError("agent_id is required", details={"field": "agent_id"})
+        ctx.agents.get(owner)  # 404 for an unknown owner
+        session_id = _body_str(body, "session_id")
+        if session_id:
+            session = ctx.sessions.get(session_id)
+            if session.agent_id != owner:
+                raise ValidationError(
+                    "session does not belong to the given agent",
+                    details={"field": "session_id", "agent_id": owner},
+                )
+        importance = _body_number(body, "importance")
+        confidence = _body_number(body, "confidence")
+        result = ctx.memories.remember(
+            agent_id=owner,
+            content=body.get("content"),  # type: ignore[arg-type]
+            actor=actor,
+            kind=_body_str(body, "kind", default="fact") or "fact",
+            scope=_body_str(body, "scope", default="agent") or "agent",
+            session_id=session_id,
+            key=_body_str(body, "key"),
+            data=_body_dict(body, "data") if "data" in body else None,
+            tags=_body_str_list(body, "tags"),
+            importance=0.5 if importance is None else importance,
+            confidence=1.0 if confidence is None else confidence,
+            source=_body_str(body, "source", default="api") or "api",
+            expires_at=_body_timestamp(body, "expires_at"),
+            ttl_seconds=_body_int(body, "ttl_seconds"),
+            on_conflict=_body_str(body, "on_conflict", default="supersede") or "supersede",
+            trace_id=_trace_id(request),
+        )
+        return Response(status=201 if result.created else 200, body=result.to_dict())
+
+    def search_memories(request: Request) -> Response:
+        actor = _memory_actor(request)
+        _require_actor(actor)
+        return _search_response(actor, request, request.query_one("owner_agent_id"))
+
+    def agent_memories(request: Request) -> Response:
+        agent_id = request.params["agent_id"]
+        ctx.agents.get(agent_id)
+        actor = _memory_actor(request)
+        if not actor.is_operator:
+            # Without the operator key the caller acts as the agent itself.
+            actor = MemoryActor.agent(agent_id, session_id=actor.session_id)
+        return _search_response(actor, request, agent_id)
+
+    def get_memory(request: Request) -> Response:
+        actor = _memory_actor(request)
+        _require_actor(actor)
+        record = ctx.memories.get(
+            request.params["memory_id"], actor=actor, trace_id=_trace_id(request)
+        )
+        return Response(status=200, body={"memory": record.to_dict()})
+
+    def update_memory(request: Request) -> Response:
+        body = request.json()
+        actor = _memory_actor(request, body)
+        _require_actor(actor)
+        expected_version = _body_int(body, "expected_version")
+        if expected_version is None:
+            raise ValidationError(
+                "expected_version is required", details={"field": "expected_version"}
+            )
+        changes: dict[str, Any] = {}
+        if "content" in body:
+            changes["content"] = body.get("content")
+        if "data" in body:
+            changes["data"] = _body_dict(body, "data")
+        if "tags" in body:
+            changes["tags"] = _body_str_list(body, "tags")
+        if "importance" in body:
+            changes["importance"] = _body_number(body, "importance")
+        if "confidence" in body:
+            changes["confidence"] = _body_number(body, "confidence")
+        if "source" in body:
+            changes["source"] = _body_str(body, "source")
+        if "expires_at" in body:
+            changes["expires_at"] = _body_timestamp(body, "expires_at")
+        if "ttl_seconds" in body:
+            changes["ttl_seconds"] = _body_int(body, "ttl_seconds")
+        record = ctx.memories.update(
+            request.params["memory_id"],
+            expected_version=expected_version,
+            actor=actor,
+            trace_id=_trace_id(request),
+            **changes,
+        )
+        return Response(status=200, body={"memory": record.to_dict()})
+
+    def delete_memory(request: Request) -> Response:
+        actor = _memory_actor(request)
+        _require_actor(actor)
+        memory_id = request.params["memory_id"]
+        ctx.memories.delete(memory_id, actor=actor, trace_id=_trace_id(request))
+        return Response(status=200, body={"deleted": True, "memory_id": memory_id})
+
+    # -- registration ---------------------------------------------------------
+    router.add("GET", "/", landing)
+    router.add("GET", "/v1/health", health)
+    router.add("GET", "/v1/version", version)
+    router.add("GET", "/v1/docs", docs)
+    router.add("GET", "/v1/openapi.json", openapi_document)
+    router.add("GET", "/v1/config", get_config)
+    router.add("GET", "/v1/metrics", metrics_json)
+    router.add("GET", "/v1/metrics/prometheus", metrics_prometheus)
+    router.add("GET", "/v1/diagnostics", diagnostics)
+
+    router.add("POST", "/v1/agents", register_agent)
+    router.add("GET", "/v1/agents", list_agents)
+    router.add("GET", "/v1/agents/{agent_id}", get_agent)
+    router.add("GET", "/v1/agents/{agent_id}/configuration", agent_configuration)
+    router.add("GET", "/v1/agents/{agent_id}/health", agent_health)
+    router.add("GET", "/v1/agents/{agent_id}/lifecycle", agent_lifecycle)
+    router.add("POST", "/v1/agents/{agent_id}/initialize", initialize_agent)
+    router.add("POST", "/v1/agents/{agent_id}/shutdown", shutdown_agent)
+    router.add("POST", "/v1/agents/{agent_id}/status", transition_agent)
+    router.add("PUT", "/v1/agents/{agent_id}/permissions", update_permissions)
+    router.add("PUT", "/v1/agents/{agent_id}/model-config", update_model_config)
+    router.add("GET", "/v1/agents/{agent_id}/memories", agent_memories)
+
+    router.add("POST", "/v1/sessions", create_session)
+    router.add("POST", "/v1/sessions/expire", expire_sessions)
+    router.add("GET", "/v1/sessions", list_sessions)
+    router.add("GET", "/v1/sessions/{session_id}", get_session)
+    router.add("POST", "/v1/sessions/{session_id}/activate", _session_transition("activate"))
+    router.add("POST", "/v1/sessions/{session_id}/idle", _session_transition("idle"))
+    router.add("POST", "/v1/sessions/{session_id}/close", _session_transition("close"))
+    router.add("POST", "/v1/sessions/{session_id}/fail", _session_transition("fail"))
+    router.add("GET", "/v1/sessions/{session_id}/messages", list_session_messages)
+
+    router.add("POST", "/v1/tasks", create_task)
+    router.add("POST", "/v1/tasks/recover", recover_tasks)
+    router.add("GET", "/v1/tasks", list_tasks)
+    router.add("GET", "/v1/tasks/{task_id}", get_task)
+    router.add("GET", "/v1/tasks/{task_id}/history", task_history)
+    router.add("GET", "/v1/tasks/{task_id}/steps", task_steps)
+    router.add("GET", "/v1/tasks/{task_id}/attempts", task_attempts)
+    router.add("POST", "/v1/tasks/{task_id}/execute", execute_task)
+    router.add("POST", "/v1/tasks/{task_id}/resume", resume_task)
+    router.add("POST", "/v1/tasks/{task_id}/cancel", cancel_task)
+    router.add("POST", "/v1/tasks/{task_id}/retry", retry_task)
+    router.add("GET", "/v1/queue", queue_view)
+
+    router.add("GET", "/v1/worker", worker_status)
+    router.add("POST", "/v1/worker/start", worker_start)
+    router.add("POST", "/v1/worker/stop", worker_stop)
+
+    router.add("GET", "/v1/approvals", list_approvals)
+    router.add("GET", "/v1/approvals/{approval_id}", get_approval)
+    router.add("POST", "/v1/approvals/{approval_id}/decision", decide_approval)
+
+    router.add("GET", "/v1/tools", list_tools)
+    router.add("GET", "/v1/tools/{name}", get_tool)
+    router.add("PATCH", "/v1/tools/{name}", update_tool)
+
+    router.add("GET", "/v1/providers", list_providers)
+    router.add("GET", "/v1/models", list_models)
+    router.add("POST", "/v1/models/route", route_model)
+
+    router.add("POST", "/v1/memories", create_memory)
+    router.add("GET", "/v1/memories", search_memories)
+    router.add("GET", "/v1/memories/{memory_id}", get_memory)
+    router.add("PATCH", "/v1/memories/{memory_id}", update_memory)
+    router.add("DELETE", "/v1/memories/{memory_id}", delete_memory)
+
+    router.add("GET", "/v1/events", list_events)
+    router.add("GET", "/v1/audit", audit)
+    router.add("GET", "/v1/traces", list_traces)
+
+    # ---- Deep integration routes: tokens, goals, workflows, supervisor, evaluation ----
+    def issue_token(request: Request) -> Response:
+        require_operator(container, request)
+        if container.token_authority is None:
+            raise ValidationError(
+                "scoped token authority is not configured (set AGENT_CORE_TOKEN_SIGNING_SECRET)"
+            )
+        body = request.json()
+        agent_id = _body_str(body, "agent_id")
+        if not agent_id:
+            raise ValidationError("agent_id is required", details={"field": "agent_id"})
+        container.agents.get(agent_id)
+        scopes = _body_str_list(body, "scopes") or ("agent:run",)
+        ttl = body.get("ttl_seconds", 3600)
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
+            raise ValidationError("ttl_seconds must be a positive integer")
+        tok = container.token_authority.issue(agent_id, scopes=tuple(scopes), ttl_seconds=ttl)
+        return json_response(
+            {"agent_id": agent_id, "token": tok, "scopes": list(scopes), "ttl_seconds": ttl},
+            status=201,
+        )
+
+    def create_goal(request: Request) -> Response:
+        body = request.json()
+        desc = _body_str(body, "description")
+        if not desc:
+            raise ValidationError("description is required", details={"field": "description"})
+        priority = body.get("priority", 50)
+        parent_id = _body_str(body, "parent_id")
+        owner = request.agent_identity.agent_id if request.agent_identity is not None else _body_str(body, "agent_id")
+        goal = container.goal_manager.create(desc, priority=priority, parent_id=parent_id, owner_agent_id=owner)
+        return json_response(
+            {
+                "id": goal.id,
+                "description": goal.description,
+                "priority": goal.priority,
+                "parent_id": goal.parent_id,
+                "status": goal.status.value,
+            },
+            status=201,
+        )
+
+    def list_goals(request: Request) -> Response:
+        page = parse_page(request)
+        owner = request.agent_identity.agent_id if request.agent_identity is not None else None
+        all_goals = container.goal_manager.list_goals(owner_agent_id=owner)
+        items = [
+            {
+                "id": g.id,
+                "description": g.description,
+                "priority": g.priority,
+                "parent_id": g.parent_id,
+                "status": g.status.value,
+                "result": g.result,
+                "error": g.error,
+            }
+            for g in all_goals
+        ]
+        return _paged(items, "goals", page)
+
+    def plan_goal(request: Request) -> Response:
+        from ..reasoning import DeterministicPlanningStrategy, PlanningContext
+
+        goal_id = request.params["goal_id"]
+        goal = container.goal_manager.get(goal_id)
+        enforce_agent_ownership(request.agent_identity, goal.owner_agent_id, resource_type="goal", resource_id=goal_id)
+        body = request.json()
+        agent_id = _body_str(body, "agent_id")
+        session_id = _body_str(body, "session_id")
+        execute = bool(body.get("execute", False))
+        tool_mapping = _body_dict(body, "tool_mapping")
+        plan = container.planning_engine.plan(goal, DeterministicPlanningStrategy(), PlanningContext())
+        payload: dict[str, Any] = {
+            "goal_id": goal.id,
+            "plan_id": plan.id,
+            "strategy_id": plan.strategy_id,
+            "steps": [{"id": s.id, "action": s.action, "description": s.description, "dependencies": list(s.dependencies)} for s in plan.tasks],
+        }
+        if agent_id and session_id:
+            if execute:
+                task = container.reasoning_bridge.execute_plan_via_runtime(
+                    goal_manager=container.goal_manager,
+                    runtime=container.runtime,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    goal=goal,
+                    plan=plan,
+                    tool_mapping=tool_mapping,
+                )
+            else:
+                task = container.reasoning_bridge.materialize_task(
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    goal=goal,
+                    plan=plan,
+                    tool_mapping=tool_mapping,
+                )
+            payload["task_id"] = task.id
+            payload["task_status"] = task.status.value
+        return json_response(payload, status=201)
+
+    def run_workflow(request: Request) -> Response:
+        body = request.json()
+        workflow_id = _body_str(body, "workflow_id")
+        agent_id = _body_str(body, "agent_id")
+        session_id = _body_str(body, "session_id")
+        steps = body.get("steps")
+        if not workflow_id or not agent_id or not session_id or not isinstance(steps, list) or not steps:
+            raise ValidationError("workflow_id, agent_id, session_id, and non-empty steps are required")
+        enforce_agent_ownership(request.agent_identity, agent_id, resource_type="workflow", resource_id=workflow_id)
+        res = container.workflow_engine.run_with_tasks(
+            workflow_id=workflow_id,
+            tool_steps=steps,
+            task_service=container.tasks,
+            runtime=container.runtime,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+        return json_response(
+            {
+                "workflow_id": res.workflow_id,
+                "status": res.status.value,
+                "outputs": dict(res.outputs),
+                "error": res.error,
+            },
+            status=201,
+        )
+
+    def list_workflows(request: Request) -> Response:
+        page = parse_page(request)
+        owner_agent = request.agent_identity.agent_id if request.agent_identity is not None else None
+        rows = (
+            container.workflow_store.list_workflows(
+                limit=page.limit + 1, offset=page.offset, agent_id=owner_agent
+            )
+            if container.workflow_store is not None
+            else []
+        )
+        return _paged_rows(rows, "workflows", page)
+
+    def supervisor_coordinate(request: Request) -> Response:
+        from ..multi_agent import DelegatedStep
+
+        body = request.json()
+        raw_steps = body.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise ValidationError("steps must be a non-empty list")
+        dsteps = [
+            DelegatedStep(
+                step_id=str(s.get("step_id") or f"step_{i}"),
+                required_capability=str(s.get("required_capability") or ""),
+                payload=dict(s.get("payload") or {}),
+            )
+            for i, s in enumerate(raw_steps, start=1)
+        ]
+        rep = container.supervisor.coordinate_runtime(
+            dsteps,
+            agent_service=container.agents,
+            session_service=container.sessions,
+            task_service=container.tasks,
+            runtime=container.runtime,
+        )
+        return json_response(
+            {
+                "supervisor_id": rep.supervisor_id,
+                "succeeded": rep.succeeded,
+                "failed_steps": list(rep.failed_steps),
+                "results": {
+                    k: {
+                        "agent_id": v.agent_id,
+                        "succeeded": v.succeeded,
+                        "verified": v.verified,
+                        "attempts": v.attempts,
+                        "error": v.error,
+                    }
+                    for k, v in rep.results.items()
+                },
+            },
+            status=200 if rep.succeeded else 409,
+        )
+
+    def evaluation_report(request: Request) -> Response:
+        from ..observability.evaluation import EvaluationCase
+
+        task_id = request.query_one("task_id")
+        if task_id:
+            task = container.tasks.get(task_id)
+            enforce_agent_ownership(
+                request.agent_identity,
+                task.agent_id,
+                resource_type="task",
+                resource_id=task.id,
+            )
+            exec_rep = container.system_evaluator.evaluate_task_from_container(
+                container, task.id
+            )
+            return json_response(
+                {
+                    "task_id": exec_rep.task_id,
+                    "passed": exec_rep.passed,
+                    "operational_health_score": exec_rep.operational_health_score,
+                    "quality_score": exec_rep.quality_score,
+                    "quality_status": exec_rep.quality_status,
+                    "findings": list(exec_rep.findings),
+                    "provenance": dict(exec_rep.provenance),
+                }
+            )
+
+        counts = container.tasks.status_counts()
+        rep = container.system_evaluator.evaluate(
+            [
+                EvaluationCase(
+                    "tasks_healthy",
+                    "Task store reachable and status counts valid",
+                    lambda: counts,
+                    lambda c: isinstance(c, dict),
+                )
+            ]
+        )
+        ident = request.agent_identity
+        if ident is not None and ident.agent_id != "__operator__" and not ident.has_scope("operator:admin"):
+            visible_tasks = container.tasks.list(agent_id=ident.agent_id, limit=50)
+        else:
+            visible_tasks = container.tasks.list(limit=50)
+        exec_reports = [
+            container.system_evaluator.evaluate_task_from_container(container, t.id)
+            for t in visible_tasks
+        ]
+        return json_response(
+            {
+                "total": rep.total,
+                "passed": rep.passed,
+                "failed": rep.failed,
+                "pass_rate": rep.pass_rate,
+                "avg_latency_ms": rep.avg_latency_ms,
+                "task_status_counts": counts,
+                "execution_evaluations": [
+                    {
+                        "task_id": r.task_id,
+                        "passed": r.passed,
+                        "operational_health_score": r.operational_health_score,
+                        "quality_score": r.quality_score,
+                        "quality_status": r.quality_status,
+                        "findings": list(r.findings),
+                    }
+                    for r in exec_reports
+                ],
+            }
+        )
+
+    router.add("POST", "/v1/tokens", issue_token)
+    router.add("POST", "/v1/goals", create_goal)
+    router.add("GET", "/v1/goals", list_goals)
+    router.add("POST", "/v1/goals/{goal_id}/plan", plan_goal)
+    router.add("POST", "/v1/workflows", run_workflow)
+    router.add("GET", "/v1/workflows", list_workflows)
+    router.add("POST", "/v1/supervisor/coordinate", supervisor_coordinate)
+    router.add("GET", "/v1/evaluation/report", evaluation_report)
+    return router
+
+
+def _has_operator_key(container: Container, request: Request) -> bool:
+    """True when the request presents the configured operator key."""
+    configured = container.settings.operator_key
+    if not configured:
+        return False
+    supplied = request.header("x-operator-key") or ""
+    return hmac.compare_digest(supplied.encode(), configured.encode())
+
+
+def require_operator(container: Container, request: Request) -> None:
+    """Enforce the operator key for permission changes and approval decisions."""
+    configured = container.settings.operator_key
+    if not configured:
+        raise AuthenticationError(
+            "operator key is not configured; this operation is disabled "
+            "(set AGENT_CORE_OPERATOR_KEY)",
+            details={"reason": "operator_key_not_configured"},
+        )
+    supplied = request.header("x-operator-key") or ""
+    if not hmac.compare_digest(supplied.encode(), configured.encode()):
+        raise AuthenticationError(
+            "a valid X-Operator-Key header is required for this operation",
+            details={"reason": "operator_key_required"},
+        )
+
+
+__all__ = ["PUBLIC_PATHS", "build_router", "require_operator"]

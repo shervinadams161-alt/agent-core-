@@ -1,0 +1,448 @@
+"""Ordered, idempotent schema migrations.
+
+Migrations are append-only: never edit a shipped migration, add a new one.
+``apply_migrations`` records each version in ``schema_migrations`` and applies
+only the missing ones, so startup is safe to repeat and upgrades are auditable.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    sql: tuple[str, ...]
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        version=1,
+        name="initial_schema",
+        sql=(
+            """
+            CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL,
+                version TEXT NOT NULL,
+                status TEXT NOT NULL,
+                status_reason TEXT,
+                capabilities TEXT NOT NULL,
+                allowed_tools TEXT NOT NULL,
+                max_tool_calls_per_task INTEGER NOT NULL,
+                metadata TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                status TEXT NOT NULL,
+                status_reason TEXT,
+                title TEXT NOT NULL,
+                metadata TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                ended_at TEXT
+            )
+            """,
+            """
+            CREATE INDEX idx_sessions_agent ON sessions(agent_id)
+            """,
+            """
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                title TEXT NOT NULL,
+                input TEXT NOT NULL,
+                status TEXT NOT NULL,
+                status_reason TEXT,
+                result TEXT,
+                error TEXT,
+                tool_calls INTEGER NOT NULL DEFAULT 0,
+                metadata TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                started_at TEXT,
+                ended_at TEXT
+            )
+            """,
+            """
+            CREATE INDEX idx_tasks_agent ON tasks(agent_id)
+            """,
+            """
+            CREATE INDEX idx_tasks_session ON tasks(session_id)
+            """,
+            """
+            CREATE INDEX idx_tasks_status ON tasks(status)
+            """,
+            """
+            CREATE TABLE task_transitions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                from_status TEXT,
+                to_status TEXT NOT NULL,
+                reason TEXT,
+                actor TEXT NOT NULL,
+                trace_id TEXT,
+                occurred_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_task_transitions_task ON task_transitions(task_id)
+            """,
+            """
+            CREATE TABLE approvals (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                tool_name TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                requested_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                decided_at TEXT,
+                decided_by TEXT,
+                decision_reason TEXT
+            )
+            """,
+            """
+            CREATE INDEX idx_approvals_task ON approvals(task_id)
+            """,
+            """
+            CREATE TABLE tool_executions (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                tool_name TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                output TEXT,
+                error TEXT,
+                duration_ms REAL NOT NULL,
+                approval_id TEXT,
+                trace_id TEXT,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_tool_executions_task ON tool_executions(task_id)
+            """,
+            """
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                aggregate_type TEXT NOT NULL,
+                aggregate_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                trace_id TEXT,
+                occurred_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_events_aggregate ON events(aggregate_type, aggregate_id)
+            """,
+            """
+            CREATE INDEX idx_events_type ON events(event_type)
+            """,
+        ),
+    ),
+    Migration(
+        version=2,
+        name="model_router_and_providers",
+        sql=(
+            # Agent-level model configuration: system instructions are kept
+            # separate from conversation messages, plus optional model prefs.
+            "ALTER TABLE agents ADD COLUMN system_prompt TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agents ADD COLUMN preferred_provider TEXT",
+            "ALTER TABLE agents ADD COLUMN preferred_model TEXT",
+            # Conversation transcript. System instructions are NOT stored here.
+            """
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                task_id TEXT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tool_calls TEXT NOT NULL,
+                metadata TEXT NOT NULL,
+                dedupe_key TEXT,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_messages_session ON messages(session_id)
+            """,
+            """
+            CREATE UNIQUE INDEX idx_messages_dedupe
+                ON messages(session_id, dedupe_key) WHERE dedupe_key IS NOT NULL
+            """,
+            # Model invocation metadata only: no prompt/response text, no secrets.
+            """
+            CREATE TABLE model_invocations (
+                id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                status TEXT NOT NULL,
+                request_status TEXT NOT NULL,
+                response_status TEXT NOT NULL,
+                finish_reason TEXT,
+                provider_request_id TEXT,
+                usage TEXT,
+                latency_ms REAL NOT NULL,
+                attempts INTEGER NOT NULL,
+                retry_count INTEGER NOT NULL,
+                error_code TEXT,
+                error_classification TEXT,
+                error_message TEXT,
+                routing TEXT NOT NULL,
+                streamed INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_model_invocations_task ON model_invocations(task_id)
+            """,
+            """
+            CREATE INDEX idx_model_invocations_session ON model_invocations(session_id)
+            """,
+            # Model-generated tool-call proposals, gated by permissions/approvals.
+            """
+            CREATE TABLE tool_proposals (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                model_invocation_id TEXT,
+                position INTEGER NOT NULL,
+                tool_name TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                status TEXT NOT NULL,
+                approval_id TEXT,
+                execution_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_tool_proposals_task ON tool_proposals(task_id)
+            """,
+        ),
+    ),
+    Migration(
+        version=3,
+        name="task_scheduling_and_orchestration",
+        sql=(
+            # Scheduling / dependency / timeout / retry columns.  Existing rows
+            # keep working: normal priority, no dependencies, one attempt.
+            "ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'",
+            "ALTER TABLE tasks ADD COLUMN depends_on TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE tasks ADD COLUMN timeout_seconds REAL",
+            "ALTER TABLE tasks ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE tasks ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN next_attempt_at TEXT",
+            "ALTER TABLE tasks ADD COLUMN not_before TEXT",
+            """
+            CREATE INDEX idx_tasks_queue ON tasks(status, priority, created_at)
+            """,
+            # One row per execution attempt (retry history).
+            """
+            CREATE TABLE task_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                attempt INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT,
+                error TEXT,
+                result TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                UNIQUE(task_id, attempt)
+            )
+            """,
+            """
+            CREATE INDEX idx_task_attempts_task ON task_attempts(task_id)
+            """,
+            # One row per plan step: the orchestration checkpoint.
+            """
+            CREATE TABLE task_steps (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                step_id TEXT,
+                tool TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                depends_on TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL,
+                attempt INTEGER NOT NULL DEFAULT 0,
+                approval_id TEXT,
+                execution_id TEXT,
+                output TEXT,
+                error TEXT,
+                started_at TEXT,
+                ended_at TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE(task_id, position)
+            )
+            """,
+            """
+            CREATE INDEX idx_task_steps_task ON task_steps(task_id)
+            """,
+        ),
+    ),
+    Migration(
+        version=4,
+        name="memory_and_session_expiry",
+        sql=(
+            # Session expiry: an absolute deadline plus a last-activity stamp.
+            # Existing sessions never expire (NULL).
+            "ALTER TABLE sessions ADD COLUMN expires_at TEXT",
+            "ALTER TABLE sessions ADD COLUMN last_activity_at TEXT",
+            # Durable memory records.  ``key_namespace`` is the key space of a
+            # keyed record (scope + session); the partial unique index keeps at
+            # most one *active* record per key while history stays intact.
+            """
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+                session_id TEXT REFERENCES sessions(id) ON DELETE RESTRICT,
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key TEXT,
+                key_namespace TEXT NOT NULL,
+                content TEXT NOT NULL,
+                data TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                importance REAL NOT NULL,
+                confidence REAL NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                supersedes_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT
+            )
+            """,
+            """
+            CREATE INDEX idx_memories_agent ON memories(agent_id, status)
+            """,
+            """
+            CREATE INDEX idx_memories_session ON memories(session_id)
+            """,
+            """
+            CREATE UNIQUE INDEX idx_memories_key
+                ON memories(agent_id, key_namespace, key)
+                WHERE key IS NOT NULL AND status = 'active'
+            """,
+        ),
+    ),
+    Migration(
+        version=5,
+        name="approval_risk_level",
+        sql=(
+            # Risk level of the tool an approval was requested for.  Rows
+            # created before risk levels existed were all for ``sensitive``
+            # tools, whose precise level is unknown: they backfill to the
+            # conservative ``high``.
+            "ALTER TABLE approvals ADD COLUMN risk TEXT NOT NULL DEFAULT 'high'",
+        ),
+    ),
+    Migration(
+        version=6,
+        name="deep_integration_persistence",
+        sql=(
+            """
+            CREATE TABLE tool_idempotency (
+                scope_key TEXT PRIMARY KEY,
+                tool_name TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE workflows (
+                id TEXT PRIMARY KEY,
+                version TEXT NOT NULL,
+                status TEXT NOT NULL,
+                outputs_json TEXT NOT NULL,
+                records_json TEXT NOT NULL,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE goals (
+                id TEXT PRIMARY KEY,
+                description TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                parent_id TEXT,
+                status TEXT NOT NULL,
+                result TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
+)
+
+
+def current_schema_version(db: object) -> int:
+    """Return the highest applied migration version (0 when none applied).
+
+    ``db`` is duck-typed to avoid an import cycle with :mod:`.database`.
+    """
+    row = db.query_one(  # type: ignore[attr-defined]
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    )
+    if row is None:
+        return 0
+    version_row = db.query_one("SELECT MAX(version) AS v FROM schema_migrations")  # type: ignore[attr-defined]
+    if version_row is None or version_row["v"] is None:
+        return 0
+    return int(version_row["v"])
+
+
+def apply_migrations(db: object) -> int:
+    """Apply every pending migration in order. Returns the resulting version.
+
+    Idempotent: running this on an up-to-date database applies nothing.
+    """
+    db.execute(  # type: ignore[attr-defined]
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )
+        """
+    )
+    applied: set[int] = {
+        int(row["version"])
+        for row in db.query_all("SELECT version FROM schema_migrations")  # type: ignore[attr-defined]
+    }
+    for migration in sorted(MIGRATIONS, key=lambda m: m.version):
+        if migration.version in applied:
+            continue
+        for statement in migration.sql:
+            db.execute(statement)  # type: ignore[attr-defined]
+        db.execute(  # type: ignore[attr-defined]
+            "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
+            (migration.version, migration.name),
+        )
+    return current_schema_version(db)

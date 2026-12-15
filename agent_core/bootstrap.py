@@ -1,0 +1,570 @@
+"""Composition root: builds the object graph from configuration.
+
+Nothing else in the codebase constructs services.  Wire dependencies here so
+every module can receive fakes in tests and alternative implementations later.
+
+Phase 2 adds the provider registry, the model router, the model context
+builder, the conversation transcript, the proposal service and the model task
+runner.  Provider configurations come from the environment
+(:func:`agent_core.providers.config.provider_configs_from_env`); tests can
+inject a fully custom :class:`ProviderRegistry` / :class:`ModelRouter`.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from .agents.lifecycle import AgentLifecycleService
+from .agents.service import AgentService
+from .clock import Clock, SystemClock
+from .config import Settings
+from .context.model_context import ModelContextBuilder, SecretRedactor
+from .context.tokens import ContextBudget, TruncationStrategy
+from .events.bus import EventBus
+from .memory.service import MemoryService
+from .memory.store import MemoryStore
+from .observability.diagnostics import Diagnostics
+from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
+from .observability.metrics import MetricsRegistry
+from .observability.ratelimit import FixedWindowRateLimiter
+from .observability.redaction import register_secrets
+from .observability.statistics import PersistedStatistics
+from .observability.tracing import Tracer
+from .persistence.database import SqliteDatabase
+from .persistence.memory_store import SqliteMemoryStore
+from .persistence.migrations import apply_migrations
+from .persistence.repositories import SqliteUnitOfWork
+from .providers.anthropic import DEFAULT_ANTHROPIC_MODELS, AnthropicProvider
+from .providers.base import ModelCapabilities, ModelProvider, ModelSpec
+from .providers.config import (
+    ProviderConfig,
+    parse_fallback_pairs,
+    provider_configs_from_env,
+)
+from .providers.gemini import DEFAULT_GEMINI_MODELS, GeminiProvider
+from .providers.mock import MockProvider
+from .providers.registry import ProviderRegistry
+from .providers.router import FallbackPolicy, ModelRouter
+from .runtime.executor import SequentialRuntime
+from .runtime.model_executor import ModelTaskOptions, ModelTaskRunner
+from .runtime.worker import TaskWorker
+from .sessions.conversation import ConversationService
+from .sessions.service import SessionService
+from .tasks.approvals import ApprovalService
+from .tasks.proposals import ProposalService
+from .tasks.queue import TaskQueue
+from .tasks.service import TaskService
+from .tasks.steps import StepService
+from .tools.builtin import make_default_registry
+from .tools.extensions import ExtensionHost
+from .tools.governance import ToolGovernanceService
+from .tools.memory import MemoryRecallTool, MemoryRememberTool
+from .tools.registry import ToolRegistry
+from .tools.intelligence import SqliteToolIdempotencyStore, ToolHealthMonitor, ToolIdempotencyStore
+from .memory.embeddings import DeterministicHashEmbedding
+from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsolidator
+from .multi_agent import AgentMessageBus, CapabilityRegistry, SupervisorAgent
+from .observability.evaluation import SystemEvaluator
+from .permissions.identity import TokenAuthority
+from .providers.intelligence import BudgetLedger, CircuitBreaker, ProviderPerformanceTracker
+from .reasoning import GoalManager, GoalRunner, PlanningEngine, ReasoningConfig
+from .reasoning.bridge import ReasoningOrchestrationBridge, ThreadPoolPlanOrchestrator
+from .workflow import SqliteWorkflowStore, WorkflowEngine
+
+
+@dataclass
+class Container:
+    """Holds the wired services for one runtime instance."""
+
+    settings: Settings
+    db: SqliteDatabase
+    uow: SqliteUnitOfWork
+    registry: ToolRegistry
+    tool_governance: ToolGovernanceService
+    extensions: ExtensionHost
+    events: EventBus
+    tracer: Tracer
+    logger: JsonLogger
+    agents: AgentService
+    sessions: SessionService
+    approvals: ApprovalService
+    tasks: TaskService
+    runtime: SequentialRuntime
+    clock: Clock
+    memories: MemoryService
+    memory_store: MemoryStore
+    providers: ProviderRegistry | None = None
+    router: ModelRouter | None = None
+    conversation: ConversationService | None = None
+    proposals: ProposalService | None = None
+    steps: StepService | None = None
+    queue: TaskQueue | None = None
+    worker: TaskWorker | None = None
+    model_context_builder: ModelContextBuilder | None = None
+    model_runner: ModelTaskRunner | None = None
+    # ---- Phase 3 Increments 4-5: observability and agent lifecycle ----
+    agent_lifecycle: AgentLifecycleService | None = None
+    metrics: MetricsRegistry | None = None
+    statistics: PersistedStatistics | None = None
+    rate_limiter: FixedWindowRateLimiter | None = None
+    diagnostics: Diagnostics | None = None
+    # ---- Phase 4+ Unified Platform Subsystems ----
+    goal_manager: GoalManager | None = None
+    planning_engine: PlanningEngine | None = None
+    goal_runner: GoalRunner | None = None
+    reasoning_bridge: ReasoningOrchestrationBridge | None = None
+    plan_orchestrator: ThreadPoolPlanOrchestrator | None = None
+    hybrid_memory: HybridMemoryRetriever | None = None
+    memory_consolidator: MemoryConsolidator | None = None
+    capability_registry: CapabilityRegistry | None = None
+    agent_bus: AgentMessageBus | None = None
+    supervisor: SupervisorAgent | None = None
+    workflow_store: SqliteWorkflowStore | None = None
+    workflow_engine: WorkflowEngine | None = None
+    circuit_breaker: CircuitBreaker | None = None
+    budget_ledger: BudgetLedger | None = None
+    provider_performance: ProviderPerformanceTracker | None = None
+    tool_idempotency: ToolIdempotencyStore | SqliteToolIdempotencyStore | None = None
+    tool_health: ToolHealthMonitor | None = None
+    token_authority: TokenAuthority | None = None
+    system_evaluator: SystemEvaluator | None = None
+
+    def close(self) -> None:
+        if self.worker is not None and self.worker.running:
+            self.worker.stop()  # never close the database under a running loop
+        if self.plan_orchestrator is not None:
+            self.plan_orchestrator.close()
+        self.uow.close()
+
+
+def _configured_models(
+    defaults: tuple[ModelSpec, ...],
+    requested: object,
+    *,
+    fallback_capabilities: ModelCapabilities,
+) -> tuple[ModelSpec, ...]:
+    """Resolve ``extra["models"]`` against a built-in catalogue.
+
+    Known names keep their declared capabilities; unknown names are exposed
+    with conservative ``fallback_capabilities`` so the operator's explicit
+    choice is never silently substituted.
+    """
+    if not isinstance(requested, list) or not requested:
+        return defaults
+    by_name = {spec.name: spec for spec in defaults}
+    selected: list[ModelSpec] = []
+    for name in (str(entry) for entry in requested):
+        if name in by_name:
+            selected.append(by_name[name])
+        else:
+            selected.append(
+                ModelSpec(
+                    name=name,
+                    description="configured model",
+                    capabilities=fallback_capabilities,
+                )
+            )
+    return tuple(selected)
+
+
+def build_provider_from_config(
+    config: ProviderConfig,
+    *,
+    clock: Clock | None = None,
+    logger: JsonLogger | None = None,
+) -> ModelProvider:
+    """Construct a concrete provider for a validated :class:`ProviderConfig`."""
+    config.validate()
+    if config.kind == "mock":
+        return MockProvider(
+            name=config.name,
+            api_key=config.api_key,
+            clock=clock,
+        )
+    if config.kind == "anthropic":
+        models = _configured_models(
+            DEFAULT_ANTHROPIC_MODELS,
+            config.extra.get("models"),
+            fallback_capabilities=ModelCapabilities(
+                max_context_tokens=200_000,
+                max_output_tokens=64_000,
+                streaming=True,
+                structured_output=True,
+                tool_calls=True,
+            ),
+        )
+        return AnthropicProvider(
+            name=config.name,
+            api_key=config.api_key,
+            base_url=config.base_url or "https://api.anthropic.com",
+            models=models,
+            timeout_seconds=config.timeout_seconds,
+            logger=logger,
+        )
+    if config.kind == "gemini":
+        models = _configured_models(
+            DEFAULT_GEMINI_MODELS,
+            config.extra.get("models"),
+            fallback_capabilities=ModelCapabilities(
+                max_context_tokens=1_048_576,
+                max_output_tokens=65_536,
+                streaming=True,
+                structured_output=True,
+                tool_calls=True,
+            ),
+        )
+        thinking_level = config.extra.get("thinking_level")
+        return GeminiProvider(
+            name=config.name,
+            api_key=config.api_key,
+            base_url=config.base_url or "https://generativelanguage.googleapis.com",
+            models=models,
+            timeout_seconds=config.timeout_seconds,
+            thinking_level=str(thinking_level) if thinking_level else None,
+            logger=logger,
+        )
+    raise ValueError(f"unsupported provider kind: {config.kind}")  # pragma: no cover
+
+
+def default_provider_registry(
+    settings: Settings,
+    *,
+    env: Mapping[str, str] | None = None,
+    clock: Clock | None = None,
+    logger: JsonLogger | None = None,
+) -> ProviderRegistry:
+    """Build the provider registry from environment configuration.
+
+    Environment variables are read only for provider configuration; credentials
+    stay inside the provider instance and never enter the container's public
+    configuration snapshot.  The implicit ``mock`` provider that makes a fresh
+    checkout work offline is **not** registered under the ``production``
+    profile: there, a mock provider exists only if ``AGENT_CORE_MOCK_PROVIDERS``
+    names one explicitly.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    registry = ProviderRegistry(clock=clock)
+    try:
+        configs = provider_configs_from_env(source, include_mock_default=not settings.is_production)
+    except Exception:
+        # Provider configuration errors are surfaced when the container is built.
+        raise
+    for config in configs:
+        registry.register(build_provider_from_config(config, clock=clock, logger=logger), config)
+    return registry
+
+
+def default_model_router(
+    settings: Settings,
+    registry: ProviderRegistry,
+    *,
+    logger: JsonLogger | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
+    budget_ledger: BudgetLedger | None = None,
+    performance_tracker: ProviderPerformanceTracker | None = None,
+) -> ModelRouter:
+    fallback = FallbackPolicy.from_pairs(parse_fallback_pairs(settings.model_fallbacks))
+    retry_policy = None
+    from .providers.config import RetryPolicy
+
+    retry_policy = RetryPolicy(
+        max_attempts=settings.model_max_retries + 1,
+        base_delay_seconds=settings.model_retry_base_delay_seconds,
+    )
+    return ModelRouter(
+        registry,
+        default_provider=settings.model_provider,
+        default_model=settings.model,
+        fallback=fallback,
+        retry_policy=retry_policy,
+        logger=logger,
+        circuit_breaker=circuit_breaker,
+        budget_ledger=budget_ledger,
+        performance_tracker=performance_tracker,
+    )
+
+
+def default_model_context_builder(
+    settings: Settings,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> ModelContextBuilder:
+    budget = ContextBudget(
+        max_context_tokens=settings.context_max_tokens,
+        reserve_output_tokens=max(
+            1, min(settings.model_max_output_tokens, settings.context_max_tokens - 1)
+        ),
+        strategy=TruncationStrategy.parse(settings.context_truncation),
+    )
+    source: Mapping[str, str] = os.environ if env is None else env
+    redactor = SecretRedactor.from_env(
+        env,
+        extra_secrets=(
+            settings.api_token,
+            settings.operator_key,
+            source.get("GEMINI_API_KEY"),
+            source.get("AGENT_CORE_GEMINI_API_KEY"),
+        ),
+    )
+    return ModelContextBuilder(budget=budget, redactor=redactor)
+
+
+def build_container(
+    settings: Settings | None = None,
+    *,
+    registry: ToolRegistry | None = None,
+    clock: Clock | None = None,
+    logger: JsonLogger | None = None,
+    env: Mapping[str, str] | None = None,
+    provider_registry: ProviderRegistry | None = None,
+    router: ModelRouter | None = None,
+    context_builder: ModelContextBuilder | None = None,
+    memory_store: MemoryStore | None = None,
+) -> Container:
+    settings = settings or Settings.from_env(env)
+    settings.validate()
+    configure_logging(LogLevel.from_name(settings.log_level))
+    clock = clock or SystemClock()
+    log = logger or new_logger("agent_core")
+
+    db = SqliteDatabase(Path(settings.db_path))
+    apply_migrations(db)
+    uow = SqliteUnitOfWork(db)
+
+    tool_registry = registry or make_default_registry()
+    events = EventBus(uow.events, clock=clock)
+    tracer = Tracer()
+    tool_governance = ToolGovernanceService(tool_registry, events=events, clock=clock)
+    # No extension is activated here: the host only knows how to enforce the
+    # allowlist for extensions an embedder chooses to activate.
+    extensions = ExtensionHost(
+        tool_registry,
+        events=events,
+        allowlist=settings.extension_allowlist,
+        allowed_capabilities=settings.extension_capabilities,
+        clock=clock,
+    )
+
+    agents = AgentService(uow, tool_registry, events=events, clock=clock)
+    sessions = SessionService(
+        uow, events=events, clock=clock, default_ttl_seconds=settings.session_ttl_seconds
+    )
+    conversation = ConversationService(uow, events=events, clock=clock)
+    resolved_memory_store = memory_store or SqliteMemoryStore(db)
+    memories = MemoryService(
+        resolved_memory_store,
+        events=events,
+        clock=clock,
+        max_records_per_agent=settings.memory_max_records_per_agent,
+    )
+    # Memory tools need the service, so they are registered here rather than
+    # in the default registry; a caller-supplied registry gets them too.
+    for tool in (MemoryRememberTool(memories), MemoryRecallTool(memories)):
+        if not tool_registry.has(tool.spec.name):
+            tool_registry.register(tool)
+    approvals = ApprovalService(
+        uow,
+        events=events,
+        clock=clock,
+        default_ttl_seconds=settings.approval_ttl_seconds,
+    )
+    proposals = ProposalService(uow, events=events, clock=clock)
+    steps = StepService(uow, events=events, clock=clock)
+    tasks = TaskService(
+        uow,
+        events=events,
+        approvals=approvals,
+        proposals=proposals,
+        steps=steps,
+        sessions=sessions,
+        clock=clock,
+        retry_base_delay_seconds=settings.task_retry_base_delay_seconds,
+        retry_max_delay_seconds=settings.task_retry_max_delay_seconds,
+        agent_max_concurrent_tasks=settings.agent_max_concurrent_tasks,
+    )
+
+    providers = provider_registry or default_provider_registry(
+        settings, env=env, clock=clock, logger=log
+    )
+    # Every credential this process holds becomes a known secret for the shared
+    # redactor, so it is scrubbed from logs, diagnostics and model context even
+    # when it does not look like a credential.
+    register_secrets(
+        (settings.api_token, settings.operator_key, *(c.api_key for c in providers.configs()))
+    )
+    circuit_breaker = CircuitBreaker()
+    budget_ledger = BudgetLedger()
+    provider_performance = ProviderPerformanceTracker()
+    tool_idempotency = SqliteToolIdempotencyStore(db)
+    tool_health = ToolHealthMonitor()
+    workflow_store = SqliteWorkflowStore(db)
+    emb_provider = (
+        DeterministicHashEmbedding()
+        if settings.embedding_provider == "deterministic_hash"
+        else None
+    )
+    hybrid_memory = (
+        HybridMemoryRetriever(
+            memories,
+            embedding_provider=emb_provider,
+            semantic_weight=settings.hybrid_memory_semantic_weight,
+        )
+        if settings.hybrid_memory_enabled
+        else None
+    )
+    memory_consolidator = MemoryConsolidator(memories, embedding_provider=emb_provider)
+    model_router = router or default_model_router(
+        settings,
+        providers,
+        logger=log,
+        circuit_breaker=circuit_breaker,
+        budget_ledger=budget_ledger,
+        performance_tracker=provider_performance,
+    )
+    model_context_builder = context_builder or default_model_context_builder(settings, env=env)
+    model_options = ModelTaskOptions(
+        streaming=settings.model_streaming,
+        default_max_output_tokens=settings.model_max_output_tokens,
+        timeout_seconds=settings.model_timeout_seconds,
+    )
+    model_runner = ModelTaskRunner(
+        uow,
+        tool_registry,
+        tasks=tasks,
+        approvals=approvals,
+        proposals=proposals,
+        conversation=conversation,
+        context_builder=model_context_builder,
+        router=model_router,
+        events=events,
+        tracer=tracer,
+        options=model_options,
+        memories=memories,
+        hybrid_memory=hybrid_memory,
+        context_optimizer=ContextOptimizer(),
+        memory_max_tokens=settings.memory_max_tokens,
+        memory_limit=settings.memory_retrieval_limit,
+        logger=log,
+        clock=clock,
+    )
+    runtime = SequentialRuntime(
+        uow,
+        tool_registry,
+        tasks=tasks,
+        approvals=approvals,
+        events=events,
+        tracer=tracer,
+        logger=log,
+        clock=clock,
+        model_runner=model_runner,
+        steps=steps,
+        tool_idempotency=tool_idempotency,
+        tool_health=tool_health,
+    )
+    queue = TaskQueue(tasks, clock=clock)
+    metrics = MetricsRegistry(clock=clock)
+    statistics = PersistedStatistics(db)
+    rate_limiter = (
+        FixedWindowRateLimiter(settings.api_rate_limit_per_minute)
+        if settings.api_rate_limit_per_minute > 0
+        else None
+    )
+    worker = TaskWorker(
+        queue=queue,
+        tasks=tasks,
+        runtime=runtime,
+        sessions=sessions,
+        clock=clock,
+        logger=log,
+        poll_interval_seconds=settings.worker_poll_interval_seconds,
+        batch_size=settings.worker_batch_size,
+        concurrency=settings.worker_concurrency,
+        metrics=metrics,
+        # Embedded next to an API that can execute tasks directly, so a
+        # running task is not necessarily an orphan.
+        recover_on_start=False,
+    )
+    return Container(
+        settings=settings,
+        db=db,
+        uow=uow,
+        registry=tool_registry,
+        tool_governance=tool_governance,
+        extensions=extensions,
+        events=events,
+        tracer=tracer,
+        logger=log,
+        agents=agents,
+        sessions=sessions,
+        approvals=approvals,
+        tasks=tasks,
+        runtime=runtime,
+        clock=clock,
+        providers=providers,
+        router=model_router,
+        conversation=conversation,
+        proposals=proposals,
+        steps=steps,
+        queue=queue,
+        worker=worker,
+        model_context_builder=model_context_builder,
+        model_runner=model_runner,
+        memories=memories,
+        memory_store=resolved_memory_store,
+        agent_lifecycle=AgentLifecycleService(
+            uow,
+            agents=agents,
+            tasks=tasks,
+            registry=tool_registry,
+            memory_store=resolved_memory_store,
+            providers=providers,
+            events=events,
+            clock=clock,
+            stuck_after_seconds=settings.diagnostics_stuck_task_seconds,
+        ),
+        metrics=metrics,
+        statistics=statistics,
+        rate_limiter=rate_limiter,
+        diagnostics=Diagnostics(
+            db,
+            statistics=statistics,
+            metrics=metrics,
+            settings=settings,
+            clock=clock,
+            providers=providers,
+            registry=tool_registry,
+            worker=worker,
+        ),
+        goal_manager=(goal_manager := GoalManager()),
+        planning_engine=(planning_engine := PlanningEngine(ReasoningConfig())),
+        plan_orchestrator=(plan_orch := ThreadPoolPlanOrchestrator()),
+        goal_runner=GoalRunner(goal_manager, plan_orch, planning_engine=planning_engine),
+        reasoning_bridge=ReasoningOrchestrationBridge(
+            tasks, events=events, tool_registry=tool_registry, agent_service=agents
+        ),
+        hybrid_memory=hybrid_memory,
+        memory_consolidator=memory_consolidator,
+        capability_registry=(cap_reg := CapabilityRegistry()),
+        agent_bus=(agent_bus := AgentMessageBus(events=events)),
+        supervisor=SupervisorAgent("supervisor", cap_reg, agent_bus, events=events),
+        workflow_store=workflow_store,
+        workflow_engine=WorkflowEngine(store=workflow_store, idempotency_store=tool_idempotency),
+        circuit_breaker=circuit_breaker,
+        budget_ledger=budget_ledger,
+        provider_performance=provider_performance,
+        tool_idempotency=tool_idempotency,
+        tool_health=tool_health,
+        token_authority=(
+            TokenAuthority(settings.token_signing_secret)
+            if settings.token_signing_secret
+            else (
+                None
+                if settings.env == "production"
+                else TokenAuthority(__import__("secrets").token_urlsafe(32))
+            )
+        ),
+        system_evaluator=SystemEvaluator(),
+    )
