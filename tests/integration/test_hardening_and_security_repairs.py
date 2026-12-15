@@ -24,19 +24,18 @@ from agent_core.memory.embeddings import EmbeddingProvider
 from agent_core.memory.hybrid import HybridMemoryRetriever, MemoryConsolidator
 from agent_core.memory.permissions import MemoryActor
 from agent_core.models import MemoryScope
-from agent_core.permissions.identity import TokenAuthority
 from agent_core.observability.evaluation import (
     ExecutionEvaluationCriteria,
     ExecutionEvidence,
     SystemEvaluator,
 )
+from agent_core.permissions.identity import TokenAuthority
 from agent_core.providers.base import (
     ModelCapabilities,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     ModelUsage,
-    ProviderHealth,
 )
 from agent_core.providers.intelligence import (
     BudgetLedger,
@@ -396,23 +395,77 @@ def test_p3_real_provider_cost_accounting_unknown_pricing_and_dedup() -> None:
     router = ModelRouter(reg, budget_ledger=ledger, pricing_catalog=catalog)
 
     req = ModelRequest(request_id="req-cost-1", messages=(ModelMessage(role="user", content="hello"),), provider="p1", model="gpt-4o-mini", max_output_tokens=500)
-    resp = router.generate(req)
+    estimated_result = router.generate(req)
     # non-cached input = 800 -> 0.8 * 0.00015 = 0.00012; cached = 200 -> 0.2 * 0.000075 = 0.000015; output = 500 -> 0.5 * 0.0006 = 0.0003
     expected_cost = round(0.00012 + 0.000015 + 0.0003, 6)
     recs = ledger.usage_records()
-    assert recs[-1].actual_cost_usd is not None
-    assert abs(recs[-1].actual_cost_usd - expected_cost) < 1e-6
-    assert abs(ledger.snapshot().used_cost_usd - expected_cost) < 1e-6
+    assert recs[-1].actual_cost_usd is None  # catalog pricing is an estimate, not provider-billed cost
+    assert recs[-1].cost_status == "estimated"
+    assert recs[-1].estimated_cost_usd is not None
+    assert abs(recs[-1].estimated_cost_usd - expected_cost) < 1e-6
+    assert estimated_result.cost_status == "estimated"
+    assert estimated_result.actual_cost_usd is None
+    assert estimated_result.cost_estimate_usd == recs[-1].estimated_cost_usd
+    snapshot = ledger.snapshot()
+    assert abs(snapshot.used_cost_usd - expected_cost) < 1e-6
+    assert abs(snapshot.estimated_cost_usd - expected_cost) < 1e-6
+    assert snapshot.reported_actual_cost_usd == 0
 
     # Duplicate request_id does not double-charge
     router.generate(req)
     assert abs(ledger.snapshot().used_cost_usd - expected_cost) < 1e-6
 
+    # A provider-reported bill remains distinct from catalog estimates.
+    actual_provider = _StubProvider(
+        name="pactual",
+        model_name="gpt-4o-mini",
+        usage=ModelUsage(
+            input_tokens=100,
+            output_tokens=20,
+            actual_cost_usd=0.012,
+        ),
+    )
+    reg.register(
+        actual_provider,
+        ProviderConfig(name=actual_provider.name, default_model=actual_provider.model_name),
+    )
+    actual_result = router.generate(
+        ModelRequest(
+            request_id="req-cost-actual",
+            messages=(ModelMessage(role="user", content="actual billed cost"),),
+            provider="pactual",
+            model="gpt-4o-mini",
+            max_output_tokens=20,
+        )
+    )
+    actual_record = ledger.usage_records()[-1]
+    assert actual_record.cost_status == "actual_reported"
+    assert actual_record.actual_cost_usd == 0.012
+    assert actual_record.estimated_cost_usd is not None
+    assert actual_result.actual_cost_usd == 0.012
+    assert actual_result.cost_estimate_usd == actual_record.estimated_cost_usd
+    assert ledger.snapshot().reported_actual_cost_usd == 0.012
+
     # Unknown pricing: returns None (not 0.0) when fail_on_unknown_pricing=False, raises when True
     p_unk = _StubProvider(name="punk", model_name="unknown-model-x", usage=ModelUsage(input_tokens=100, output_tokens=50))
     reg.register(p_unk, ProviderConfig(name=p_unk.name, default_model=p_unk.model_name))
-    resp_unk = router.generate(ModelRequest(request_id="req-unk-1", messages=(ModelMessage(role="user", content="hi"),), provider="punk", model="unknown-model-x", max_output_tokens=50))
-    assert ledger.usage_records()[-1].actual_cost_usd is None
+    unknown_result = router.generate(
+        ModelRequest(
+            request_id="req-unk-1",
+            messages=(ModelMessage(role="user", content="hi"),),
+            provider="punk",
+            model="unknown-model-x",
+            max_output_tokens=50,
+        )
+    )
+    unknown_record = ledger.usage_records()[-1]
+    assert unknown_result.cost_status == "unknown"
+    assert unknown_result.actual_cost_usd is None
+    assert unknown_result.cost_estimate_usd is None
+    assert unknown_record.actual_cost_usd is None
+    assert unknown_record.estimated_cost_usd is None
+    assert unknown_record.cost_status == "unknown"
+    assert ledger.snapshot().unknown_cost_requests == 1
 
     strict_reg = ProviderRegistry()
     strict_reg.register(p_unk, ProviderConfig(name=p_unk.name, default_model=p_unk.model_name))
@@ -427,7 +480,10 @@ def test_p3_real_provider_cost_accounting_unknown_pricing_and_dedup() -> None:
     before_tokens = ledger.snapshot().used_tokens
     with pytest.raises(RuntimeError):
         router.generate(ModelRequest(request_id="req-fail-1", messages=(ModelMessage(role="user", content="hi"),), provider="pfail", model="claude-3-5-sonnet", max_output_tokens=100))
-    assert ledger.snapshot().used_tokens == before_tokens
+    failure_snapshot = ledger.snapshot()
+    assert failure_snapshot.used_tokens == before_tokens
+    assert failure_snapshot.reserved_tokens == 0
+    assert failure_snapshot.reserved_cost_usd == 0
 
     # Budget exhaustion raises BudgetExceededError
     tight_reg = ProviderRegistry()

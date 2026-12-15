@@ -4,14 +4,41 @@ from __future__ import annotations
 
 import pytest
 
-from agent_core.errors import BudgetExceededError, CircuitOpenError, PermissionDeniedError, ValidationError
+from agent_core.errors import (
+    BudgetExceededError,
+    CircuitOpenError,
+    PermissionDeniedError,
+    ValidationError,
+)
 from agent_core.observability.evaluation import EvaluationCase, RegressionDetector, SystemEvaluator
 from agent_core.permissions.identity import TokenAuthority
-from agent_core.providers.intelligence import BudgetLedger, BudgetLimits, CircuitBreaker, CircuitState, ProviderPerformanceTracker
-from agent_core.reasoning import DeterministicPlanningStrategy, GoalManager, PlanningContext, PlanningEngine
-from agent_core.reasoning.planning import PlanningRequest
-from agent_core.tools.intelligence import ToolHealthMonitor, ToolIdempotencyStore, validate_tool_dependencies
-from agent_core.workflow import Compensation, Condition, WorkflowEngine, WorkflowSpec, WorkflowStatus, WorkflowStep, plan_to_workflow
+from agent_core.providers.intelligence import (
+    BudgetLedger,
+    BudgetLimits,
+    CircuitBreaker,
+    CircuitState,
+    ProviderPerformanceTracker,
+)
+from agent_core.reasoning import (
+    DeterministicPlanningStrategy,
+    GoalManager,
+    PlanningContext,
+    PlanningEngine,
+)
+from agent_core.tools.intelligence import (
+    ToolHealthMonitor,
+    ToolIdempotencyStore,
+    validate_tool_dependencies,
+)
+from agent_core.workflow import (
+    Compensation,
+    Condition,
+    WorkflowEngine,
+    WorkflowSpec,
+    WorkflowStatus,
+    WorkflowStep,
+    plan_to_workflow,
+)
 
 
 def test_workflow_parallel_idempotency_checkpoint_and_rollback() -> None:
@@ -59,6 +86,25 @@ def test_workflow_parallel_idempotency_checkpoint_and_rollback() -> None:
     assert res2.status == WorkflowStatus.SUCCEEDED
     assert res2.step_records["a"].status == "idempotent_hit"
     assert calls["a"] == 1
+
+
+def test_step_typeerror_is_not_retried_with_a_second_context_call() -> None:
+    calls: list[int] = []
+
+    def action(_outputs, context):
+        assert context is not None
+        calls.append(1)
+        raise TypeError("internal action failure")
+
+    result = WorkflowEngine().run(
+        WorkflowSpec(
+            workflow_id="wf_typeerror_once",
+            steps=(WorkflowStep(step_id="step", action=action),),
+        )
+    )
+
+    assert result.status == WorkflowStatus.FAILED
+    assert calls == [1]
 
 
 def test_plan_compiles_to_workflow_and_executes() -> None:

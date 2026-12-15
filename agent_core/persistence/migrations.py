@@ -399,6 +399,30 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=7,
+        name="persistent_provider_budget_ledger",
+        sql=(
+            """
+            CREATE TABLE provider_budget_ledger (
+                reservation_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL CHECK (
+                    state IN ('reserved', 'settled', 'released', 'uncertain')
+                ),
+                reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0),
+                estimated_cost_usd REAL CHECK (
+                    estimated_cost_usd IS NULL OR estimated_cost_usd >= 0
+                ),
+                actual_tokens INTEGER CHECK (actual_tokens IS NULL OR actual_tokens >= 0),
+                actual_cost_usd REAL CHECK (actual_cost_usd IS NULL OR actual_cost_usd >= 0),
+                usage_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX idx_provider_budget_state ON provider_budget_ledger(state)",
+        ),
+    ),
 )
 
 

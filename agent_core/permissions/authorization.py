@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from ..errors import PermissionDeniedError
 from .identity import AgentIdentity
 
@@ -48,6 +50,7 @@ class AuthorizationPolicy:
         # Workflows
         ("GET", "/v1/workflows"): "workflow:read",
         ("POST", "/v1/workflows"): "workflow:run",
+        ("POST", "/v1/workflows/{workflow_id}/cancel"): "workflow:run",
         # Supervisor
         ("POST", "/v1/supervisor/coordinate"): "supervisor:coordinate",
         # Memory
@@ -97,8 +100,13 @@ def enforce_agent_ownership(
     *,
     resource_type: str,
     resource_id: str | None = None,
+    on_denied: Callable[[str], None] | None = None,
 ) -> None:
     """Ensure an agent-scoped token can only access resources owned by that agent.
+
+    A missing or foreign owner is deliberately indistinguishable at the API
+    boundary.  ``on_denied`` is an optional audit hook; it receives only the
+    resource type, never the owner or resource contents.
 
     Operator/static-token requests pass ``identity=None`` and are governed by
     explicit operator checks.
@@ -106,13 +114,8 @@ def enforce_agent_ownership(
     if identity is None:
         return
     if not owner_agent_id or identity.agent_id != owner_agent_id:
+        if on_denied is not None:
+            on_denied(resource_type)
         raise PermissionDeniedError(
-            f"Agent {identity.agent_id!r} does not own {resource_type}"
-            + (f" {resource_id!r}" if resource_id else ""),
-            details={
-                "agent_id": identity.agent_id,
-                "owner_agent_id": owner_agent_id,
-                "resource_type": resource_type,
-                "resource_id": resource_id,
-            },
+            "access denied", details={"resource_type": resource_type}
         )

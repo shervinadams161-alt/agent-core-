@@ -24,15 +24,20 @@ from .config import Settings
 from .context.model_context import ModelContextBuilder, SecretRedactor
 from .context.tokens import ContextBudget, TruncationStrategy
 from .events.bus import EventBus
+from .memory.embeddings import DeterministicHashEmbedding
+from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsolidator
 from .memory.service import MemoryService
 from .memory.store import MemoryStore
+from .multi_agent import AgentMessageBus, CapabilityRegistry, SupervisorAgent
 from .observability.diagnostics import Diagnostics
+from .observability.evaluation import SystemEvaluator
 from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
 from .observability.metrics import MetricsRegistry
 from .observability.ratelimit import FixedWindowRateLimiter
 from .observability.redaction import register_secrets
 from .observability.statistics import PersistedStatistics
 from .observability.tracing import Tracer
+from .permissions.identity import TokenAuthority
 from .persistence.database import SqliteDatabase
 from .persistence.memory_store import SqliteMemoryStore
 from .persistence.migrations import apply_migrations
@@ -45,9 +50,12 @@ from .providers.config import (
     provider_configs_from_env,
 )
 from .providers.gemini import DEFAULT_GEMINI_MODELS, GeminiProvider
+from .providers.intelligence import BudgetLedger, CircuitBreaker, ProviderPerformanceTracker
 from .providers.mock import MockProvider
 from .providers.registry import ProviderRegistry
 from .providers.router import FallbackPolicy, ModelRouter
+from .reasoning import GoalManager, GoalRunner, PlanningEngine, ReasoningConfig
+from .reasoning.bridge import ReasoningOrchestrationBridge, ThreadPoolPlanOrchestrator
 from .runtime.executor import SequentialRuntime
 from .runtime.model_executor import ModelTaskOptions, ModelTaskRunner
 from .runtime.worker import TaskWorker
@@ -61,17 +69,9 @@ from .tasks.steps import StepService
 from .tools.builtin import make_default_registry
 from .tools.extensions import ExtensionHost
 from .tools.governance import ToolGovernanceService
+from .tools.intelligence import SqliteToolIdempotencyStore, ToolHealthMonitor, ToolIdempotencyStore
 from .tools.memory import MemoryRecallTool, MemoryRememberTool
 from .tools.registry import ToolRegistry
-from .tools.intelligence import SqliteToolIdempotencyStore, ToolHealthMonitor, ToolIdempotencyStore
-from .memory.embeddings import DeterministicHashEmbedding
-from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsolidator
-from .multi_agent import AgentMessageBus, CapabilityRegistry, SupervisorAgent
-from .observability.evaluation import SystemEvaluator
-from .permissions.identity import TokenAuthority
-from .providers.intelligence import BudgetLedger, CircuitBreaker, ProviderPerformanceTracker
-from .reasoning import GoalManager, GoalRunner, PlanningEngine, ReasoningConfig
-from .reasoning.bridge import ReasoningOrchestrationBridge, ThreadPoolPlanOrchestrator
 from .workflow import SqliteWorkflowStore, WorkflowEngine
 
 
@@ -396,7 +396,7 @@ def build_container(
         (settings.api_token, settings.operator_key, *(c.api_key for c in providers.configs()))
     )
     circuit_breaker = CircuitBreaker()
-    budget_ledger = BudgetLedger()
+    budget_ledger = BudgetLedger(database=db)
     provider_performance = ProviderPerformanceTracker()
     tool_idempotency = SqliteToolIdempotencyStore(db)
     tool_health = ToolHealthMonitor()

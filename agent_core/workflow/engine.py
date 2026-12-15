@@ -7,13 +7,14 @@ import inspect
 import json
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from ..errors import PlanningError
-from typing import Any, Mapping
+from typing import Any, cast
 
+from ..errors import ConflictError, PermissionDeniedError, PlanningError
 from .spec import WorkflowSpec, WorkflowStep
 
 
@@ -128,35 +129,59 @@ class SqliteWorkflowStore:
         version: str,
         status: WorkflowStatus,
         outputs: Mapping[str, Any],
-        records: Mapping[str, StepExecutionRecord],
+        records: Mapping[str, StepExecutionRecord | Mapping[str, Any]],
         error: str | None = None,
         agent_id: str | None = None,
     ) -> None:
         now = datetime.now(UTC).isoformat()
         outputs_json = json.dumps(dict(outputs), default=str, sort_keys=True)
-        records_payload: dict[str, Any] = {
-            k: r.to_dict() if isinstance(r, StepExecutionRecord) else dict(r)
-            for k, r in records.items()
+        step_records: dict[str, Any] = {
+            key: record.to_dict() if isinstance(record, StepExecutionRecord) else dict(record)
+            for key, record in records.items()
         }
-        if agent_id is not None:
-            records_payload["__meta__"] = {"agent_id": agent_id}
-        records_json = json.dumps(records_payload, default=str, sort_keys=True)
-        with self._lock:
-            with self._db.transaction() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO workflows (id, version, status, outputs_json, records_json, error, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        version = excluded.version,
-                        status = excluded.status,
-                        outputs_json = excluded.outputs_json,
-                        records_json = excluded.records_json,
-                        error = excluded.error,
-                        updated_at = excluded.updated_at
-                    """,
-                    (workflow_id, version, status.value, outputs_json, records_json, error, now, now),
+        with self._lock, self._db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT records_json FROM workflows WHERE id = ?", (workflow_id,)
+            ).fetchone()
+            existing_owner: str | None = None
+            if existing is not None:
+                existing_records = json.loads(existing["records_json"])
+                metadata = (
+                    existing_records.get("__meta__")
+                    if isinstance(existing_records, dict)
+                    else None
                 )
+                raw_owner = metadata.get("agent_id") if isinstance(metadata, dict) else None
+                if isinstance(raw_owner, str) and raw_owner:
+                    existing_owner = raw_owner
+            if (
+                existing_owner is not None
+                and agent_id is not None
+                and existing_owner != agent_id
+            ):
+                raise PermissionDeniedError(
+                    "workflow ownership cannot be changed",
+                    details={"resource_type": "workflow"},
+                )
+            persisted_owner = existing_owner or agent_id
+            records_payload = dict(step_records)
+            if persisted_owner is not None:
+                records_payload["__meta__"] = {"agent_id": persisted_owner}
+            records_json = json.dumps(records_payload, default=str, sort_keys=True)
+            conn.execute(
+                """
+                INSERT INTO workflows (id, version, status, outputs_json, records_json, error, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    version = excluded.version,
+                    status = excluded.status,
+                    outputs_json = excluded.outputs_json,
+                    records_json = excluded.records_json,
+                    error = excluded.error,
+                    updated_at = excluded.updated_at
+                """,
+                (workflow_id, version, status.value, outputs_json, records_json, error, now, now),
+            )
 
     def mark_late_completion(self, workflow_id: str, step_id: str) -> None:
         """Record that a timed-out background step finished later without altering terminal status."""
@@ -210,52 +235,69 @@ class SqliteWorkflowStore:
     def list_workflows(
         self, *, limit: int = 50, offset: int = 0, agent_id: str | None = None
     ) -> list[dict[str, Any]]:
+        filtered = agent_id is not None
+        where = " WHERE json_extract(records_json, '$.__meta__.agent_id') = ?" if filtered else ""
+        params: tuple[Any, ...] = (
+            (agent_id, limit, offset) if filtered else (limit, offset)
+        )
         with self._lock:
             with self._db.transaction() as conn:
                 rows = conn.execute(
-                    "SELECT id, version, status, records_json, error, created_at, updated_at FROM workflows ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-                    (limit * 4 if agent_id is not None else limit, offset if agent_id is None else 0),
+                    "SELECT id, version, status, records_json, error, created_at, updated_at "
+                    "FROM workflows"
+                    f"{where} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+                    params,
                 ).fetchall()
             out: list[dict[str, Any]] = []
-            for r in rows:
-                raw_rec = json.loads(r["records_json"])
-                row_agent = (
-                    raw_rec.get("__meta__", {}).get("agent_id")
-                    if isinstance(raw_rec, dict) and isinstance(raw_rec.get("__meta__"), dict)
+            for row in rows:
+                raw_records = json.loads(row["records_json"])
+                metadata = (
+                    raw_records.get("__meta__")
+                    if isinstance(raw_records, dict)
                     else None
                 )
-                if agent_id is not None and row_agent != agent_id:
-                    continue
+                row_agent = metadata.get("agent_id") if isinstance(metadata, dict) else None
                 out.append(
                     {
-                        "workflow_id": r["id"],
-                        "version": r["version"],
-                        "status": r["status"],
+                        "workflow_id": row["id"],
+                        "version": row["version"],
+                        "status": row["status"],
                         "agent_id": row_agent,
-                        "error": r["error"],
-                        "created_at": r["created_at"],
-                        "updated_at": r["updated_at"],
+                        "error": row["error"],
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
                     }
                 )
-            if agent_id is not None:
-                return out[offset : offset + limit]
             return out
 
 
-def _accepts_context(fn: Any) -> bool:
+def _context_call_mode(fn: Any) -> str | None:
     try:
-        sig = inspect.signature(fn)
+        parameters = inspect.signature(fn).parameters
     except (TypeError, ValueError):
-        return False
-    params = list(sig.parameters.values())
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-        return True
-    if "context" in sig.parameters:
-        return True
+        return None
+    context_parameter = parameters.get("context")
+    if context_parameter is not None:
+        if context_parameter.kind is inspect.Parameter.KEYWORD_ONLY:
+            return "keyword"
+        if context_parameter.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            return "positional"
+        if context_parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            return "keyword"
     positional = [
-        p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        parameter
+        for parameter in parameters.values()
+        if parameter.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
-    return len(positional) >= 2
+    if len(positional) >= 2:
+        return "positional"
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return "keyword"
+    return None
 
 
 class WorkflowEngine:
@@ -273,6 +315,8 @@ class WorkflowEngine:
         self._external_idempotency = idempotency_store
         self._idempotency_cache: dict[str, Any] = {}
         self._lock = threading.RLock()
+        self._active_lock = threading.RLock()
+        self._active_cancellations: dict[str, threading.Event] = {}
 
     def _idem_get(self, key: str) -> tuple[bool, Any]:
         if self._external_idempotency is not None:
@@ -310,7 +354,52 @@ class WorkflowEngine:
                 agent_id=agent_id,
             )
 
+    def cancel(self, workflow_id: str) -> bool:
+        """Request cooperative cancellation of an active workflow.
+
+        Returns ``False`` when no in-process execution is registered. A false
+        result never claims that a persisted or interrupted execution stopped.
+        """
+        with self._active_lock:
+            cancellation = self._active_cancellations.get(workflow_id)
+        if cancellation is None:
+            return False
+        cancellation.set()
+        return True
+
     def run(
+        self,
+        spec: WorkflowSpec,
+        *,
+        checkpoint_outputs: Mapping[str, Any] | None = None,
+        resume: bool = False,
+        cancellation_event: threading.Event | None = None,
+        rollback_on_failure: bool = True,
+        agent_id: str | None = None,
+    ) -> WorkflowRunResult:
+        """Run once per workflow id and publish its cancellation signal."""
+        cancellation = cancellation_event or threading.Event()
+        with self._active_lock:
+            if spec.workflow_id in self._active_cancellations:
+                raise ConflictError(
+                    "workflow is already active", details={"resource_type": "workflow"}
+                )
+            self._active_cancellations[spec.workflow_id] = cancellation
+        try:
+            return self._run(
+                spec,
+                checkpoint_outputs=checkpoint_outputs,
+                resume=resume,
+                cancellation_event=cancellation,
+                rollback_on_failure=rollback_on_failure,
+                agent_id=agent_id,
+            )
+        finally:
+            with self._active_lock:
+                if self._active_cancellations.get(spec.workflow_id) is cancellation:
+                    del self._active_cancellations[spec.workflow_id]
+
+    def _run(
         self,
         spec: WorkflowSpec,
         *,
@@ -399,72 +488,126 @@ class WorkflowEngine:
         remaining = {s.step_id for s in spec.steps} - completed - uncertain_steps
         self._persist(spec, WorkflowStatus.RUNNING, outputs, records, agent_id=persisted_agent_id)
 
-        def _invoke_with_honest_timeout(
-            step: WorkflowStep, snapshot: Mapping[str, Any]
-        ) -> tuple[Any, bool, bool, bool, bool]:
-            """Returns (output, timeout_req, cancel_req, cancel_conf, uncertain)."""
-            step_cancel = threading.Event()
-            if cancel.is_set():
-                step_cancel.set()
-            deadline_mono = (
-                time.monotonic() + step.timeout_s if step.timeout_s is not None else None
-            )
-            ctx = WorkflowStepContext(cancel_event=step_cancel, deadline_monotonic=deadline_mono, workflow_cancel_event=cancel)
-
-            def _call() -> Any:
-                if _accepts_context(step.action):
-                    try:
-                        return step.action(snapshot, ctx)
-                    except TypeError:
-                        return step.action(snapshot, context=ctx)  # type: ignore[call-arg]
-                return step.action(snapshot)
-
-            if step.timeout_s is None and not cancel.is_set():
-                return _call(), False, False, False, False
-
-            step_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            fut = step_pool.submit(_call)
-
-            def _watch_cancel() -> None:
-                while not fut.done():
-                    if cancel.wait(timeout=0.01):
-                        step_cancel.set()
-                        break
-
-            watcher = threading.Thread(target=_watch_cancel, daemon=True)
-            watcher.start()
-            try:
-                out = fut.result(timeout=step.timeout_s)
-                if step_cancel.is_set():
-                    return out, False, True, True, False
-                return out, False, False, False, False
-            except concurrent.futures.TimeoutError as exc:
-                step_cancel.set()
-                # Give cooperative handlers a brief window to notice cancellation and exit
-                try:
-                    fut.result(timeout=0.02)
-                    # Cooperative handler exited cleanly after cancellation
-                    raise TimeoutError(
-                        f"Step {step.step_id!r} timed out after {step.timeout_s}s (cooperative stop confirmed)"
-                    ) from _ConfirmedTimeout(exc)
-                except concurrent.futures.TimeoutError:
-                    # Underlying thread is still running; do NOT claim it stopped.
-                    if self._store is not None:
-                        wf_id = spec.workflow_id
-                        s_id = step.step_id
-                        store_ref = self._store
-                        fut.add_done_callback(lambda _f: store_ref.mark_late_completion(wf_id, s_id))
-                    raise _UncertainTimeout(
-                        f"Step {step.step_id!r} timed out after {step.timeout_s}s (underlying thread still running)"
-                    ) from exc
-            finally:
-                step_pool.shutdown(wait=False, cancel_futures=True)
-
-        class _ConfirmedTimeout(Exception):
+        class _ConfirmedTimeout(TimeoutError):
             pass
 
         class _UncertainTimeout(TimeoutError):
             pass
+
+        class _UncertainCancellation(Exception):
+            pass
+
+        def _invoke_with_honest_timeout(
+            step: WorkflowStep, snapshot: Mapping[str, Any]
+        ) -> tuple[Any, bool, bool, bool, bool]:
+            """Run a step with the earlier of its own and the workflow deadline."""
+            step_cancel = threading.Event()
+            now = time.monotonic()
+            step_deadline = now + step.timeout_s if step.timeout_s is not None else None
+            workflow_deadline = (
+                start_time + spec.deadline_s if spec.deadline_s is not None else None
+            )
+            deadlines = [
+                deadline
+                for deadline in (step_deadline, workflow_deadline)
+                if deadline is not None
+            ]
+            deadline_mono = min(deadlines) if deadlines else None
+            ctx = WorkflowStepContext(
+                cancel_event=step_cancel,
+                deadline_monotonic=deadline_mono,
+                workflow_cancel_event=cancel,
+            )
+
+            def _call() -> Any:
+                action = cast(Any, step.action)
+                mode = _context_call_mode(action)
+                if mode == "positional":
+                    return action(snapshot, ctx)
+                if mode == "keyword":
+                    return action(snapshot, context=ctx)
+                return action(snapshot)
+
+            if deadline_mono is not None and now >= deadline_mono:
+                step_cancel.set()
+                raise _ConfirmedTimeout(
+                    f"Step {step.step_id!r} did not start before the workflow deadline"
+                )
+
+            step_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            future = step_pool.submit(_call)
+            cancel_started_at: float | None = None
+            timeout_started_at: float | None = None
+            grace_seconds = 0.1
+            try:
+                while True:
+                    current = time.monotonic()
+                    if cancel.is_set() and cancel_started_at is None:
+                        cancel_started_at = current
+                        step_cancel.set()
+                    if (
+                        deadline_mono is not None
+                        and current >= deadline_mono
+                        and timeout_started_at is None
+                    ):
+                        timeout_started_at = current
+                        step_cancel.set()
+
+                    if future.done():
+                        if timeout_started_at is not None:
+                            try:
+                                future.result()
+                            except Exception:
+                                pass
+                            raise _ConfirmedTimeout(
+                                f"Step {step.step_id!r} exceeded its deadline"
+                            )
+                        if cancel_started_at is not None:
+                            try:
+                                output = future.result()
+                            except Exception:
+                                output = None
+                            return output, False, True, True, False
+                        return future.result(), False, False, False, False
+
+                    if timeout_started_at is not None:
+                        if current - timeout_started_at >= grace_seconds:
+                            if self._store is not None:
+                                workflow_id = spec.workflow_id
+                                step_id = step.step_id
+                                store = self._store
+                                future.add_done_callback(
+                                    lambda _future: store.mark_late_completion(
+                                        workflow_id, step_id
+                                    )
+                                )
+                            raise _UncertainTimeout(
+                                f"Step {step.step_id!r} timed out at its deadline; "
+                                "the handler is still running"
+                            )
+                        wait_seconds = min(0.01, grace_seconds - (current - timeout_started_at))
+                    elif cancel_started_at is not None:
+                        if current - cancel_started_at >= grace_seconds:
+                            if self._store is not None:
+                                workflow_id = spec.workflow_id
+                                step_id = step.step_id
+                                store = self._store
+                                future.add_done_callback(
+                                    lambda _future: store.mark_late_completion(
+                                        workflow_id, step_id
+                                    )
+                                )
+                            raise _UncertainCancellation(
+                                f"Step {step.step_id!r} did not stop after cancellation"
+                            )
+                        wait_seconds = min(0.01, grace_seconds - (current - cancel_started_at))
+                    elif deadline_mono is not None:
+                        wait_seconds = min(0.01, max(0.0, deadline_mono - current))
+                    else:
+                        wait_seconds = 0.01
+                    concurrent.futures.wait((future,), timeout=wait_seconds)
+            finally:
+                step_pool.shutdown(wait=False, cancel_futures=True)
 
         def _exec_step(step: WorkflowStep) -> tuple[StepExecutionRecord, Any]:
             if step.idempotency_key:
@@ -564,6 +707,14 @@ class WorkflowEngine:
                     uncertain = True
                     # Do NOT retry while the timed-out operation may still be running!
                     break
+                except _UncertainCancellation as exc:
+                    last_err = str(exc)
+                    last_status = "cancelled"
+                    cancel_req = True
+                    cancel_conf = False
+                    uncertain = True
+                    # A still-running handler may have produced an external side effect.
+                    break
                 except TimeoutError as exc:
                     last_err = str(exc)
                     last_status = "timed_out"
@@ -571,6 +722,11 @@ class WorkflowEngine:
                     cancel_req = True
                     cancel_conf = True
                     uncertain = False
+                    if (
+                        spec.deadline_s is not None
+                        and time.monotonic() >= start_time + spec.deadline_s
+                    ):
+                        break
                 except Exception as exc:
                     last_err = str(exc) or type(exc).__name__
                     if cancel.is_set():
@@ -730,6 +886,8 @@ class WorkflowEngine:
         runtime: Any,
         agent_id: str,
         session_id: str,
+        deadline_s: float | None = None,
+        cancellation_event: threading.Event | None = None,
     ) -> WorkflowRunResult:
         """Execute a tool-step workflow through canonical TaskService & SequentialRuntime."""
         from ..models import TaskStatus as CanonicalTaskStatus
@@ -742,7 +900,7 @@ class WorkflowEngine:
             deps = tuple(raw.get("depends_on") or ())
             timeout_s = raw.get("timeout_s")
 
-            def _make_action(s_id: str, t_name: str, t_args: dict[str, Any]):
+            def _make_action(s_id: str, t_name: str, t_args: dict[str, Any]) -> Any:
                 def _action(outputs: Mapping[str, Any], context: WorkflowStepContext | None = None) -> Any:
                     if context is not None and context.is_cancelled():
                         raise RuntimeError(f"Step {s_id} cancelled before task dispatch")
@@ -771,6 +929,11 @@ class WorkflowEngine:
                 )
             )
         return self.run(
-            WorkflowSpec(workflow_id=workflow_id, steps=tuple(wf_steps)),
+            WorkflowSpec(
+                workflow_id=workflow_id,
+                steps=tuple(wf_steps),
+                deadline_s=deadline_s,
+            ),
             agent_id=agent_id,
+            cancellation_event=cancellation_event,
         )

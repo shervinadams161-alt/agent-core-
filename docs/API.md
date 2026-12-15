@@ -865,5 +865,6 @@ properties are rejected. A tool without an `output_schema` is not checked.
 | `POST` | `/v1/goals/{goal_id}/plan` | Bearer | Generate and optionally execute a reasoning plan |
 | `POST` | `/v1/workflows` | Bearer | Execute a tool-step workflow via `TaskService` |
 | `GET` | `/v1/workflows` | Bearer | List persisted workflows (paginated) |
-| `POST` | `/v1/supervisor/coordinate` | Bearer | Delegate steps via `SupervisorAgent` |
+| `POST` | `/v1/workflows/{workflow_id}/cancel` | Bearer | Request cancellation of an active workflow |
+| `POST` | `/v1/supervisor/coordinate` | Operator | Delegate steps via `SupervisorAgent` |
 | `GET` | `/v1/evaluation/report` | Bearer | Run behavioral `SystemEvaluator` report |

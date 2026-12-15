@@ -78,6 +78,7 @@ class TestRouteTable:
             ("PATCH", "/v1/tools/{name}"),
             ("GET", "/v1/audit"),
             ("POST", "/v1/tokens"),
+            ("POST", "/v1/supervisor/coordinate"),
         }
 
     def test_every_list_route_declares_limit_and_offset(self) -> None:
@@ -149,6 +150,26 @@ class TestDocument:
         schema = body["content"]["application/json"]["schema"]
         assert schema["required"] == ["name"]
         assert schema["properties"]["allowed_tools"]["type"] == "array"
+
+        workflow_body = document["paths"]["/v1/workflows"]["post"]["requestBody"]
+        workflow_schema = workflow_body["content"]["application/json"]["schema"]
+        assert workflow_schema["required"] == [
+            "workflow_id",
+            "agent_id",
+            "session_id",
+            "steps",
+        ]
+        assert workflow_schema["properties"]["deadline_s"] == {
+            "type": "number",
+            "description": "workflow-wide deadline in seconds",
+        }
+        workflow_responses = document["paths"]["/v1/workflows"]["post"]["responses"]
+        assert "201" in workflow_responses
+        assert "200" not in workflow_responses
+        assert (
+            "202"
+            in document["paths"]["/v1/workflows/{workflow_id}/cancel"]["post"]["responses"]
+        )
 
     def test_prometheus_route_declares_text(self, document: dict[str, Any]) -> None:
         responses = document["paths"]["/v1/metrics/prometheus"]["get"]["responses"]["200"]

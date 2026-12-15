@@ -21,9 +21,12 @@ from agent_core.providers.base import (
     ModelProvider,
     ModelRequest,
     ModelRequirements,
+    ModelResponse,
     ModelSpec,
+    ModelUsage,
 )
 from agent_core.providers.config import ProviderConfig, RetryPolicy
+from agent_core.providers.intelligence import BudgetLedger, BudgetLimits
 from agent_core.providers.mock import MockProvider, MockScriptEntry
 from agent_core.providers.registry import ProviderRegistry
 from agent_core.providers.router import FallbackPolicy, ModelRouter
@@ -539,6 +542,83 @@ class TestStreaming:
         assert meta.decision.provider == "mock"
         assert meta.attempts == 1
 
+    def test_stream_settles_estimated_usage_in_the_budget_ledger(self) -> None:
+        provider = MockProvider()
+        registry = _registry(("mock", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=10))
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            budget_ledger=ledger,
+            sleep=_no_sleep,
+        )
+
+        chunks_iter, _meta = router.stream(_request(provider=None, model=None))
+        assert ledger.snapshot().reserved_tokens == 0
+        chunks = list(chunks_iter)
+        assert chunks[-1].response is not None
+        snapshot = ledger.snapshot()
+        assert snapshot.reserved_tokens == 0
+        assert snapshot.used_tokens > 0
+        record = ledger.usage_records()[-1]
+        assert record.cost_status == "estimated"
+        assert record.actual_cost_usd is None
+        assert record.estimated_cost_usd is not None
+        assert record.pricing_version == "model_spec"
+
+    def test_generate_estimates_tokens_when_provider_omits_usage(self) -> None:
+        class NoUsageProvider(MockProvider):
+            def generate(self, request):  # type: ignore[override]
+                return ModelResponse(
+                    request_id=request.request_id,
+                    provider=self.name,
+                    model=request.model or "mock-fast",
+                    content="some generated content",
+                    usage=ModelUsage(),
+                )
+
+        provider = NoUsageProvider()
+        registry = _registry(("mock", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=10))
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            budget_ledger=ledger,
+            sleep=_no_sleep,
+        )
+
+        result = router.generate(_request(provider=None, model=None))
+        record = ledger.usage_records()[-1]
+        assert result.response.usage.input_tokens > 0
+        assert result.response.usage.output_tokens > 0
+        assert record.total_tokens > 0
+        assert record.cost_status == "estimated"
+        assert record.actual_cost_usd is None
+        assert record.estimated_cost_usd is not None
+
+    def test_closing_partial_stream_retains_uncertain_reservation(self) -> None:
+        provider = MockProvider()
+        registry = _registry(("mock", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=10))
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            budget_ledger=ledger,
+            sleep=_no_sleep,
+        )
+
+        chunks_iter, _meta = router.stream(_request(provider=None, model=None))
+        iterator = iter(chunks_iter)
+        first = next(iterator)
+        assert first.delta
+        iterator.close()
+        snapshot = ledger.snapshot()
+        assert snapshot.uncertain_requests == 1
+        assert snapshot.reserved_tokens > 0
+
     def test_stream_requires_streaming_capability(self) -> None:
         provider = MockProvider()
         registry = _registry(("mock", provider, None))
@@ -565,8 +645,13 @@ class TestStreaming:
 
         provider = BrokenStream()
         registry = _registry(("mock", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=10))
         router = ModelRouter(
-            registry, default_provider="mock", default_model="mock-fast", sleep=_no_sleep
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            budget_ledger=ledger,
+            sleep=_no_sleep,
         )
         chunks_iter, _meta = router.stream(_request(provider=None, model=None))
         seen: list[str] = []
@@ -576,3 +661,8 @@ class TestStreaming:
                     seen.append(chunk.delta)
         assert "".join(seen) == "partial"
         assert info.value.details["partial_output"] is True
+        uncertain = ledger.snapshot()
+        assert uncertain.uncertain_requests == 1
+        assert uncertain.reserved_tokens > 0
+        ledger.release("req_route")
+        assert ledger.snapshot().reserved_tokens == 0
