@@ -1,0 +1,15 @@
+# Architecture gaps
+
+See [inventory](COMPLETE_CAPABILITY_INVENTORY.md) for classified capabilities and evidence. The source-backed prior [gap analysis](INTEGRATION_GAP_ANALYSIS.md) remains valid at the pinned snapshots; E is an ancestor of F, not an additional independent foundation. Main is README-only. Critical gaps before autonomous multi-tenant operation:
+
+1. **Foundation integration:** F `agent_core` does not exist on S; F and R both define incompatible `agent_core` imports, and F/S have overlapping governance, routing, persistence and traces. Tests of separate branches do not prove integration. Adding a second authority or copying whole trees could bypass current grants and approvals.
+2. **Identity/delegation:** F API is a trusted-operator surface using configurable bearer and operator keys, not per-user tenant identity. R messages accept caller-supplied sender; S stores accept host-supplied owner. No verified end-to-end identity, delegated authority, project/agent/session isolation or authenticated bus spans these branches.
+3. **Execution and recovery:** F sequential task plans differ from S workflow DAGs and R in-memory plan execution. Separate coordinators, checkpoint formats and timeout policies conflict. Unknown external outcomes require reconciliation; cooperative cancellation cannot terminate hostile or stalled threads. No distributed scheduler or cross-store transaction exists.
+4. **Security/runtime:** F extension admission and S local runtime are not sandboxes. Preserve F's current agent grant, tool-enabled/risk and argument-bound one-use approvals, validate input/output, avoid arbitrary generated code, and treat model/document output as untrusted. Tenant IAM, isolation, secure secret handling and durable audit need review.
+5. **Storage:** F SQLite and S stores and R JSON differ in scopes, ownership, retention, versions and IDs. Actual data inventory, no-loss mapping, backups, rollback, migration/idempotency and failure injection remain unverified.
+6. **Providers:** F runtime is source-wired to F router; S router is not. Provider contracts, capabilities, stream, tools, retries and budgets differ. No real connectivity verified this cycle; no live research connector.
+7. **Observability:** F events/traces and S scoped wrappers are separate. Trace roots, task/run correlation and access/retention are not unified; neither constitutes a complete tamper-proof audit.
+8. **Memory retrieval correctness:** S direct vector norms overflow/underflow on valid finite magnitudes, causing incorrect similarity/ranking; fixed and regression-tested within S in this cycle, without implying F integration. Retrieval is still a full scan and owner-based isolation relies on host authentication.
+9. **Packaging/support:** F/R use >=3.11; S tests 3.10–3.13. F setuptools currently discovers `agent_core*` only. Case-sensitive doc collisions and module-vs-package conflicts require explicit migration. F history/test results must remain intact.
+
+Performance, quotas, epistemic uncertainty, durability and safety need measured evidence, threat modeling and staged tests, not superficial autonomy or a production-readiness label.

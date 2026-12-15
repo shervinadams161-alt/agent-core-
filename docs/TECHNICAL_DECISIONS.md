@@ -1,0 +1,9 @@
+# Technical decisions and status
+
+- **TD-01 IMPLEMENTED (audit):** F `ceddf1a…` is the selected architectural foundation; E is its ancestor, R and S independent. Keep F task, agent, security, provider and lifecycle authority. Current S lacks F; no cross-branch integration has occurred.
+- **TD-02 PLANNED:** Reconcile rather than copy R `agent_core` over F. Extract compatible goal/graph algorithms behind typed contracts only after preserving F tests and defining security context. Avoid duplicate orchestration or permission authorities.
+- **TD-03 PLANNED:** Define a non-forgeable host identity context and permissions before connecting S memory/tools/knowledge/workflows; host-supplied owner strings and F's shared bearer are not tenant IAM.
+- **TD-04 PLANNED:** Define exact ownership of workflow/task checkpoints, retries and external effects; uncertain work blocks for reconciliation. Separate stores cannot share an assumed atomic transaction.
+- **TD-05 PLANNED:** Unify model routing, budget and event/trace semantics only through F provider runtime and lifecycle; avoid duplicate charges/approvals and do not trust model proposals as execution authority.
+- **TD-06 IMPLEMENTED / TESTED IN S:** S memory cosine scales finite provider vectors before norms and dot products to avoid overflow and underflow. The existing non-negative clamp and public APIs remain unchanged. Deterministic unit and host-composed workflow tests cover large, small and subnormal values, zero/opposing vectors and owner-scoped retrieval; no schema, data or dependencies changed. The host must still authenticate owner identities. This is an S reliability fix, not F integration.
+- **TD-07 DEFERRED:** Live providers/web, hostile-agent sandbox, durable distributed execution and production claims until external integrations, identity, storage and security reviews exist.
