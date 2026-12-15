@@ -527,14 +527,10 @@ class ModelRouter:
                     fallback_capabilities=model_caps,
                 )
                 estimated_cost = (
-                    calculated_estimate
-                    if calculated_estimate is not None
-                    else supplied_estimate
+                    calculated_estimate if calculated_estimate is not None else supplied_estimate
                 )
                 pricing_version = (
-                    pricing_version
-                    or response.usage.pricing_version
-                    or est_pricing_ver
+                    pricing_version or response.usage.pricing_version or est_pricing_ver
                 )
                 cost_status = (
                     "actual_reported"
@@ -771,14 +767,10 @@ class ModelRouter:
                     fallback_capabilities=model_caps,
                 )
                 estimated_cost = (
-                    calculated_estimate
-                    if calculated_estimate is not None
-                    else reported_estimate
+                    calculated_estimate if calculated_estimate is not None else reported_estimate
                 )
                 pricing_version = (
-                    pricing_version
-                    or final.usage.pricing_version
-                    or reserved_pricing_version
+                    pricing_version or final.usage.pricing_version or reserved_pricing_version
                 )
                 cost_status = (
                     "actual_reported"

@@ -411,11 +411,16 @@ def build_container(
             memories,
             embedding_provider=emb_provider,
             semantic_weight=settings.hybrid_memory_semantic_weight,
+            use_embeddings=settings.embedding_provider != "none",
         )
         if settings.hybrid_memory_enabled
         else None
     )
-    memory_consolidator = MemoryConsolidator(memories, embedding_provider=emb_provider)
+    memory_consolidator = MemoryConsolidator(
+        memories,
+        embedding_provider=emb_provider,
+        use_embeddings=settings.embedding_provider != "none",
+    )
     model_router = router or default_model_router(
         settings,
         providers,
@@ -487,6 +492,11 @@ def build_container(
         # running task is not necessarily an orphan.
         recover_on_start=False,
     )
+    goal_manager = GoalManager()
+    planning_engine = PlanningEngine(ReasoningConfig())
+    plan_orchestrator = ThreadPoolPlanOrchestrator()
+    capability_registry = CapabilityRegistry()
+    agent_bus = AgentMessageBus(events=events)
     return Container(
         settings=settings,
         db=db,
@@ -538,18 +548,18 @@ def build_container(
             registry=tool_registry,
             worker=worker,
         ),
-        goal_manager=(goal_manager := GoalManager()),
-        planning_engine=(planning_engine := PlanningEngine(ReasoningConfig())),
-        plan_orchestrator=(plan_orch := ThreadPoolPlanOrchestrator()),
-        goal_runner=GoalRunner(goal_manager, plan_orch, planning_engine=planning_engine),
+        goal_manager=goal_manager,
+        planning_engine=planning_engine,
+        plan_orchestrator=plan_orchestrator,
+        goal_runner=GoalRunner(goal_manager, plan_orchestrator, planning_engine=planning_engine),
         reasoning_bridge=ReasoningOrchestrationBridge(
             tasks, events=events, tool_registry=tool_registry, agent_service=agents
         ),
         hybrid_memory=hybrid_memory,
         memory_consolidator=memory_consolidator,
-        capability_registry=(cap_reg := CapabilityRegistry()),
-        agent_bus=(agent_bus := AgentMessageBus(events=events)),
-        supervisor=SupervisorAgent("supervisor", cap_reg, agent_bus, events=events),
+        capability_registry=capability_registry,
+        agent_bus=agent_bus,
+        supervisor=SupervisorAgent("supervisor", capability_registry, agent_bus, events=events),
         workflow_store=workflow_store,
         workflow_engine=WorkflowEngine(store=workflow_store, idempotency_store=tool_idempotency),
         circuit_breaker=circuit_breaker,

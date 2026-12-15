@@ -276,6 +276,6 @@ rely on environment-based configuration for credentials.
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `AGENT_CORE_TOKEN_SIGNING_SECRET` | unset | Dedicated HMAC-SHA256 signing secret for scoped agent tokens (separate from `AGENT_CORE_API_TOKEN`). |
-| `AGENT_CORE_EMBEDDING_PROVIDER` | `deterministic_hash` | Pluggable embedding provider (`deterministic_hash` or `none`). |
-| `AGENT_CORE_HYBRID_MEMORY_ENABLED` | `true` | Enable hybrid BM25 + embedding retrieval in model context building. |
-| `AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT` | `0.35` | Weight `[0.0, 1.0]` for semantic similarity in hybrid scoring. |
+| `AGENT_CORE_EMBEDDING_PROVIDER` | `deterministic_hash` | `deterministic_hash` uses a local unigram/character-trigram feature hash; `none` disables embedding retrieval and embedding-based duplicate consolidation while retaining BM25. No network provider is implemented. |
+| `AGENT_CORE_HYBRID_MEMORY_ENABLED` | `true` | Enable hybrid BM25 + embedding retrieval in model context building. With provider `none`, retrieval is BM25-only. |
+| `AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT` | `0.35` | Finite weight in `[0.0, 1.0]` for embedding similarity in hybrid scoring. |

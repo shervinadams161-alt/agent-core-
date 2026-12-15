@@ -66,6 +66,18 @@ class TestSettingsModelConfiguration:
         assert settings.context_max_tokens == 16000
         assert settings.context_truncation == "error"
 
+    def test_memory_embedding_configuration_values(self) -> None:
+        Settings(embedding_provider="deterministic_hash").validate()
+        Settings(embedding_provider="none").validate()
+        for provider in ("neural", "unknown", ""):
+            with pytest.raises(ConfigError, match="AGENT_CORE_EMBEDDING_PROVIDER"):
+                Settings(embedding_provider=provider).validate()
+
+    @pytest.mark.parametrize("weight", [float("nan"), float("inf"), -0.1, 1.1, True])
+    def test_hybrid_memory_semantic_weight_must_be_finite_and_bounded(self, weight: float) -> None:
+        with pytest.raises(ConfigError, match="AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT"):
+            Settings(hybrid_memory_semantic_weight=weight).validate()
+
     def test_public_dict_contains_no_secrets(self, tmp_path: Path) -> None:
         settings = Settings(
             db_path=str(tmp_path / "db.sqlite"),

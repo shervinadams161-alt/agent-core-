@@ -66,8 +66,7 @@ class _AgentConfigProto(Protocol):
 class _RunnableAgent(Protocol):
     config: _AgentConfigProto
 
-    def run(self, prompt: str, *, timeout: float) -> str:
-        ...
+    def run(self, prompt: str, *, timeout: float) -> str: ...
 
 
 class GoalRunner:
@@ -96,7 +95,11 @@ class GoalRunner:
             raise ValidationError("config must be a ReasoningConfig")
         self.goals = goals
         self.orchestrator = orchestrator
-        self.planning_engine = planning_engine if planning_engine is not None else PlanningEngine(self.config, clock=clock)
+        self.planning_engine = (
+            planning_engine
+            if planning_engine is not None
+            else PlanningEngine(self.config, clock=clock)
+        )
         if not isinstance(self.planning_engine, PlanningEngine):
             raise ValidationError("planning_engine must be a PlanningEngine")
         self.evaluator = evaluator if evaluator is not None else SelfEvaluator()
@@ -145,8 +148,7 @@ class GoalRunner:
         if goal.status != GoalStatus.ACTIVE:
             return self._empty_result(goal, error=goal.error)
         unfinished_children = [
-            child for child in self.goals.children(goal_id)
-            if child.status != GoalStatus.COMPLETED
+            child for child in self.goals.children(goal_id) if child.status != GoalStatus.COMPLETED
         ]
         if unfinished_children:
             raise ValidationError("child goals must complete before running their parent goal")
@@ -202,22 +204,61 @@ class GoalRunner:
                 self.goals.expire_due(now=self._now())
                 latest_goal = self.goals.get(goal_id)
                 if latest_goal.status == GoalStatus.CANCELLED:
-                    return self._result(goal_id, GoalStatus.CANCELLED, plans, task_outcomes, task_history,
-                                        evaluations, decisions, revisions, evaluation_rounds, latest_goal.error or execution.error)
+                    return self._result(
+                        goal_id,
+                        GoalStatus.CANCELLED,
+                        plans,
+                        task_outcomes,
+                        task_history,
+                        evaluations,
+                        decisions,
+                        revisions,
+                        evaluation_rounds,
+                        latest_goal.error or execution.error,
+                    )
                 if latest_goal.status == GoalStatus.EXPIRED:
-                    return self._result(goal_id, GoalStatus.EXPIRED, plans, task_outcomes, task_history,
-                                        evaluations, decisions, revisions, evaluation_rounds, latest_goal.error)
+                    return self._result(
+                        goal_id,
+                        GoalStatus.EXPIRED,
+                        plans,
+                        task_outcomes,
+                        task_history,
+                        evaluations,
+                        decisions,
+                        revisions,
+                        evaluation_rounds,
+                        latest_goal.error,
+                    )
                 if execution.status == ExecutionStatus.CANCELLED:
                     if latest_goal.status == GoalStatus.ACTIVE:
                         self.goals.cancel(goal_id)
                         latest_goal = self.goals.get(goal_id)
-                    return self._result(goal_id, latest_goal.status, plans, task_outcomes, task_history,
-                                        evaluations, decisions, revisions, evaluation_rounds, latest_goal.error or execution.error)
+                    return self._result(
+                        goal_id,
+                        latest_goal.status,
+                        plans,
+                        task_outcomes,
+                        task_history,
+                        evaluations,
+                        decisions,
+                        revisions,
+                        evaluation_rounds,
+                        latest_goal.error or execution.error,
+                    )
 
                 if execution.status != ExecutionStatus.SUCCEEDED:
                     if revisions >= self.config.max_plan_revisions:
-                        return self._fail(goal_id, execution.error or execution.status.value, plans, task_outcomes,
-                                          task_history, evaluations, decisions, revisions, evaluation_rounds)
+                        return self._fail(
+                            goal_id,
+                            execution.error or execution.status.value,
+                            plans,
+                            task_outcomes,
+                            task_history,
+                            evaluations,
+                            decisions,
+                            revisions,
+                            evaluation_rounds,
+                        )
                     evidence = evidence_provider(execution) if evidence_provider is not None else ()
                     active_context = self._context_for(goal, context)
                     try:
@@ -231,8 +272,17 @@ class GoalRunner:
                             additional_evidence=evidence,
                         )
                     except PlanningError as exc:
-                        return self._fail(goal_id, str(exc), plans, task_outcomes, task_history,
-                                          evaluations, decisions, revisions, evaluation_rounds)
+                        return self._fail(
+                            goal_id,
+                            str(exc),
+                            plans,
+                            task_outcomes,
+                            task_history,
+                            evaluations,
+                            decisions,
+                            revisions,
+                            evaluation_rounds,
+                        )
                     revisions += 1
                     continue
 
@@ -240,12 +290,29 @@ class GoalRunner:
                 try:
                     evaluation = self.evaluator.evaluate(output, goal.criteria)
                 except Exception as exc:
-                    return self._fail(goal_id, f"evaluation failed: {type(exc).__name__}", plans,
-                                      task_outcomes, task_history, evaluations, decisions, revisions,
-                                      evaluation_rounds)
+                    return self._fail(
+                        goal_id,
+                        f"evaluation failed: {type(exc).__name__}",
+                        plans,
+                        task_outcomes,
+                        task_history,
+                        evaluations,
+                        decisions,
+                        revisions,
+                        evaluation_rounds,
+                    )
                 if not isinstance(evaluation, EvaluationResult):
-                    return self._fail(goal_id, "evaluator returned an invalid result", plans, task_outcomes,
-                                      task_history, evaluations, decisions, revisions, evaluation_rounds)
+                    return self._fail(
+                        goal_id,
+                        "evaluator returned an invalid result",
+                        plans,
+                        task_outcomes,
+                        task_history,
+                        evaluations,
+                        decisions,
+                        revisions,
+                        evaluation_rounds,
+                    )
                 evaluations.append(evaluation)
                 can_continue = (
                     evaluation.additional_work_justified
@@ -255,12 +322,18 @@ class GoalRunner:
                 eval_decision = self.decisions.record(
                     goal_id=goal_id,
                     decision_type="self_evaluation",
-                    chosen_option="complete" if evaluation.passed else ("request_additional_work" if can_continue else "stop"),
+                    chosen_option="complete"
+                    if evaluation.passed
+                    else ("request_additional_work" if can_continue else "stop"),
                     rationale=(
                         "All explicit acceptance criteria passed."
                         if evaluation.passed
-                        else ("At least one explicit criterion is incomplete; a bounded follow-up is justified."
-                              if can_continue else "Evaluation failed and no configured follow-up remains.")
+                        else (
+                            "At least one explicit criterion is incomplete; "
+                            "a bounded follow-up is justified."
+                            if can_continue
+                            else "Evaluation failed and no configured follow-up remains."
+                        )
                     ),
                     confidence=evaluation.confidence,
                     constraints={
@@ -276,22 +349,63 @@ class GoalRunner:
                     self.goals.expire_due(now=self._now())
                     latest_goal = self.goals.get(goal_id)
                     if latest_goal.status != GoalStatus.ACTIVE:
-                        return self._result(goal_id, latest_goal.status, plans, task_outcomes, task_history,
-                                            evaluations, decisions, revisions, evaluation_rounds, latest_goal.error)
+                        return self._result(
+                            goal_id,
+                            latest_goal.status,
+                            plans,
+                            task_outcomes,
+                            task_history,
+                            evaluations,
+                            decisions,
+                            revisions,
+                            evaluation_rounds,
+                            latest_goal.error,
+                        )
                     try:
-                        completed_goal = self.goals.complete(goal_id, result=output, evaluation=evaluation)
+                        completed_goal = self.goals.complete(
+                            goal_id, result=output, evaluation=evaluation
+                        )
                     except ValidationError:
                         latest_goal = self.goals.get(goal_id)
                         if latest_goal.status != GoalStatus.ACTIVE:
-                            return self._result(goal_id, latest_goal.status, plans, task_outcomes, task_history,
-                                                evaluations, decisions, revisions, evaluation_rounds, latest_goal.error)
+                            return self._result(
+                                goal_id,
+                                latest_goal.status,
+                                plans,
+                                task_outcomes,
+                                task_history,
+                                evaluations,
+                                decisions,
+                                revisions,
+                                evaluation_rounds,
+                                latest_goal.error,
+                            )
                         raise
-                    return self._result(goal_id, completed_goal.status, plans, task_outcomes, task_history,
-                                        evaluations, decisions, revisions, evaluation_rounds, completed_goal.error)
+                    return self._result(
+                        goal_id,
+                        completed_goal.status,
+                        plans,
+                        task_outcomes,
+                        task_history,
+                        evaluations,
+                        decisions,
+                        revisions,
+                        evaluation_rounds,
+                        completed_goal.error,
+                    )
                 if not can_continue:
                     reason = "evaluation incomplete: " + ", ".join(evaluation.missing[:10])
-                    return self._fail(goal_id, reason, plans, task_outcomes, task_history, evaluations,
-                                      decisions, revisions, evaluation_rounds)
+                    return self._fail(
+                        goal_id,
+                        reason,
+                        plans,
+                        task_outcomes,
+                        task_history,
+                        evaluations,
+                        decisions,
+                        revisions,
+                        evaluation_rounds,
+                    )
 
                 evidence = evidence_provider(execution) if evidence_provider is not None else ()
                 active_context = self._context_for(goal, context)
@@ -307,13 +421,31 @@ class GoalRunner:
                         additional_evidence=evidence,
                     )
                 except PlanningError as exc:
-                    return self._fail(goal_id, str(exc), plans, task_outcomes, task_history,
-                                      evaluations, decisions, revisions, evaluation_rounds)
+                    return self._fail(
+                        goal_id,
+                        str(exc),
+                        plans,
+                        task_outcomes,
+                        task_history,
+                        evaluations,
+                        decisions,
+                        revisions,
+                        evaluation_rounds,
+                    )
                 revisions += 1
                 evaluation_rounds += 1
         except PlanningError as exc:
-            return self._fail(goal_id, str(exc), plans, task_outcomes, task_history,
-                              evaluations, decisions, revisions, evaluation_rounds)
+            return self._fail(
+                goal_id,
+                str(exc),
+                plans,
+                task_outcomes,
+                task_history,
+                evaluations,
+                decisions,
+                revisions,
+                evaluation_rounds,
+            )
 
     def _agent_handler(self, task: TaskSpec, context: TaskContext) -> str:
         assert self.agent is not None
@@ -324,7 +456,9 @@ class GoalRunner:
         prompt = "\n".join(pieces)
         if len(prompt) > 100_000:
             prompt = prompt[:99_980] + "...[truncated]"
-        return self.agent.run(prompt, timeout=min(context.timeout, self.agent.config.default_timeout))
+        return self.agent.run(
+            prompt, timeout=min(context.timeout, self.agent.config.default_timeout)
+        )
 
     def _context_for(
         self,
@@ -332,10 +466,7 @@ class GoalRunner:
         source: PlanningContext | Callable[[], PlanningContext] | None,
     ) -> PlanningContext:
         current: PlanningContext | None
-        if callable(source):
-            current = source()
-        else:
-            current = source
+        current = source() if callable(source) else source
         if current is None:
             max_parallel = min(self.config.max_parallel_tasks, self.orchestrator.config.max_workers)
             return PlanningContext(
@@ -346,8 +477,14 @@ class GoalRunner:
             )
         if not isinstance(current, PlanningContext):
             raise ValidationError("context must be PlanningContext or a context provider")
-        max_parallel = min(current.max_parallel_tasks, self.config.max_parallel_tasks, self.orchestrator.config.max_workers)
-        deadline_values = [value for value in (goal.deadline_at, current.deadline_at) if value is not None]
+        max_parallel = min(
+            current.max_parallel_tasks,
+            self.config.max_parallel_tasks,
+            self.orchestrator.config.max_workers,
+        )
+        deadline_values = [
+            value for value in (goal.deadline_at, current.deadline_at) if value is not None
+        ]
         return replace(
             current,
             max_parallel_tasks=max_parallel,
@@ -386,8 +523,18 @@ class GoalRunner:
         goal = self.goals.get(goal_id)
         if goal.status == GoalStatus.ACTIVE:
             goal = self.goals.fail(goal_id, SecretRedactor.redact(error))
-        return self._result(goal_id, goal.status, plans, outcomes, history, evaluations, decisions,
-                            revisions, evaluation_rounds, goal.error)
+        return self._result(
+            goal_id,
+            goal.status,
+            plans,
+            outcomes,
+            history,
+            evaluations,
+            decisions,
+            revisions,
+            evaluation_rounds,
+            goal.error,
+        )
 
     def _empty_result(self, goal: Goal, *, error: str | None = None) -> GoalRunResult:
         return self._result(goal.id, goal.status, (), {}, (), (), (), 0, 0, error)
@@ -410,7 +557,11 @@ class GoalRunner:
             status=status,
             output=self._aggregate_output(
                 {task.id: task for plan in plans for task in plan.tasks},
-                {key: outcome.result for key, outcome in outcomes.items() if outcome.result is not None},
+                {
+                    key: outcome.result
+                    for key, outcome in outcomes.items()
+                    if outcome.result is not None
+                },
             ),
             plan_history=tuple(plans),
             task_outcomes=outcomes,

@@ -39,16 +39,22 @@ class ReasoningConfig:
         )
         for name, value, maximum in limits:
             minimum = 0 if name in ("max_plan_revisions", "max_evaluation_rounds") else 1
-            if isinstance(value, bool) or not isinstance(value, int) or not (minimum <= value <= maximum):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not (minimum <= value <= maximum)
+            ):
                 raise ConfigurationError(f"{name} must be an integer in [{minimum}, {maximum}]")
         if self.task_timeout is not None:
             try:
-                object.__setattr__(self, "task_timeout", validate_timeout(self.task_timeout, field="task_timeout"))
+                object.__setattr__(
+                    self, "task_timeout", validate_timeout(self.task_timeout, field="task_timeout")
+                )
             except Exception as exc:
                 raise ConfigurationError(str(exc)) from exc
 
     @classmethod
-    def from_env(cls, prefix: str = "AGENT_CORE_REASONING_") -> "ReasoningConfig":
+    def from_env(cls, prefix: str = "AGENT_CORE_REASONING_") -> ReasoningConfig:
         """Read only documented environment keys; malformed values fail closed."""
 
         def integer(name: str, default: int) -> int:
@@ -61,7 +67,7 @@ class ReasoningConfig:
                 raise ConfigurationError(f"{prefix}{name} must be an integer") from exc
 
         raw_timeout = os.environ.get(prefix + "TASK_TIMEOUT")
-        if raw_timeout in (None, ""):
+        if raw_timeout is None or raw_timeout == "":
             timeout = None
         else:
             try:

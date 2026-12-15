@@ -1,4 +1,5 @@
-"""Provider intelligence: circuit breaker, pricing catalog, usage/budget ledger, and performance tracking."""
+"""Provider intelligence: circuit breaker, pricing catalog, usage/budget ledger,
+and performance tracking."""
 
 from __future__ import annotations
 
@@ -349,9 +350,7 @@ class BudgetLedger:
                     )
                     != estimated_cost
                 ):
-                    raise ValueError(
-                        "reservation_id was reused with different budget values"
-                    )
+                    raise ValueError("reservation_id was reused with different budget values")
                 return
             totals = connection.execute(
                 """
@@ -439,9 +438,7 @@ class BudgetLedger:
                 estimated_cost = reserved_estimate
             accounted_cost = actual_cost if actual_cost is not None else estimated_cost
             self._reserved_tokens = sum(tokens for tokens, _ in self._reservations.values())
-            self._reserved_cost = sum(
-                cost or 0.0 for _, cost in self._reservations.values()
-            )
+            self._reserved_cost = sum(cost or 0.0 for _, cost in self._reservations.values())
             self._used_tokens += actual_tokens
             if actual_cost is not None:
                 self._used_actual_cost += actual_cost
@@ -537,9 +534,7 @@ class BudgetLedger:
             self._reservations.pop(reservation_id, None)
             self._uncertain_ids.discard(reservation_id)
             self._reserved_tokens = sum(tokens for tokens, _ in self._reservations.values())
-            self._reserved_cost = sum(
-                cost or 0.0 for _, cost in self._reservations.values()
-            )
+            self._reserved_cost = sum(cost or 0.0 for _, cost in self._reservations.values())
 
     def usage_records(self) -> tuple[UsageRecord, ...]:
         if self._database is not None:
@@ -639,9 +634,7 @@ class BudgetLedger:
             reserved_tokens=reserved_tokens,
             used_cost_usd=round(used_cost, 6),
             reserved_cost_usd=round(reserved_cost, 6),
-            remaining_tokens=max(
-                0, self._limits.max_tokens - used_tokens - reserved_tokens
-            ),
+            remaining_tokens=max(0, self._limits.max_tokens - used_tokens - reserved_tokens),
             remaining_cost_usd=round(
                 max(0.0, self._limits.max_cost_usd - used_cost - reserved_cost), 6
             ),

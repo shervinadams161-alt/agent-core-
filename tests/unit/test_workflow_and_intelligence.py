@@ -1,4 +1,5 @@
-"""Tests for WorkflowEngine, Provider Intelligence, Tool Governance upgrades, TokenAuthority, and SystemEvaluator."""
+"""Tests for workflow, provider intelligence, and tool governance upgrades,
+TokenAuthority, and SystemEvaluator."""
 
 from __future__ import annotations
 
@@ -84,11 +85,34 @@ def test_workflow_parallel_idempotency_checkpoint_and_rollback() -> None:
     assert rolled_back == ["b", "a"]
 
     # Idempotency hit when re-running step_a with same key
-    spec2 = WorkflowSpec(workflow_id="wf_idem", steps=(WorkflowStep(step_id="a", action=step_a, idempotency_key="k_a"),))
+    spec2 = WorkflowSpec(
+        workflow_id="wf_idem",
+        steps=(WorkflowStep(step_id="a", action=step_a, idempotency_key="k_a"),),
+    )
     res2 = engine.run(spec2)
     assert res2.status == WorkflowStatus.SUCCEEDED
     assert res2.step_records["a"].status == "idempotent_hit"
     assert calls["a"] == 1
+
+
+@pytest.mark.parametrize("seconds", [0.0, -1.0, float("inf"), float("nan")])
+def test_workflow_rejects_non_positive_or_non_finite_timeouts(seconds: float) -> None:
+    with pytest.raises(ValidationError, match="deadline_s"):
+        WorkflowSpec(workflow_id="wf-invalid-deadline", deadline_s=seconds)
+
+    with pytest.raises(ValidationError, match="timeout_s"):
+        WorkflowSpec(
+            workflow_id="wf-invalid-step-timeout",
+            steps=(WorkflowStep(step_id="step", action=lambda _outputs: None, timeout_s=seconds),),
+        )
+
+
+def test_workflow_rejects_negative_retry_count() -> None:
+    with pytest.raises(ValidationError, match="max_retries"):
+        WorkflowSpec(
+            workflow_id="wf-invalid-retries",
+            steps=(WorkflowStep(step_id="step", action=lambda _outputs: None, max_retries=-1),),
+        )
 
 
 def test_step_typeerror_is_not_retried_with_a_second_context_call() -> None:
@@ -119,9 +143,7 @@ def test_global_deadline_is_exposed_to_steps_and_stops_dependants() -> None:
     later_steps: list[str] = []
 
     def blocking_action(_outputs, context: WorkflowStepContext) -> str:
-        captured_deadlines.append(
-            (context.deadline_monotonic, context.workflow_deadline_monotonic)
-        )
+        captured_deadlines.append((context.deadline_monotonic, context.workflow_deadline_monotonic))
         started.set()
         release.wait(timeout=1.0)
         finished.set()

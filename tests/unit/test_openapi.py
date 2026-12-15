@@ -166,10 +166,7 @@ class TestDocument:
         workflow_responses = document["paths"]["/v1/workflows"]["post"]["responses"]
         assert "201" in workflow_responses
         assert "200" not in workflow_responses
-        assert (
-            "202"
-            in document["paths"]["/v1/workflows/{workflow_id}/cancel"]["post"]["responses"]
-        )
+        assert "202" in document["paths"]["/v1/workflows/{workflow_id}/cancel"]["post"]["responses"]
 
     def test_prometheus_route_declares_text(self, document: dict[str, Any]) -> None:
         responses = document["paths"]["/v1/metrics/prometheus"]["get"]["responses"]["200"]

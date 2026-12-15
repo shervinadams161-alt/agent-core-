@@ -60,19 +60,25 @@ def test_goal_runner_executes_and_replans_on_failure() -> None:
     goal = gm.create("Run analysis", criteria=EvaluationCriteria(required_terms=("verified",)))
     orch = ThreadPoolPlanOrchestrator()
     try:
-        runner = GoalRunner(gm, orch, planning_engine=PlanningEngine(ReasoningConfig(max_plan_revisions=2)))
+        runner = GoalRunner(
+            gm, orch, planning_engine=PlanningEngine(ReasoningConfig(max_plan_revisions=2))
+        )
         strat = ScriptedPlanningStrategy(
             {
-                0: [PlanProposal(
-                    strategy_id="primary",
-                    tasks=(TaskSpec(id="step1", description="First attempt"),),
-                    rationale="Primary strategy",
-                )],
-                1: [PlanProposal(
-                    strategy_id="fallback",
-                    tasks=(TaskSpec(id="step2", description="Recovery attempt"),),
-                    rationale="Fallback strategy",
-                )],
+                0: [
+                    PlanProposal(
+                        strategy_id="primary",
+                        tasks=(TaskSpec(id="step1", description="First attempt"),),
+                        rationale="Primary strategy",
+                    )
+                ],
+                1: [
+                    PlanProposal(
+                        strategy_id="fallback",
+                        tasks=(TaskSpec(id="step2", description="Recovery attempt"),),
+                        rationale="Fallback strategy",
+                    )
+                ],
             }
         )
 
@@ -86,13 +92,14 @@ def test_goal_runner_executes_and_replans_on_failure() -> None:
             strategy=strat,
             handler=handler,
             context=PlanningContext(),
-            evidence_provider=lambda er: ['retry_evidence'],
+            evidence_provider=lambda er: ["retry_evidence"],
         )
         assert res.status == GoalStatus.COMPLETED
         assert res.revisions >= 1
         assert "verified" in res.output
     finally:
         orch.close()
+
 
 def test_goal_runner_uses_configured_agent_as_default_handler() -> None:
     class AgentConfig:
@@ -141,7 +148,9 @@ def test_goal_runner_uses_configured_agent_as_default_handler() -> None:
 
 
 def test_reasoning_bridge_materializes_canonical_task(container: Container) -> None:
-    agent = container.agents.register(RegisterAgentRequest(name="reasoner", allowed_tools=("echo",)))
+    agent = container.agents.register(
+        RegisterAgentRequest(name="reasoner", allowed_tools=("echo",))
+    )
     session = container.sessions.create(agent_id=agent.id, title="reasoning-session")
     assert container.goal_manager is not None
     assert container.planning_engine is not None
@@ -150,7 +159,9 @@ def test_reasoning_bridge_materializes_canonical_task(container: Container) -> N
     goal = container.goal_manager.create("Materialize into TaskService")
 
     plan = container.planning_engine.plan(
-        goal, DeterministicPlanningStrategy(), PlanningContext(),
+        goal,
+        DeterministicPlanningStrategy(),
+        PlanningContext(),
     )
     task = container.reasoning_bridge.materialize_task(
         agent_id=agent.id,

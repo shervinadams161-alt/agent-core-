@@ -30,11 +30,12 @@ class DeterministicPlanningStrategy:
 
     def propose(self, request: PlanningRequest) -> tuple[PlanProposal, ...]:
         if request.previous_plan is None:
-            return (self._initial_proposal(request),) + self.alternatives
+            return (self._initial_proposal(request), *self.alternatives)
         if request.evaluation is not None and not request.evaluation.passed:
             return (self._evaluation_followup(request),)
         failures = [
-            outcome for outcome in request.failures
+            outcome
+            for outcome in request.failures
             if outcome.status in (TaskRunStatus.FAILED, TaskRunStatus.TIMED_OUT)
         ]
         if failures:
@@ -44,7 +45,9 @@ class DeterministicPlanningStrategy:
     def _initial_proposal(self, request: PlanningRequest) -> PlanProposal:
         parts = [
             item.strip()
-            for item in re.split(r"\n+|;\s*|\s+then\s+", request.goal.description, flags=re.IGNORECASE)
+            for item in re.split(
+                r"\n+|;\s*|\s+then\s+", request.goal.description, flags=re.IGNORECASE
+            )
             if item.strip()
         ]
         if not parts:
@@ -53,14 +56,16 @@ class DeterministicPlanningStrategy:
         previous: tuple[str, ...] = ()
         for index, part in enumerate(parts, start=1):
             task_id = f"step-{index}"
-            tasks.append(TaskSpec(
-                id=task_id,
-                description=part,
-                action="complete",
-                dependencies=previous,
-                priority=request.goal.priority,
-                strategy_id=self.strategy_id,
-            ))
+            tasks.append(
+                TaskSpec(
+                    id=task_id,
+                    description=part,
+                    action="complete",
+                    dependencies=previous,
+                    priority=request.goal.priority,
+                    strategy_id=self.strategy_id,
+                )
+            )
             previous = (task_id,)
         return PlanProposal(
             strategy_id=self.strategy_id,
@@ -88,12 +93,14 @@ class DeterministicPlanningStrategy:
                     f"The earlier approach failed ({failure_text})."
                 )
                 validate_input(description, field="recovery description", max_len=100_000)
-                recovered.append(replace(
-                    task,
-                    description=description,
-                    action="recover",
-                    strategy_id="fallback-recovery-v1",
-                ))
+                recovered.append(
+                    replace(
+                        task,
+                        description=description,
+                        action="recover",
+                        strategy_id="fallback-recovery-v1",
+                    )
+                )
             else:
                 # Pending/skipped nodes have not yet failed; preserve their
                 # original action and dependencies after failed prerequisites recover.
@@ -101,14 +108,19 @@ class DeterministicPlanningStrategy:
         return PlanProposal(
             strategy_id="fallback-recovery-v1",
             tasks=tuple(recovered),
-            rationale="Replace failed steps with an explicit recovery action and preserve unfinished dependants.",
+            rationale=(
+                "Replace failed steps with an explicit recovery action and "
+                "preserve unfinished dependants."
+            ),
         )
 
     @staticmethod
     def _evaluation_followup(request: PlanningRequest) -> PlanProposal:
         result = request.evaluation
         assert result is not None
-        missing = "; ".join(result.missing + tuple(f"forbidden: {item}" for item in result.forbidden_matches))
+        missing = "; ".join(
+            result.missing + tuple(f"forbidden: {item}" for item in result.forbidden_matches)
+        )
         task_id = f"evaluation-followup-{request.revision}"
         dependencies = tuple(request.completed_results)
         evidence = "; ".join(request.additional_evidence)
@@ -117,15 +129,19 @@ class DeterministicPlanningStrategy:
             description += f" Additional evidence: {evidence}."
         return PlanProposal(
             strategy_id="evaluation-followup-v1",
-            tasks=(TaskSpec(
-                id=task_id,
-                description=description,
-                action="improve",
-                dependencies=dependencies,
-                priority=request.goal.priority,
-                strategy_id="evaluation-followup-v1",
-            ),),
-            rationale="An explicit evaluation criterion was unmet; request one bounded follow-up task.",
+            tasks=(
+                TaskSpec(
+                    id=task_id,
+                    description=description,
+                    action="improve",
+                    dependencies=dependencies,
+                    priority=request.goal.priority,
+                    strategy_id="evaluation-followup-v1",
+                ),
+            ),
+            rationale=(
+                "An explicit evaluation criterion was unmet; request one bounded " "follow-up task."
+            ),
         )
 
 

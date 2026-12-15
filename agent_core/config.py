@@ -17,6 +17,7 @@ non-loopback address unless a token is configured.
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -109,7 +110,9 @@ class Settings:
                 default=True,
                 name="AGENT_CORE_HYBRID_MEMORY_ENABLED",
             ),
-            hybrid_memory_semantic_weight=_float("AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT", "0.35"),
+            hybrid_memory_semantic_weight=_float(
+                "AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT", "0.35"
+            ),
             log_level=source.get("AGENT_CORE_LOG_LEVEL", "INFO").upper(),
             max_body_bytes=_int("AGENT_CORE_MAX_BODY_BYTES", "262144"),
             approval_ttl_seconds=_int("AGENT_CORE_APPROVAL_TTL_SECONDS", "900"),
@@ -250,6 +253,22 @@ class Settings:
             )
         if not (1 <= self.memory_retrieval_limit <= 50):
             raise ConfigError("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT must be 1..50")
+        if self.embedding_provider not in {"deterministic_hash", "none"}:
+            raise ConfigError(
+                "AGENT_CORE_EMBEDDING_PROVIDER must be deterministic_hash or none",
+                details={"field": "AGENT_CORE_EMBEDDING_PROVIDER"},
+            )
+        semantic_weight = self.hybrid_memory_semantic_weight
+        if (
+            isinstance(semantic_weight, bool)
+            or not isinstance(semantic_weight, int | float)
+            or not 0 <= semantic_weight <= 1
+            or not math.isfinite(semantic_weight)
+        ):
+            raise ConfigError(
+                "AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT must be finite and in [0, 1]",
+                details={"field": "AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT"},
+            )
         if not (0 <= self.session_ttl_seconds <= 365 * 86400):
             raise ConfigError("AGENT_CORE_SESSION_TTL_SECONDS must be 0..31536000 (0 = no expiry)")
         from .errors import ValidationError

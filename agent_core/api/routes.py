@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import hmac
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from .. import __version__
 from ..clock import parse_iso
 from ..errors import (
     AuthenticationError,
+    ConfigurationError,
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
@@ -57,6 +58,15 @@ if TYPE_CHECKING:
     from ..bootstrap import Container
 
 PUBLIC_PATHS = frozenset({"/", "/v1/health", "/v1/version"})
+
+_ServiceT = TypeVar("_ServiceT")
+
+
+def _require_service(service: _ServiceT | None, name: str) -> _ServiceT:
+    if service is None:
+        raise ConfigurationError(f"{name} is not configured")
+    return service
+
 
 _LANDING_HTML = """<!doctype html>
 <html lang="en">
@@ -230,9 +240,7 @@ def build_router(container: Container) -> Router:
         return NotFoundError("resource not found")
 
     def _owned_agent(request: Request, agent_id: str) -> Agent:
-        _enforce_owner(
-            request, agent_id, resource_type="agent", resource_id=agent_id
-        )
+        _enforce_owner(request, agent_id, resource_type="agent", resource_id=agent_id)
         try:
             return ctx.agents.get(agent_id)
         except NotFoundError:
@@ -243,9 +251,7 @@ def build_router(container: Container) -> Router:
             session = ctx.sessions.get(session_id)
         except NotFoundError:
             raise _resource_not_found() from None
-        _enforce_owner(
-            request, session.agent_id, resource_type="session", resource_id=session_id
-        )
+        _enforce_owner(request, session.agent_id, resource_type="session", resource_id=session_id)
         return session
 
     def _owned_task(request: Request, task_id: str) -> Task:
@@ -263,9 +269,7 @@ def build_router(container: Container) -> Router:
                 "api.resource_integrity_failure",
                 resource_type="approval",
                 actor_agent_id=(
-                    request.agent_identity.agent_id
-                    if request.agent_identity is not None
-                    else None
+                    request.agent_identity.agent_id if request.agent_identity is not None else None
                 ),
             )
             raise _resource_not_found()
@@ -457,9 +461,7 @@ def build_router(container: Container) -> Router:
     def initialize_agent(request: Request) -> Response:
         agent_id = request.params["agent_id"]
         _owned_agent(request, agent_id)
-        result = _lifecycle().initialize(
-            agent_id, actor="operator", trace_id=_trace_id(request)
-        )
+        result = _lifecycle().initialize(agent_id, actor="operator", trace_id=_trace_id(request))
         return Response(status=200, body=result.to_dict())
 
     def shutdown_agent(request: Request) -> Response:
@@ -490,9 +492,7 @@ def build_router(container: Container) -> Router:
         page = _page(request)
         agent_id = request.params["agent_id"]
         _owned_agent(request, agent_id)
-        items, has_more = _lifecycle().lifecycle(
-            agent_id, limit=page.limit, offset=page.offset
-        )
+        items, has_more = _lifecycle().lifecycle(agent_id, limit=page.limit, offset=page.offset)
         return Response(status=200, body=page_envelope(items, "events", page, has_more=has_more))
 
     def update_model_config(request: Request) -> Response:
@@ -555,9 +555,7 @@ def build_router(container: Container) -> Router:
             q_agent = request.agent_identity.agent_id
         sessions = [
             s.to_dict()
-            for s in ctx.sessions.list(
-                agent_id=q_agent, limit=page.fetch, offset=page.offset
-            )
+            for s in ctx.sessions.list(agent_id=q_agent, limit=page.fetch, offset=page.offset)
         ]
         return _paged_rows(sessions, "sessions", page)
 
@@ -782,11 +780,7 @@ def build_router(container: Container) -> Router:
                 ) from exc
         page = _page(request)
         task_id = request.query_one("task_id")
-        agent_id = (
-            request.agent_identity.agent_id
-            if request.agent_identity is not None
-            else None
-        )
+        agent_id = request.agent_identity.agent_id if request.agent_identity is not None else None
         if task_id is not None:
             _owned_task(request, task_id)
         approvals = [
@@ -962,8 +956,9 @@ def build_router(container: Container) -> Router:
         elif aggregate_type == "approval":
             _owned_approval(request, aggregate_id)
         elif aggregate_type == "goal":
+            goal_manager = _require_service(container.goal_manager, "goal_manager")
             try:
-                goal = container.goal_manager.get(aggregate_id)
+                goal = goal_manager.get(aggregate_id)
             except NotFoundError:
                 raise _resource_not_found() from None
             _enforce_owner(
@@ -994,9 +989,7 @@ def build_router(container: Container) -> Router:
             except PermissionDeniedError as exc:
                 raise _safe_memory_denial(exc) from None
         else:
-            raise PermissionDeniedError(
-                "event access denied", details={"resource_type": "event"}
-            )
+            raise PermissionDeniedError("event access denied", details={"resource_type": "event"})
 
     def list_events(request: Request) -> Response:
         page = _page(request)
@@ -1085,9 +1078,7 @@ def build_router(container: Container) -> Router:
         """Resolve the authenticated agent, named root actor, or operator."""
         source = body or {}
         supplied_agent = (
-            _body_str(source, "agent_id")
-            if "agent_id" in source
-            else request.query_one("agent_id")
+            _body_str(source, "agent_id") if "agent_id" in source else request.query_one("agent_id")
         )
         if request.agent_identity is not None:
             if supplied_agent:
@@ -1352,6 +1343,7 @@ def build_router(container: Container) -> Router:
         )
 
     def create_goal(request: Request) -> Response:
+        goal_manager = _require_service(container.goal_manager, "goal_manager")
         body = request.json()
         desc = _body_str(body, "description")
         if not desc:
@@ -1369,7 +1361,7 @@ def build_router(container: Container) -> Router:
             _owned_agent(request, owner)
         if parent_id is not None:
             try:
-                parent = container.goal_manager.get(parent_id)
+                parent = goal_manager.get(parent_id)
             except NotFoundError:
                 raise _resource_not_found() from None
             _enforce_owner(
@@ -1379,7 +1371,7 @@ def build_router(container: Container) -> Router:
                 owner = parent.owner_agent_id
             elif parent.owner_agent_id != owner:
                 raise _resource_not_found()
-        goal = container.goal_manager.create(
+        goal = goal_manager.create(
             desc, priority=priority, parent_id=parent_id, owner_agent_id=owner
         )
         return json_response(
@@ -1394,9 +1386,10 @@ def build_router(container: Container) -> Router:
         )
 
     def list_goals(request: Request) -> Response:
+        goal_manager = _require_service(container.goal_manager, "goal_manager")
         page = parse_page(request)
         owner = request.agent_identity.agent_id if request.agent_identity is not None else None
-        all_goals = container.goal_manager.list_goals(owner_agent_id=owner)
+        all_goals = goal_manager.list_goals(owner_agent_id=owner)
         items = [
             {
                 "id": g.id,
@@ -1414,14 +1407,14 @@ def build_router(container: Container) -> Router:
     def plan_goal(request: Request) -> Response:
         from ..reasoning import DeterministicPlanningStrategy, PlanningContext
 
+        goal_manager = _require_service(container.goal_manager, "goal_manager")
+        planning_engine = _require_service(container.planning_engine, "planning_engine")
         goal_id = request.params["goal_id"]
         try:
-            goal = container.goal_manager.get(goal_id)
+            goal = goal_manager.get(goal_id)
         except NotFoundError:
             raise _resource_not_found() from None
-        _enforce_owner(
-            request, goal.owner_agent_id, resource_type="goal", resource_id=goal_id
-        )
+        _enforce_owner(request, goal.owner_agent_id, resource_type="goal", resource_id=goal_id)
         body = request.json()
         agent_id = _body_str(body, "agent_id")
         session_id = _body_str(body, "session_id")
@@ -1440,17 +1433,26 @@ def build_router(container: Container) -> Router:
             session = _owned_session(request, session_id)
             if session.agent_id != agent_id:
                 raise _resource_not_found()
-        plan = container.planning_engine.plan(goal, DeterministicPlanningStrategy(), PlanningContext())
+        plan = planning_engine.plan(goal, DeterministicPlanningStrategy(), PlanningContext())
         payload: dict[str, Any] = {
             "goal_id": goal.id,
             "plan_id": plan.id,
             "strategy_id": plan.strategy_id,
-            "steps": [{"id": s.id, "action": s.action, "description": s.description, "dependencies": list(s.dependencies)} for s in plan.tasks],
+            "steps": [
+                {
+                    "id": s.id,
+                    "action": s.action,
+                    "description": s.description,
+                    "dependencies": list(s.dependencies),
+                }
+                for s in plan.tasks
+            ],
         }
         if agent_id and session_id:
+            reasoning_bridge = _require_service(container.reasoning_bridge, "reasoning_bridge")
             if execute:
-                task = container.reasoning_bridge.execute_plan_via_runtime(
-                    goal_manager=container.goal_manager,
+                task = reasoning_bridge.execute_plan_via_runtime(
+                    goal_manager=goal_manager,
                     runtime=container.runtime,
                     agent_id=agent_id,
                     session_id=session_id,
@@ -1459,7 +1461,7 @@ def build_router(container: Container) -> Router:
                     tool_mapping=tool_mapping,
                 )
             else:
-                task = container.reasoning_bridge.materialize_task(
+                task = reasoning_bridge.materialize_task(
                     agent_id=agent_id,
                     session_id=session_id,
                     goal=goal,
@@ -1471,6 +1473,7 @@ def build_router(container: Container) -> Router:
         return json_response(payload, status=201)
 
     def run_workflow(request: Request) -> Response:
+        workflow_engine = _require_service(container.workflow_engine, "workflow_engine")
         body = request.json()
         workflow_id = _body_str(body, "workflow_id")
         agent_id = _body_str(body, "agent_id")
@@ -1541,7 +1544,7 @@ def build_router(container: Container) -> Router:
                         details={"resource_type": "workflow"},
                     )
 
-        res = container.workflow_engine.run_with_tasks(
+        res = workflow_engine.run_with_tasks(
             workflow_id=workflow_id,
             tool_steps=steps,
             task_service=container.tasks,
@@ -1564,6 +1567,7 @@ def build_router(container: Container) -> Router:
         workflow_id = request.params["workflow_id"]
         if container.workflow_store is None:
             raise NotFoundError("workflow persistence is not configured")
+        workflow_engine = _require_service(container.workflow_engine, "workflow_engine")
         workflow = container.workflow_store.load(workflow_id)
         if workflow is None:
             raise _resource_not_found()
@@ -1573,7 +1577,7 @@ def build_router(container: Container) -> Router:
             resource_type="workflow",
             resource_id=workflow_id,
         )
-        if not container.workflow_engine.cancel(workflow_id):
+        if not workflow_engine.cancel(workflow_id):
             raise ConflictError(
                 "workflow is not currently active",
                 details={"resource_type": "workflow"},
@@ -1585,7 +1589,9 @@ def build_router(container: Container) -> Router:
 
     def list_workflows(request: Request) -> Response:
         page = parse_page(request)
-        owner_agent = request.agent_identity.agent_id if request.agent_identity is not None else None
+        owner_agent = (
+            request.agent_identity.agent_id if request.agent_identity is not None else None
+        )
         rows = (
             container.workflow_store.list_workflows(
                 limit=page.limit + 1, offset=page.offset, agent_id=owner_agent
@@ -1597,6 +1603,7 @@ def build_router(container: Container) -> Router:
 
     def supervisor_coordinate(request: Request) -> Response:
         require_operator(container, request)
+        supervisor = _require_service(container.supervisor, "supervisor")
         from ..multi_agent import DelegatedStep
 
         body = request.json()
@@ -1611,7 +1618,7 @@ def build_router(container: Container) -> Router:
             )
             for i, s in enumerate(raw_steps, start=1)
         ]
-        rep = container.supervisor.coordinate_runtime(
+        rep = supervisor.coordinate_runtime(
             dsteps,
             agent_service=container.agents,
             session_service=container.sessions,
@@ -1638,14 +1645,13 @@ def build_router(container: Container) -> Router:
         )
 
     def evaluation_report(request: Request) -> Response:
+        system_evaluator = _require_service(container.system_evaluator, "system_evaluator")
         from ..observability.evaluation import EvaluationCase
 
         task_id = request.query_one("task_id")
         if task_id:
             task = _owned_task(request, task_id)
-            exec_rep = container.system_evaluator.evaluate_task_from_container(
-                container, task.id
-            )
+            exec_rep = system_evaluator.evaluate_task_from_container(container, task.id)
             return json_response(
                 {
                     "task_id": exec_rep.task_id,
@@ -1662,7 +1668,7 @@ def build_router(container: Container) -> Router:
         counts = container.tasks.status_counts(
             agent_id=ident.agent_id if ident is not None else None
         )
-        rep = container.system_evaluator.evaluate(
+        rep = system_evaluator.evaluate(
             [
                 EvaluationCase(
                     "tasks_healthy",
@@ -1672,13 +1678,16 @@ def build_router(container: Container) -> Router:
                 )
             ]
         )
-        if ident is not None and ident.agent_id != "__operator__" and not ident.has_scope("operator:admin"):
+        if (
+            ident is not None
+            and ident.agent_id != "__operator__"
+            and not ident.has_scope("operator:admin")
+        ):
             visible_tasks = container.tasks.list(agent_id=ident.agent_id, limit=50)
         else:
             visible_tasks = container.tasks.list(limit=50)
         exec_reports = [
-            container.system_evaluator.evaluate_task_from_container(container, t.id)
-            for t in visible_tasks
+            system_evaluator.evaluate_task_from_container(container, t.id) for t in visible_tasks
         ]
         return json_response(
             {

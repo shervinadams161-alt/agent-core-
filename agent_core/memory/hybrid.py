@@ -87,9 +87,13 @@ class HybridMemoryRetriever:
         embedding_provider: EmbeddingProvider | None = None,
         *,
         semantic_weight: float = 0.35,
+        use_embeddings: bool = True,
     ) -> None:
         self._service = service
-        self._embedder: EmbeddingProvider = embedding_provider or DeterministicHashEmbedding()
+        self._embedder: EmbeddingProvider = (
+            embedding_provider if embedding_provider is not None else DeterministicHashEmbedding()
+        )
+        self._use_embeddings = use_embeddings
         self._semantic_weight = max(0.0, min(1.0, semantic_weight))
 
     def search(
@@ -127,16 +131,20 @@ class HybridMemoryRetriever:
         )
         lexical_by_id = {hit.record.id: hit for hit in lexical_hits}
 
-        embedding_mode = (
-            "neural_semantic"
-            if getattr(self._embedder, "is_neural_semantic", False)
-            else "deterministic_hash"
-        )
-        try:
-            query_vector = self._embedder.embed(query)
-        except Exception:
+        if self._use_embeddings:
+            embedding_mode = (
+                "neural_semantic"
+                if getattr(self._embedder, "is_neural_semantic", False)
+                else "deterministic_hash"
+            )
+            try:
+                query_vector = self._embedder.embed(query)
+            except Exception:
+                query_vector = None
+                embedding_mode = "lexical_fallback"
+        else:
             query_vector = None
-            embedding_mode = "lexical_fallback"
+            embedding_mode = "lexical_only"
 
         # Semantic retrieval has its own permission-filtered candidate pool.
         # An empty lexical query returns all readable records ranked by
@@ -152,20 +160,12 @@ class HybridMemoryRetriever:
                 scopes=scopes,
                 limit=max(limit * 5, 100),
             )
-            threshold = (
-                0.20
-                if getattr(self._embedder, "is_neural_semantic", False)
-                else 0.65
-            )
+            threshold = 0.20 if getattr(self._embedder, "is_neural_semantic", False) else 0.65
             for candidate in candidates:
                 record = candidate.record
                 try:
-                    record_vector = self._embedder.embed(
-                        f"{record.key or ''} {record.content}"
-                    )
-                    semantic_score = max(
-                        0.0, cosine_similarity(query_vector, record_vector)
-                    )
+                    record_vector = self._embedder.embed(f"{record.key or ''} {record.content}")
+                    semantic_score = max(0.0, cosine_similarity(query_vector, record_vector))
                 except Exception:
                     embedding_mode = "lexical_fallback"
                     semantic_by_id.clear()
@@ -173,9 +173,7 @@ class HybridMemoryRetriever:
                 if record.id in lexical_by_id or semantic_score >= threshold:
                     semantic_by_id[record.id] = (candidate, semantic_score)
 
-        candidate_ids = list(
-            dict.fromkeys((*lexical_by_id.keys(), *semantic_by_id.keys()))
-        )
+        candidate_ids = list(dict.fromkeys((*lexical_by_id.keys(), *semantic_by_id.keys())))
         combined: list[HybridScoredMemory] = []
         lexical_weight = 1.0 - self._semantic_weight
         for record_id in candidate_ids:
@@ -238,9 +236,13 @@ class MemoryConsolidator:
         embedding_provider: EmbeddingProvider | None = None,
         *,
         similarity_threshold: float = 0.88,
+        use_embeddings: bool = True,
     ) -> None:
         self._service = service
-        self._embedder = embedding_provider or DeterministicHashEmbedding()
+        self._embedder = (
+            embedding_provider if embedding_provider is not None else DeterministicHashEmbedding()
+        )
+        self._use_embeddings = use_embeddings
         self._threshold = similarity_threshold
         self._audit_log: list[dict[str, Any]] = []
 
@@ -288,7 +290,7 @@ class MemoryConsolidator:
             limit=min(limit, 100),
         )
         records = [h.record for h in hits if h.record.status == MemoryStatus.ACTIVE]
-        if len(records) < 2:
+        if len(records) < 2 or not self._use_embeddings:
             return ConsolidationReport(
                 scanned=len(records),
                 duplicates_found=0,

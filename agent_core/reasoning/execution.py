@@ -40,7 +40,9 @@ class TaskContext:
             dependencies[task_id] = result
         object.__setattr__(self, "dependency_results", MappingProxyType(dependencies))
         object.__setattr__(self, "timeout", validate_timeout(self.timeout, field="task timeout"))
-        if not callable(getattr(self.cancellation_event, "is_set", None)) or not callable(getattr(self.cancellation_event, "wait", None)):
+        if not callable(getattr(self.cancellation_event, "is_set", None)) or not callable(
+            getattr(self.cancellation_event, "wait", None)
+        ):
             raise ValidationError("cancellation_event must support is_set() and wait()")
 
 
@@ -81,7 +83,9 @@ class PlanExecutor:
         clock: Callable[[], float] = time.time,
         poll_interval: float = 0.001,
     ) -> None:
-        self.orchestrator = orchestrator if orchestrator is not None else ThreadPoolPlanOrchestrator()
+        self.orchestrator = (
+            orchestrator if orchestrator is not None else ThreadPoolPlanOrchestrator()
+        )
         if not isinstance(self.orchestrator, PlanOrchestrator):
             raise ValidationError("orchestrator must implement PlanOrchestrator")
         self.config = config if config is not None else ReasoningConfig()
@@ -117,17 +121,25 @@ class PlanExecutor:
         )
         if cancel.is_set():
             self._mark_unstarted(by_id, outcomes, TaskRunStatus.CANCELLED, "goal cancelled")
-            return PlanExecutionResult(ExecutionStatus.CANCELLED, outcomes, outputs, "goal cancelled")
+            return PlanExecutionResult(
+                ExecutionStatus.CANCELLED, outcomes, outputs, "goal cancelled"
+            )
 
         task_timeout = self.config.task_timeout or self.orchestrator.config.default_timeout
         attempt_retries = self.config.max_task_attempts - 1
         for batch in plan.batches:
             if cancel.is_set():
                 self._mark_unstarted(by_id, outcomes, TaskRunStatus.CANCELLED, "goal cancelled")
-                return PlanExecutionResult(ExecutionStatus.CANCELLED, outcomes, outputs, "goal cancelled")
+                return PlanExecutionResult(
+                    ExecutionStatus.CANCELLED, outcomes, outputs, "goal cancelled"
+                )
             if self._deadline_expired(plan.deadline_at):
-                self._mark_unstarted(by_id, outcomes, TaskRunStatus.TIMED_OUT, "goal deadline expired")
-                return PlanExecutionResult(ExecutionStatus.TIMED_OUT, outcomes, outputs, "goal deadline expired")
+                self._mark_unstarted(
+                    by_id, outcomes, TaskRunStatus.TIMED_OUT, "goal deadline expired"
+                )
+                return PlanExecutionResult(
+                    ExecutionStatus.TIMED_OUT, outcomes, outputs, "goal deadline expired"
+                )
 
             submitted: dict[str, tuple[TaskSpec, TaskHandle]] = {}
             for task_id in batch:
@@ -147,7 +159,9 @@ class PlanExecutor:
                         error="goal deadline expired before submission",
                     )
                     continue
-                effective_timeout = task_timeout if remaining is None else min(task_timeout, remaining)
+                effective_timeout = (
+                    task_timeout if remaining is None else min(task_timeout, remaining)
+                )
                 task_context = TaskContext(
                     dependency_results={
                         dependency: outputs[dependency] for dependency in spec.dependencies
@@ -156,6 +170,7 @@ class PlanExecutor:
                     cancellation_event=cancel,
                 )
                 try:
+
                     def run_handler(
                         task_spec: TaskSpec = spec,
                         context: TaskContext = task_context,
@@ -181,14 +196,27 @@ class PlanExecutor:
                 if status == ExecutionStatus.CANCELLED:
                     self._mark_unstarted(by_id, outcomes, TaskRunStatus.CANCELLED, message)
                 else:
-                    self._mark_unstarted(by_id, outcomes, TaskRunStatus.SKIPPED, "not scheduled after prior failure")
+                    self._mark_unstarted(
+                        by_id, outcomes, TaskRunStatus.SKIPPED, "not scheduled after prior failure"
+                    )
                 return PlanExecutionResult(status, outcomes, outputs, message)
-            if any(outcome.status in (TaskRunStatus.FAILED, TaskRunStatus.TIMED_OUT, TaskRunStatus.CANCELLED, TaskRunStatus.SKIPPED) for outcome in outcomes.values()):
+            if any(
+                outcome.status
+                in (
+                    TaskRunStatus.FAILED,
+                    TaskRunStatus.TIMED_OUT,
+                    TaskRunStatus.CANCELLED,
+                    TaskRunStatus.SKIPPED,
+                )
+                for outcome in outcomes.values()
+            ):
                 status = self._status_from_outcomes(outcomes)
                 if status == ExecutionStatus.CANCELLED:
                     self._mark_unstarted(by_id, outcomes, TaskRunStatus.CANCELLED, "goal cancelled")
                 else:
-                    self._mark_unstarted(by_id, outcomes, TaskRunStatus.SKIPPED, "not scheduled after prior failure")
+                    self._mark_unstarted(
+                        by_id, outcomes, TaskRunStatus.SKIPPED, "not scheduled after prior failure"
+                    )
                 return PlanExecutionResult(status, outcomes, outputs, self._first_error(outcomes))
 
         return PlanExecutionResult(ExecutionStatus.SUCCEEDED, outcomes, outputs)
@@ -240,15 +268,24 @@ class PlanExecutor:
                 outputs[task_id] = result
                 finished_ids.append(task_id)
             elif status == TaskStatus.FAILED:
-                outcomes[task_id] = TaskOutcome(spec, TaskRunStatus.FAILED, error=scheduled.error, attempts=scheduled.attempts)
+                outcomes[task_id] = TaskOutcome(
+                    spec, TaskRunStatus.FAILED, error=scheduled.error, attempts=scheduled.attempts
+                )
                 finished_ids.append(task_id)
             elif status == TaskStatus.TIMED_OUT:
-                outcomes[task_id] = TaskOutcome(spec, TaskRunStatus.TIMED_OUT, error=scheduled.error, attempts=scheduled.attempts)
+                outcomes[task_id] = TaskOutcome(
+                    spec,
+                    TaskRunStatus.TIMED_OUT,
+                    error=scheduled.error,
+                    attempts=scheduled.attempts,
+                )
                 finished_ids.append(task_id)
             elif status == TaskStatus.CANCELLED or cancelled or timed_out:
                 run_status = TaskRunStatus.TIMED_OUT if timed_out else TaskRunStatus.CANCELLED
                 message = "goal deadline expired" if timed_out else "goal cancelled"
-                outcomes[task_id] = TaskOutcome(spec, run_status, error=message, attempts=scheduled.attempts)
+                outcomes[task_id] = TaskOutcome(
+                    spec, run_status, error=message, attempts=scheduled.attempts
+                )
                 finished_ids.append(task_id)
         for task_id in finished_ids:
             pending.pop(task_id, None)
@@ -277,7 +314,9 @@ class PlanExecutor:
                 for name, demand in by_id[task_id].resources.items():
                     used[name] = used.get(name, 0) + demand
                     if used[name] > plan.resource_capacities.get(name, 0):
-                        raise ValidationError(f"plan batch exceeds the declared {name} resource capacity")
+                        raise ValidationError(
+                            f"plan batch exceeds the declared {name} resource capacity"
+                        )
         graph = DependencyGraph(plan.tasks, completed_ids=completed)
         if not graph.valid:
             raise ValidationError("plan has invalid task dependencies")
@@ -321,4 +360,7 @@ class PlanExecutor:
 
     @staticmethod
     def _first_error(outcomes: Mapping[str, TaskOutcome]) -> str:
-        return next((outcome.error for outcome in outcomes.values() if outcome.error), "task execution failed")
+        return next(
+            (outcome.error for outcome in outcomes.values() if outcome.error),
+            "task execution failed",
+        )

@@ -1,8 +1,10 @@
-"""Parallel DAG WorkflowEngine with honest timeout/cancellation semantics and full SQLite recovery."""
+"""Parallel DAG workflow execution with honest timeout and recovery semantics."""
 
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
+import hashlib
 import inspect
 import json
 import threading
@@ -11,6 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from types import MappingProxyType
 from typing import Any, cast
 
@@ -148,18 +151,12 @@ class SqliteWorkflowStore:
             if existing is not None:
                 existing_records = json.loads(existing["records_json"])
                 metadata = (
-                    existing_records.get("__meta__")
-                    if isinstance(existing_records, dict)
-                    else None
+                    existing_records.get("__meta__") if isinstance(existing_records, dict) else None
                 )
                 raw_owner = metadata.get("agent_id") if isinstance(metadata, dict) else None
                 if isinstance(raw_owner, str) and raw_owner:
                     existing_owner = raw_owner
-            if (
-                existing_owner is not None
-                and agent_id is not None
-                and existing_owner != agent_id
-            ):
+            if existing_owner is not None and agent_id is not None and existing_owner != agent_id:
                 raise PermissionDeniedError(
                     "workflow ownership cannot be changed",
                     details={"resource_type": "workflow"},
@@ -171,7 +168,9 @@ class SqliteWorkflowStore:
             records_json = json.dumps(records_payload, default=str, sort_keys=True)
             conn.execute(
                 """
-                INSERT INTO workflows (id, version, status, outputs_json, records_json, error, created_at, updated_at)
+                INSERT INTO workflows (
+                    id, version, status, outputs_json, records_json, error, created_at, updated_at
+                )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     version = excluded.version,
@@ -185,7 +184,7 @@ class SqliteWorkflowStore:
             )
 
     def mark_late_completion(self, workflow_id: str, step_id: str) -> None:
-        """Record that a timed-out background step finished later without altering terminal status."""
+        """Record a late background completion without altering terminal status."""
         with self._lock:
             loaded = self.load(workflow_id)
             if loaded is None:
@@ -238,9 +237,7 @@ class SqliteWorkflowStore:
     ) -> list[dict[str, Any]]:
         filtered = agent_id is not None
         where = " WHERE json_extract(records_json, '$.__meta__.agent_id') = ?" if filtered else ""
-        params: tuple[Any, ...] = (
-            (agent_id, limit, offset) if filtered else (limit, offset)
-        )
+        params: tuple[Any, ...] = (agent_id, limit, offset) if filtered else (limit, offset)
         with self._lock:
             with self._db.transaction() as conn:
                 rows = conn.execute(
@@ -252,11 +249,7 @@ class SqliteWorkflowStore:
             out: list[dict[str, Any]] = []
             for row in rows:
                 raw_records = json.loads(row["records_json"])
-                metadata = (
-                    raw_records.get("__meta__")
-                    if isinstance(raw_records, dict)
-                    else None
-                )
+                metadata = raw_records.get("__meta__") if isinstance(raw_records, dict) else None
                 row_agent = metadata.get("agent_id") if isinstance(metadata, dict) else None
                 out.append(
                     {
@@ -270,6 +263,16 @@ class SqliteWorkflowStore:
                     }
                 )
             return out
+
+
+def _mark_late_completion(
+    _future: concurrent.futures.Future[Any],
+    *,
+    store: SqliteWorkflowStore,
+    workflow_id: str,
+    step_id: str,
+) -> None:
+    store.mark_late_completion(workflow_id, step_id)
 
 
 def _context_call_mode(fn: Any) -> str | None:
@@ -302,7 +305,7 @@ def _context_call_mode(fn: Any) -> str | None:
 
 
 class WorkflowEngine:
-    """Executes WorkflowSpec DAGs with honest timeouts, SQLite checkpoints, idempotency, and safe recovery."""
+    """Executes DAGs with timeouts, SQLite checkpoints, idempotency, and recovery."""
 
     def __init__(
         self,
@@ -426,7 +429,8 @@ class WorkflowEngine:
             if saved is not None:
                 if saved.get("version") and saved["version"] != spec.version:
                     raise PlanningError(
-                        f"Cannot resume workflow {spec.workflow_id!r}: persisted version {saved['version']!r} != {spec.version!r}"
+                        f"Cannot resume workflow {spec.workflow_id!r}: "
+                        f"persisted version {saved['version']!r} != {spec.version!r}"
                     )
                 if persisted_agent_id is None:
                     persisted_agent_id = saved.get("agent_id")
@@ -464,7 +468,8 @@ class WorkflowEngine:
                             rec,
                             status="uncertain",
                             execution_uncertain=True,
-                            error=rec.error or "Interrupted during execution; side-effect state is uncertain",
+                            error=rec.error
+                            or "Interrupted during execution; side-effect state is uncertain",
                         )
                         uncertain_steps.add(sid)
                     else:
@@ -473,9 +478,12 @@ class WorkflowEngine:
 
         completed: set[str] = set(outputs.keys())
         skipped: set[str] = set()
+        dependency_failed_skipped: set[str] = set()
         failed: set[str] = set(uncertain_steps)
         timed_out = any(r.status == "timed_out" for r in records.values() if r.step_id in failed)
-        succeeded_order: list[WorkflowStep] = [step_map[sid] for sid in completed if sid in step_map]
+        succeeded_order: list[WorkflowStep] = [
+            step_map[sid] for sid in completed if sid in step_map
+        ]
 
         for sid in completed:
             if sid not in records:
@@ -510,9 +518,7 @@ class WorkflowEngine:
                 start_time + spec.deadline_s if spec.deadline_s is not None else None
             )
             deadlines = [
-                deadline
-                for deadline in (step_deadline, workflow_deadline)
-                if deadline is not None
+                deadline for deadline in (step_deadline, workflow_deadline) if deadline is not None
             ]
             deadline_mono = min(deadlines) if deadlines else None
             ctx = WorkflowStepContext(
@@ -558,13 +564,9 @@ class WorkflowEngine:
 
                     if future.done():
                         if timeout_started_at is not None:
-                            try:
+                            with contextlib.suppress(Exception):
                                 future.result()
-                            except Exception:
-                                pass
-                            raise _ConfirmedTimeout(
-                                f"Step {step.step_id!r} exceeded its deadline"
-                            )
+                            raise _ConfirmedTimeout(f"Step {step.step_id!r} exceeded its deadline")
                         if cancel_started_at is not None:
                             try:
                                 output = future.result()
@@ -575,13 +577,14 @@ class WorkflowEngine:
 
                     if timeout_started_at is not None:
                         if current - timeout_started_at >= grace_seconds:
-                            if self._store is not None:
-                                workflow_id = spec.workflow_id
-                                step_id = step.step_id
-                                store = self._store
+                            store = self._store
+                            if store is not None:
                                 future.add_done_callback(
-                                    lambda _future: store.mark_late_completion(
-                                        workflow_id, step_id
+                                    partial(
+                                        _mark_late_completion,
+                                        store=store,
+                                        workflow_id=spec.workflow_id,
+                                        step_id=step.step_id,
                                     )
                                 )
                             raise _UncertainTimeout(
@@ -591,13 +594,14 @@ class WorkflowEngine:
                         wait_seconds = min(0.01, grace_seconds - (current - timeout_started_at))
                     elif cancel_started_at is not None:
                         if current - cancel_started_at >= grace_seconds:
-                            if self._store is not None:
-                                workflow_id = spec.workflow_id
-                                step_id = step.step_id
-                                store = self._store
+                            store = self._store
+                            if store is not None:
                                 future.add_done_callback(
-                                    lambda _future: store.mark_late_completion(
-                                        workflow_id, step_id
+                                    partial(
+                                        _mark_late_completion,
+                                        store=store,
+                                        workflow_id=spec.workflow_id,
+                                        step_id=step.step_id,
                                     )
                                 )
                             raise _UncertainCancellation(
@@ -645,7 +649,9 @@ class WorkflowEngine:
                 started_at=started_iso,
                 idempotency_key=step.idempotency_key,
             )
-            self._persist(spec, WorkflowStatus.RUNNING, outputs, records, agent_id=persisted_agent_id)
+            self._persist(
+                spec, WorkflowStatus.RUNNING, outputs, records, agent_id=persisted_agent_id
+            )
 
             for attempt in range(1, step.max_retries + 2):
                 attempts = base_attempts + attempt
@@ -759,9 +765,15 @@ class WorkflowEngine:
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=self._max_workers) as pool:
             while remaining:
+                remaining_before = len(remaining)
                 if cancel.is_set():
                     self._persist(
-                        spec, WorkflowStatus.CANCELLED, outputs, records, "Workflow cancelled", agent_id=persisted_agent_id
+                        spec,
+                        WorkflowStatus.CANCELLED,
+                        outputs,
+                        records,
+                        "Workflow cancelled",
+                        agent_id=persisted_agent_id,
                     )
                     return WorkflowRunResult(
                         workflow_id=spec.workflow_id,
@@ -770,10 +782,7 @@ class WorkflowEngine:
                         step_records=MappingProxyType(records),
                         error="Workflow cancelled",
                     )
-                if (
-                    spec.deadline_s is not None
-                    and time.monotonic() >= start_time + spec.deadline_s
-                ):
+                if spec.deadline_s is not None and time.monotonic() >= start_time + spec.deadline_s:
                     deadline_error = f"Workflow exceeded deadline {spec.deadline_s}s"
                     timed_out = True
                     for step_id in sorted(remaining):
@@ -791,24 +800,40 @@ class WorkflowEngine:
                 ready: list[WorkflowStep] = []
                 for sid in list(remaining):
                     step = step_map[sid]
-                    if any(d in failed for d in step.depends_on):
+                    if any(d in failed or d in dependency_failed_skipped for d in step.depends_on):
                         remaining.remove(sid)
-                        skipped.add(sid)
+                        dependency_failed_skipped.add(sid)
                         records[sid] = StepExecutionRecord(
                             step_id=sid, status="skipped_dependency_failed", attempts=0
                         )
                         continue
                     if all(d in completed or d in skipped for d in step.depends_on):
-                        if step.condition is not None and not step.condition.evaluate(outputs):
-                            remaining.remove(sid)
-                            skipped.add(sid)
-                            records[sid] = StepExecutionRecord(
-                                step_id=sid, status="skipped_condition", attempts=0
-                            )
-                            continue
+                        if step.condition is not None:
+                            try:
+                                condition_met = step.condition.evaluate(outputs)
+                            except Exception as exc:
+                                remaining.remove(sid)
+                                records[sid] = StepExecutionRecord(
+                                    step_id=sid,
+                                    status="failed",
+                                    attempts=0,
+                                    error=f"condition failed: {str(exc) or type(exc).__name__}",
+                                    completed_at=datetime.now(UTC).isoformat(),
+                                )
+                                failed.add(sid)
+                                continue
+                            if not condition_met:
+                                remaining.remove(sid)
+                                skipped.add(sid)
+                                records[sid] = StepExecutionRecord(
+                                    step_id=sid, status="skipped_condition", attempts=0
+                                )
+                                continue
                         ready.append(step)
 
                 if not ready:
+                    if len(remaining) < remaining_before:
+                        continue
                     break
 
                 ready.sort(key=lambda s: (-s.priority, s.step_id))
@@ -827,7 +852,9 @@ class WorkflowEngine:
                         failed.add(step.step_id)
                         if rec.status == "timed_out":
                             timed_out = True
-                self._persist(spec, WorkflowStatus.RUNNING, outputs, records, agent_id=persisted_agent_id)
+                self._persist(
+                    spec, WorkflowStatus.RUNNING, outputs, records, agent_id=persisted_agent_id
+                )
 
         if failed:
             any_uncertain = any(r.execution_uncertain for r in records.values())
@@ -907,9 +934,28 @@ class WorkflowEngine:
             args = dict(raw.get("arguments") or {})
             deps = tuple(raw.get("depends_on") or ())
             timeout_s = raw.get("timeout_s")
+            idempotency_payload = json.dumps(
+                {
+                    "workflow_id": workflow_id,
+                    "agent_id": agent_id,
+                    "session_id": session_id,
+                    "step_id": sid,
+                    "tool": tool,
+                    "arguments": args,
+                    "depends_on": deps,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+            idempotency_key = (
+                "wf-step:" + hashlib.sha256(idempotency_payload.encode("utf-8")).hexdigest()
+            )
 
             def _make_action(s_id: str, t_name: str, t_args: dict[str, Any]) -> Any:
-                def _action(outputs: Mapping[str, Any], context: WorkflowStepContext | None = None) -> Any:
+                def _action(
+                    outputs: Mapping[str, Any], context: WorkflowStepContext | None = None
+                ) -> Any:
                     if context is not None and context.is_cancelled():
                         raise RuntimeError(f"Step {s_id} cancelled before task dispatch")
                     task = task_service.create(
@@ -933,7 +979,7 @@ class WorkflowEngine:
                     action=_make_action(sid, tool, args),
                     depends_on=deps,
                     timeout_s=float(timeout_s) if timeout_s is not None else None,
-                    idempotency_key=f"wf:{workflow_id}:{sid}",
+                    idempotency_key=idempotency_key,
                 )
             )
         return self.run(

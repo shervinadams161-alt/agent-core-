@@ -116,6 +116,4 @@ def enforce_agent_ownership(
     if not owner_agent_id or identity.agent_id != owner_agent_id:
         if on_denied is not None:
             on_denied(resource_type)
-        raise PermissionDeniedError(
-            "access denied", details={"resource_type": resource_type}
-        )
+        raise PermissionDeniedError("access denied", details={"resource_type": resource_type})

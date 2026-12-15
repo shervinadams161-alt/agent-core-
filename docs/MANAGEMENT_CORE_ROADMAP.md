@@ -185,8 +185,11 @@ Deviations from the design above, recorded as limitations:
   archives;
 * an expiry cannot be cleared with `update` (delete and re-create the record,
   or write it again under its key);
-* retrieval is lexical only — no embeddings or semantic similarity; BM25 is
-  computed in Python over the candidate set on every search;
+* In the Increment 2 snapshot, retrieval was lexical-only and BM25 was
+  computed in Python over the candidate set. The later Deep Integration work
+  added `HybridMemoryRetriever` with deterministic local feature hashing; it
+  is not a pretrained semantic model or vector database (see
+  `docs/MEMORY_ARCHITECTURE.md` for current behavior).
 * session expiry is lazy and absolute: no idle timeout, activity does not
   extend a deadline, and expiry does not cancel existing tasks;
 * injected memory is delimited and labelled as data, which does not make a

@@ -35,7 +35,11 @@ class DecisionEngine:
         candidates: Sequence[tuple[PlanProposal, PlanValidation]],
         context: PlanningContext,
     ) -> tuple[int, DecisionRecord]:
-        feasible = [(index, proposal, validation) for index, (proposal, validation) in enumerate(candidates) if validation.valid]
+        feasible = [
+            (index, proposal, validation)
+            for index, (proposal, validation) in enumerate(candidates)
+            if validation.valid
+        ]
         if not feasible:
             raise PlanningError("decision engine received no valid plan candidates")
         scores = {
@@ -62,14 +66,17 @@ class DecisionEngine:
                 0.5 + (ordered[1][0] - ordered[0][0]) / (2 * max(ordered[1][0], 1.0)),
             )
         options = tuple(
-            f"{proposal.strategy_id}: {len(proposal.tasks)} tasks, ~{validation.estimated_seconds:.3f}s"
+            f"{proposal.strategy_id}: {len(proposal.tasks)} tasks, "
+            f"~{validation.estimated_seconds:.3f}s"
             for proposal, validation in candidates
             if validation.valid
         )
         rationale = (
             f"Selected {selected_proposal.strategy_id} from {len(feasible)} feasible option(s); "
-            "all candidates were checked against dependencies, prerequisites, resources, and deadline. "
-            "Ranking minimizes estimated critical-path duration, then task count and resource demand; "
+            "all candidates were checked against dependencies, prerequisites, "
+            "resources, and deadline. "
+            "Ranking minimizes estimated critical-path duration, then task count "
+            "and resource demand; "
             "remaining ties prefer higher aggregate task priority."
         )
         record = self.record(
@@ -80,8 +87,12 @@ class DecisionEngine:
             confidence=confidence,
             constraints={
                 "max_parallel_tasks": str(context.max_parallel_tasks),
-                "resource_capacities": self._bounded_constraint(sorted(context.resource_capacities.items())),
-                "available_prerequisites": self._bounded_constraint(sorted(context.available_prerequisites)),
+                "resource_capacities": self._bounded_constraint(
+                    sorted(context.resource_capacities.items())
+                ),
+                "available_prerequisites": self._bounded_constraint(
+                    sorted(context.available_prerequisites)
+                ),
                 "estimated_seconds": f"{selected_validation.estimated_seconds:.6f}",
                 "goal_priority": str(goal.priority),
             },

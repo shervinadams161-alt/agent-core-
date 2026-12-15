@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import threading
 from collections import defaultdict
-from typing import Callable
+from collections.abc import Callable
 
 from ..errors import DelegationError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from .contracts import AgentMessage
-
 
 MessageHandler = Callable[[AgentMessage], AgentMessage | None]
 
@@ -37,9 +36,12 @@ class AgentMessageBus:
 
     def send(self, message: AgentMessage) -> AgentMessage | None:
         with self._lock:
-            if self._restrict_routes and message.recipient_id not in self._allowed_routes.get(message.sender_id, set()):
+            if self._restrict_routes and message.recipient_id not in self._allowed_routes.get(
+                message.sender_id, set()
+            ):
                 raise DelegationError(
-                    f"Route from {message.sender_id!r} to {message.recipient_id!r} is not authorized"
+                    f"Route from {message.sender_id!r} to "
+                    f"{message.recipient_id!r} is not authorized"
                 )
             self._history.append(message)
             handler = self._handlers.get(message.recipient_id)

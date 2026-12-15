@@ -583,7 +583,7 @@ class SequentialRuntime(RuntimeSupport):
                 output=cached_result.get("output"),
                 error=cached_result.get("error"),
             )
-            duration_ms = 0
+            duration_ms = 0.0
         else:
             with trace.span("tool.execute", tool=step.tool, step=index):
                 result, duration_ms = self._registry.execute(
@@ -593,7 +593,9 @@ class SequentialRuntime(RuntimeSupport):
                     timeout_seconds=min(timeouts) if timeouts else None,
                 )
             if self._tool_health is not None:
-                self._tool_health.record(step.tool, succeeded=result.ok, latency_ms=float(duration_ms))
+                self._tool_health.record(
+                    step.tool, succeeded=result.ok, latency_ms=float(duration_ms)
+                )
             if result.ok and self._tool_idempotency is not None:
                 if isinstance(self._tool_idempotency, SqliteToolIdempotencyStore):
                     self._tool_idempotency.put(idem_key, result.to_dict(), tool_name=step.tool)

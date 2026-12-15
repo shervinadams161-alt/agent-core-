@@ -1,20 +1,19 @@
-"""Advanced reasoning extensions: hierarchical planning, confidence tracking, and model-backed strategies."""
+"""Advanced reasoning extensions: hierarchical planning, confidence tracking,
+and model-backed strategies."""
 
 from __future__ import annotations
 
 import json
-import uuid
-from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
 
+from ..ids import model_request_id as new_model_request_id
 from ..providers.base import ModelMessage, ModelRequest
 from ..providers.router import ModelRouter
 from .goals import GoalManager
 from .models import (
-    EvaluationCriteria,
     Goal,
     PlanProposal,
-    PlanningContext,
     TaskSpec,
 )
 from .planning import PlanningRequest, PlanningStrategy
@@ -90,7 +89,8 @@ class HierarchicalGoalPlanner:
         effective_budget = budget or ResourceBudget()
         if len(subgoal_specs) > effective_budget.max_steps:
             raise ValueError(
-                f"Subgoal count {len(subgoal_specs)} exceeds resource budget max_steps={effective_budget.max_steps}"
+                f"Subgoal count {len(subgoal_specs)} exceeds resource budget "
+                f"max_steps={effective_budget.max_steps}"
             )
         created: list[Goal] = []
         for title, description in subgoal_specs:
@@ -127,9 +127,10 @@ class ModelBackedPlanningStrategy(PlanningStrategy):
         try:
             res = self._router.generate(
                 ModelRequest(
+                    request_id=new_model_request_id(),
                     model=self._model,
                     messages=(ModelMessage(role="user", content=prompt),),
-                    max_tokens=512,
+                    max_output_tokens=512,
                 )
             )
             parsed = json.loads(res.response.content)
@@ -137,7 +138,9 @@ class ModelBackedPlanningStrategy(PlanningStrategy):
                 tasks = tuple(
                     TaskSpec(
                         id=str(item.get("task_id") or f"step_{i}"),
-                        description=str(item.get("description") or item.get("title") or f"Step {i}"),
+                        description=str(
+                            item.get("description") or item.get("title") or f"Step {i}"
+                        ),
                         dependencies=tuple(item.get("depends_on") or ()),
                     )
                     for i, item in enumerate(parsed, start=1)

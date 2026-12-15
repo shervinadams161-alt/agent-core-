@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
 from ..errors import DelegationError
 from ..events.bus import EventBus
@@ -17,7 +18,6 @@ from .contracts import (
     MessageType,
 )
 from .registry import CapabilityRegistry
-
 
 WorkerExecutor = Callable[[AgentProfile, str, Mapping[str, Any]], str]
 ResultVerifier = Callable[[str, str], bool]
@@ -93,7 +93,11 @@ class SupervisorAgent:
                         sender_id=self.supervisor_id,
                         recipient_id=candidate.agent_id,
                         message_type=MessageType.DELEGATION,
-                        payload={"step_id": step.step_id, "capability": step.required_capability, **dict(step.payload)},
+                        payload={
+                            "step_id": step.step_id,
+                            "capability": step.required_capability,
+                            **dict(step.payload),
+                        },
                     )
                     self.bus.send(req_msg)
                     output = executor(candidate, step.step_id, step.payload)
@@ -157,7 +161,9 @@ class SupervisorAgent:
 
         self.registry.sync_from_agent_service(agent_service)
 
-        def _runtime_executor(profile: AgentProfile, step_id: str, payload: Mapping[str, Any]) -> str:
+        def _runtime_executor(
+            profile: AgentProfile, step_id: str, payload: Mapping[str, Any]
+        ) -> str:
             tool_name = str(payload.get("tool") or "").strip()
             if not tool_name:
                 raise DelegationError(f"Delegated step {step_id!r} must declare 'tool' in payload")

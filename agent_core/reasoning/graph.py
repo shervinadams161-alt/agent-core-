@@ -15,7 +15,7 @@ class DependencyGraph:
     """Validated task DAG with external completed IDs treated as satisfied nodes."""
 
     def __init__(self, tasks: Iterable[TaskSpec], *, completed_ids: Iterable[str] = ()) -> None:
-        if isinstance(tasks, (str, bytes)):
+        if isinstance(tasks, str | bytes):
             raise ValidationError("graph tasks must be an iterable of TaskSpec values")
         try:
             iterator = iter(tasks)
@@ -37,7 +37,7 @@ class DependencyGraph:
             self._tasks[task.id] = task
             self._order[task.id] = index
 
-        if isinstance(completed_ids, (str, bytes)):
+        if isinstance(completed_ids, str | bytes):
             raise ValidationError("completed_ids must be an iterable of identifiers")
         try:
             completed = frozenset(completed_ids)
@@ -49,7 +49,9 @@ class DependencyGraph:
             validate_identifier(task_id, field="completed task id")
         overlap = completed.intersection(self._tasks)
         if overlap:
-            raise ValidationError(f"completed task IDs must not also be pending tasks: {sorted(overlap)}")
+            raise ValidationError(
+                f"completed task IDs must not also be pending tasks: {sorted(overlap)}"
+            )
         self._completed_ids = completed
 
         self._internal_dependencies: dict[str, tuple[str, ...]] = {}
@@ -60,7 +62,11 @@ class DependencyGraph:
             for dependency in dependencies:
                 self._dependents[dependency].append(task.id)
         self._missing_dependencies = {
-            task.id: tuple(dep for dep in task.dependencies if dep not in self._tasks and dep not in self._completed_ids)
+            task.id: tuple(
+                dep
+                for dep in task.dependencies
+                if dep not in self._tasks and dep not in self._completed_ids
+            )
             for task in task_tuple
         }
         self._cycles = self._find_cycles()
@@ -86,12 +92,14 @@ class DependencyGraph:
         return not any(self._missing_dependencies.values()) and not self._cycles
 
     def missing_prerequisites(self, available: Iterable[str]) -> dict[str, tuple[str, ...]]:
-        if isinstance(available, (str, bytes)):
+        if isinstance(available, str | bytes):
             raise ValidationError("available prerequisites must be an iterable of identifiers")
         try:
             available_set = frozenset(available)
         except TypeError as exc:
-            raise ValidationError("available prerequisites must be an iterable of identifiers") from exc
+            raise ValidationError(
+                "available prerequisites must be an iterable of identifiers"
+            ) from exc
         for prerequisite in available_set:
             validate_identifier(prerequisite, field="available prerequisite")
         return {
@@ -100,25 +108,34 @@ class DependencyGraph:
             if any(req not in available_set for req in task.prerequisites)
         }
 
-    def ready(self, completed: Iterable[str] = (), failed: Iterable[str] = ()) -> tuple[TaskSpec, ...]:
-        if isinstance(completed, (str, bytes)) or isinstance(failed, (str, bytes)):
-            raise ValidationError("completed and failed values must be iterables of task identifiers")
+    def ready(
+        self, completed: Iterable[str] = (), failed: Iterable[str] = ()
+    ) -> tuple[TaskSpec, ...]:
+        if isinstance(completed, str | bytes) or isinstance(failed, str | bytes):
+            raise ValidationError(
+                "completed and failed values must be iterables of task identifiers"
+            )
         try:
             completed_set = self._completed_ids | frozenset(completed)
             failed_set = frozenset(failed)
         except TypeError as exc:
-            raise ValidationError("completed and failed values must be iterables of task identifiers") from exc
+            raise ValidationError(
+                "completed and failed values must be iterables of task identifiers"
+            ) from exc
         for task_id in completed_set | failed_set:
             validate_identifier(task_id, field="task id")
         if completed_set.intersection(self._tasks):
             raise ValidationError("completed task IDs must not also be pending graph tasks")
         ready = [
-            task for task in self._tasks.values()
+            task
+            for task in self._tasks.values()
             if task.id not in completed_set
             and task.id not in failed_set
             and all(dep in completed_set for dep in task.dependencies)
         ]
-        return tuple(sorted(ready, key=lambda task: (-task.priority, self._order[task.id], task.id)))
+        return tuple(
+            sorted(ready, key=lambda task: (-task.priority, self._order[task.id], task.id))
+        )
 
     def parallelizable(self, completed: Iterable[str] = ()) -> tuple[str, ...]:
         """Return the currently dependency-ready task IDs (before resource packing)."""
@@ -153,7 +170,11 @@ class DependencyGraph:
         max_parallel_tasks: int = 4,
     ) -> tuple[tuple[str, ...], ...]:
         """Produce deterministic batches respecting dependencies and resource budgets."""
-        if isinstance(max_parallel_tasks, bool) or not isinstance(max_parallel_tasks, int) or max_parallel_tasks < 1:
+        if (
+            isinstance(max_parallel_tasks, bool)
+            or not isinstance(max_parallel_tasks, int)
+            or max_parallel_tasks < 1
+        ):
             raise ValidationError("max_parallel_tasks must be a positive integer")
         capacities: dict[str, int] = {}
         if resource_capacities is not None:
@@ -181,7 +202,9 @@ class DependencyGraph:
         batches: list[tuple[str, ...]] = []
         while remaining:
             if not ready:
-                raise PlanningError("no schedulable task remains; dependency graph is cyclic or unsatisfied")
+                raise PlanningError(
+                    "no schedulable task remains; dependency graph is cyclic or unsatisfied"
+                )
             batch: list[str] = []
             deferred: list[tuple[int, int, str]] = []
             used: dict[str, int] = defaultdict(int)
@@ -189,7 +212,10 @@ class DependencyGraph:
                 key = heapq.heappop(ready)
                 task_id = key[2]
                 task = self._tasks[task_id]
-                if all(used[name] + demand <= capacities.get(name, 0) for name, demand in task.resources.items()):
+                if all(
+                    used[name] + demand <= capacities.get(name, 0)
+                    for name, demand in task.resources.items()
+                ):
                     batch.append(task_id)
                     for name, demand in task.resources.items():
                         used[name] += demand
@@ -210,7 +236,10 @@ class DependencyGraph:
         return tuple(batches)
 
     def _indegrees(self) -> tuple[dict[str, int], dict[str, list[str]]]:
-        indegree = {task_id: len(dependencies) for task_id, dependencies in self._internal_dependencies.items()}
+        indegree = {
+            task_id: len(dependencies)
+            for task_id, dependencies in self._internal_dependencies.items()
+        }
         return indegree, self._dependents
 
     def _heap_key(self, task_id: str) -> tuple[int, int, str]:
@@ -250,7 +279,7 @@ class DependencyGraph:
                     active_path.append(dependency)
                     stack.append((dependency, 0))
                 elif color[dependency] == 1:
-                    for cycle_node in active_path[active_index[dependency]:]:
+                    for cycle_node in active_path[active_index[dependency] :]:
                         if cycle_node not in found_set:
                             found.append(cycle_node)
                             found_set.add(cycle_node)
