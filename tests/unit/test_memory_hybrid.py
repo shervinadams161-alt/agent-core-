@@ -1,0 +1,117 @@
+"""Tests for unified layered memory, hybrid retrieval, consolidation, and context optimization."""
+
+from __future__ import annotations
+from agent_core.agents.service import RegisterAgentRequest
+
+import pytest
+
+from agent_core.bootstrap import Container
+from agent_core.memory.embeddings import DeterministicHashEmbedding, cosine_similarity
+from agent_core.memory.hybrid import (
+    ContextOptimizer,
+    HybridMemoryRetriever,
+    MemoryConsolidator,
+    MemoryLayer,
+)
+from agent_core.memory.permissions import MemoryActor
+from agent_core.models import MemoryScope
+
+
+def test_deterministic_hash_embedding_similarity() -> None:
+    emb = DeterministicHashEmbedding(dimensions=128)
+    v1 = emb.embed("distributed task orchestration and workflow engine")
+    v2 = emb.embed("distributed workflow engine for task orchestration")
+    v3 = emb.embed("chocolate cake baking recipe")
+    assert len(v1) == 128
+    assert cosine_similarity(v1, v2) > cosine_similarity(v1, v3)
+
+
+def test_hybrid_retrieval_respects_permissions_and_layers(container: Container) -> None:
+    a1 = container.agents.register(RegisterAgentRequest(name="mem-agent-1"))
+    a2 = container.agents.register(RegisterAgentRequest(name="mem-agent-2"))
+    actor1 = MemoryActor.agent(a1.id)
+    actor2 = MemoryActor.agent(a2.id)
+
+    container.memories.remember(
+        actor=actor1,
+        agent_id=a1.id,
+        scope=MemoryScope.AGENT,
+        kind="fact",
+        key="secret_note",
+        content="Agent 1 private workflow orchestration checkpoint secret",
+        data={"layer": MemoryLayer.SEMANTIC.value},
+        importance=0.9,
+    )
+    container.memories.remember(
+        actor=MemoryActor.operator(),
+        agent_id=a1.id,
+        scope=MemoryScope.SHARED,
+        kind="procedure",
+        key="shared_proc",
+        content="Shared workflow orchestration retry procedure",
+        data={"layer": MemoryLayer.PROCEDURAL.value},
+        importance=0.8,
+    )
+
+    assert container.hybrid_memory is not None
+    hits_a1 = container.hybrid_memory.search(
+        actor=actor1,
+        agent_id=a1.id,
+        query="workflow orchestration",
+        layer=MemoryLayer.PROCEDURAL,
+    )
+    assert len(hits_a1) == 1
+    assert hits_a1[0].layer == MemoryLayer.PROCEDURAL
+
+    # Agent 2 can see shared memory, NOT Agent 1's private AGENT-scoped memory
+    hits_a2 = container.hybrid_memory.search(
+        actor=actor2,
+        agent_id=a2.id,
+        query="workflow orchestration checkpoint secret",
+        include_shared=True,
+    )
+    assert all(h.record.agent_id != a1.id or h.record.scope == MemoryScope.SHARED for h in hits_a2)
+
+
+def test_memory_consolidator_deduplicates_near_identical_records(container: Container) -> None:
+    a1 = container.agents.register(RegisterAgentRequest(name="consol-agent"))
+    actor = MemoryActor.agent(a1.id)
+    container.memories.remember(
+        actor=actor,
+        agent_id=a1.id,
+        scope=MemoryScope.AGENT,
+        kind="fact",
+        content="Use SQLite WAL mode for concurrent task checkpoints",
+        importance=0.9,
+    )
+    container.memories.remember(
+        actor=actor,
+        agent_id=a1.id,
+        scope=MemoryScope.AGENT,
+        kind="fact",
+        content="Use SQLite WAL mode for concurrent task checkpoints",
+        importance=0.4,
+    )
+    assert container.memory_consolidator is not None
+    report = container.memory_consolidator.consolidate(actor=actor, agent_id=a1.id)
+    assert report.duplicates_found >= 1
+    assert len(report.superseded_ids) >= 1
+
+
+def test_context_optimizer_respects_token_budget(container: Container) -> None:
+    a1 = container.agents.register(RegisterAgentRequest(name="ctx-opt-agent"))
+    actor = MemoryActor.agent(a1.id)
+    for i in range(5):
+        container.memories.remember(
+            actor=actor,
+            agent_id=a1.id,
+            scope=MemoryScope.AGENT,
+            kind="fact",
+            content=f"Memory item {i} " + ("x" * 100),
+            importance=0.7,
+        )
+    assert container.hybrid_memory is not None
+    hits = container.hybrid_memory.search(actor=actor, agent_id=a1.id, query="Memory item", limit=10)
+    opt = ContextOptimizer(chars_per_token=4)
+    selected = opt.select_for_context(hits, max_tokens=40)
+    assert 1 <= len(selected) < len(hits)

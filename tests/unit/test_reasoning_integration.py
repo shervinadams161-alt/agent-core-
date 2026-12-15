@@ -1,0 +1,139 @@
+"""Tests for integrated Goal-Oriented Reasoning Engine and Orchestration Bridge."""
+
+from __future__ import annotations
+from agent_core.agents.service import RegisterAgentRequest
+
+import json
+import threading
+from pathlib import Path
+
+import pytest
+
+from agent_core.bootstrap import Container
+from agent_core.models import AgentStatus
+from agent_core.providers.base import ModelMessage, ModelRequest, ModelResponse, ModelUsage
+from agent_core.reasoning import (
+    DeterministicPlanningStrategy,
+    EvaluationCriteria,
+    GoalManager,
+    GoalRunner,
+    GoalStatus,
+    PlanningContext,
+    PlanningEngine,
+    ReasoningConfig,
+    ScriptedPlanningStrategy,
+    TaskSpec,
+)
+from agent_core.reasoning.advanced import (
+    ConfidenceTracker,
+    HierarchicalGoalPlanner,
+    ModelBackedPlanningStrategy,
+    ResourceBudget,
+)
+from agent_core.reasoning.bridge import ReasoningOrchestrationBridge, ThreadPoolPlanOrchestrator
+from agent_core.reasoning.models import PlanProposal
+
+
+def test_hierarchical_goal_decomposition_and_budget() -> None:
+    gm = GoalManager()
+    parent = gm.create("Deliver unified core")
+    planner = HierarchicalGoalPlanner(gm)
+    children = planner.decompose(
+        parent,
+        [("Build memory", "Hybrid retrieval"), ("Build supervisor", "Multi-agent")],
+        budget=ResourceBudget(max_steps=4),
+    )
+    assert len(children) == 2
+    assert all(c.parent_id == parent.id for c in children)
+    with pytest.raises(ValueError):
+        planner.decompose(parent, [("a", "b"), ("c", "d")], budget=ResourceBudget(max_steps=1))
+
+
+def test_confidence_tracker_triggers_replan_on_failures() -> None:
+    tracker = ConfidenceTracker(replan_threshold=0.6)
+    low = tracker.assess(succeeded_steps=1, failed_steps=2, total_steps=3, evaluation_score=0.3)
+    assert low.should_replan is True
+    assert low.confidence < 0.6
+    assert low.uncertainty == pytest.approx(1.0 - low.confidence)
+
+    high = tracker.assess(succeeded_steps=3, failed_steps=0, total_steps=3, evaluation_score=0.95)
+    assert high.should_replan is False
+    assert high.confidence > 0.8
+
+
+def test_goal_runner_executes_and_replans_on_failure() -> None:
+    gm = GoalManager()
+    goal = gm.create("Run analysis", criteria=EvaluationCriteria(required_terms=("verified",)))
+    orch = ThreadPoolPlanOrchestrator()
+    try:
+        runner = GoalRunner(gm, orch, planning_engine=PlanningEngine(ReasoningConfig(max_plan_revisions=2)))
+        strat = ScriptedPlanningStrategy(
+            {
+                0: [PlanProposal(
+                    strategy_id="primary",
+                    tasks=(TaskSpec(id="step1", description="First attempt"),),
+                    rationale="Primary strategy",
+                )],
+                1: [PlanProposal(
+                    strategy_id="fallback",
+                    tasks=(TaskSpec(id="step2", description="Recovery attempt"),),
+                    rationale="Fallback strategy",
+                )],
+            }
+        )
+
+        def handler(task: TaskSpec, ctx) -> str:
+            if task.id == "step1":
+                raise RuntimeError("transient failure")
+            return f"{task.id}: verified output"
+
+        res = runner.run_goal(
+            goal.id,
+            strategy=strat,
+            handler=handler,
+            context=PlanningContext(),
+            evidence_provider=lambda er: ['retry_evidence'],
+        )
+        assert res.status == GoalStatus.COMPLETED
+        assert res.revisions >= 1
+        assert "verified" in res.output
+    finally:
+        orch.close()
+
+def test_reasoning_bridge_materializes_canonical_task(container: Container) -> None:
+    agent = container.agents.register(RegisterAgentRequest(name="reasoner", allowed_tools=("echo",)))
+    session = container.sessions.create(agent_id=agent.id, title="reasoning-session")
+    assert container.goal_manager is not None
+    assert container.planning_engine is not None
+    assert container.reasoning_bridge is not None
+
+    goal = container.goal_manager.create("Materialize into TaskService")
+    from agent_core.reasoning.planning import PlanningRequest
+
+    plan = container.planning_engine.plan(
+        goal, DeterministicPlanningStrategy(), PlanningContext(),
+    )
+    task = container.reasoning_bridge.materialize_task(
+        agent_id=agent.id,
+        session_id=session.id,
+        goal=goal,
+        plan=plan,
+        tool_mapping={"analyze": "echo", "execute": "echo", "complete": "echo"},
+        arguments_by_step={t.id: {"message": t.description} for t in plan.tasks},
+    )
+    persisted = container.tasks.get(task.id)
+    assert persisted.metadata["goal_id"] == goal.id
+    assert persisted.metadata["plan_id"] == plan.id
+    assert len(persisted.input["steps"]) == len(plan.tasks)
+
+
+def test_model_backed_planning_strategy_with_fallback(container: Container) -> None:
+    assert container.router is not None
+    strat = ModelBackedPlanningStrategy(container.router, model="mock-fast")
+    gm = GoalManager()
+    goal = gm.create("Summarize logs")
+    from agent_core.reasoning.planning import PlanningRequest
+
+    proposals = strat.propose(PlanningRequest(goal=goal, context=PlanningContext()))
+    assert len(proposals) >= 1
+    assert len(proposals[0].tasks) >= 1
