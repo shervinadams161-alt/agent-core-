@@ -33,6 +33,7 @@ class WorkflowStepContext:
     cancel_event: threading.Event
     deadline_monotonic: float | None = None
     workflow_cancel_event: threading.Event | None = None
+    workflow_deadline_monotonic: float | None = None
 
     def is_cancelled(self) -> bool:
         return self.cancel_event.is_set() or (
@@ -417,6 +418,7 @@ class WorkflowEngine:
         prior_attempts: dict[str, int] = {}
         already_compensated: set[str] = set()
         uncertain_steps: set[str] = set()
+        deadline_error: str | None = None
         persisted_agent_id = agent_id
 
         if resume and self._store is not None:
@@ -517,6 +519,7 @@ class WorkflowEngine:
                 cancel_event=step_cancel,
                 deadline_monotonic=deadline_mono,
                 workflow_cancel_event=cancel,
+                workflow_deadline_monotonic=workflow_deadline,
             )
 
             def _call() -> Any:
@@ -767,18 +770,23 @@ class WorkflowEngine:
                         step_records=MappingProxyType(records),
                         error="Workflow cancelled",
                     )
-                if spec.deadline_s is not None and (time.monotonic() - start_time) > spec.deadline_s:
-                    err = f"Workflow exceeded deadline {spec.deadline_s}s"
-                    self._persist(
-                        spec, WorkflowStatus.TIMED_OUT, outputs, records, err, agent_id=persisted_agent_id
-                    )
-                    return WorkflowRunResult(
-                        workflow_id=spec.workflow_id,
-                        status=WorkflowStatus.TIMED_OUT,
-                        outputs=MappingProxyType(outputs),
-                        step_records=MappingProxyType(records),
-                        error=err,
-                    )
+                if (
+                    spec.deadline_s is not None
+                    and time.monotonic() >= start_time + spec.deadline_s
+                ):
+                    deadline_error = f"Workflow exceeded deadline {spec.deadline_s}s"
+                    timed_out = True
+                    for step_id in sorted(remaining):
+                        records[step_id] = StepExecutionRecord(
+                            step_id=step_id,
+                            status="timed_out",
+                            attempts=0,
+                            error=deadline_error,
+                            timeout_requested=True,
+                        )
+                        failed.add(step_id)
+                    remaining.clear()
+                    break
 
                 ready: list[WorkflowStep] = []
                 for sid in list(remaining):
@@ -856,7 +864,7 @@ class WorkflowEngine:
                 final_status = WorkflowStatus.TIMED_OUT
             else:
                 final_status = WorkflowStatus.FAILED
-            err = f"Steps failed: {sorted(failed)}"
+            err = deadline_error or f"Steps failed: {sorted(failed)}"
             self._persist(spec, final_status, outputs, records, err, agent_id=persisted_agent_id)
             return WorkflowRunResult(
                 workflow_id=spec.workflow_id,

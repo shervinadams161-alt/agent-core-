@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from agent_core.errors import (
@@ -37,6 +39,7 @@ from agent_core.workflow import (
     WorkflowSpec,
     WorkflowStatus,
     WorkflowStep,
+    WorkflowStepContext,
     plan_to_workflow,
 )
 
@@ -105,6 +108,65 @@ def test_step_typeerror_is_not_retried_with_a_second_context_call() -> None:
 
     assert result.status == WorkflowStatus.FAILED
     assert calls == [1]
+
+
+def test_global_deadline_is_exposed_to_steps_and_stops_dependants() -> None:
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    captured_deadlines: list[tuple[float | None, float | None]] = []
+    compensation_calls: list[str] = []
+    later_steps: list[str] = []
+
+    def blocking_action(_outputs, context: WorkflowStepContext) -> str:
+        captured_deadlines.append(
+            (context.deadline_monotonic, context.workflow_deadline_monotonic)
+        )
+        started.set()
+        release.wait(timeout=1.0)
+        finished.set()
+        return "late"
+
+    result = WorkflowEngine().run(
+        WorkflowSpec(
+            workflow_id="wf_global_deadline_context",
+            deadline_s=0.25,
+            steps=(
+                WorkflowStep(
+                    step_id="prepare",
+                    action=lambda _outputs: "prepared",
+                    compensation=Compensation(
+                        handler=lambda _outputs: compensation_calls.append("prepare")
+                    ),
+                ),
+                WorkflowStep(
+                    step_id="blocking",
+                    depends_on=("prepare",),
+                    action=blocking_action,
+                ),
+                WorkflowStep(
+                    step_id="dependent",
+                    depends_on=("blocking",),
+                    action=lambda _outputs: (later_steps.append("ran"), "unexpected")[1],
+                ),
+            ),
+        )
+    )
+    release.set()
+    assert finished.wait(timeout=1.0)
+
+    assert started.is_set()
+    assert captured_deadlines[0][0] is not None
+    assert captured_deadlines[0][1] is not None
+    assert captured_deadlines[0][0] == captured_deadlines[0][1]
+    assert result.status == WorkflowStatus.TIMED_OUT
+    assert result.execution_uncertain is True
+    assert result.compensation_suppressed is True
+    assert result.step_records["blocking"].execution_uncertain is True
+    assert result.step_records["dependent"].status == "timed_out"
+    assert result.step_records["prepare"].compensation_status == "suppressed_uncertain"
+    assert compensation_calls == []
+    assert later_steps == []
 
 
 def test_plan_compiles_to_workflow_and_executes() -> None:

@@ -554,7 +554,13 @@ class TestStreaming:
             sleep=_no_sleep,
         )
 
-        chunks_iter, _meta = router.stream(_request(provider=None, model=None))
+        chunks_iter, _meta = router.stream(
+            _request(
+                provider=None,
+                model=None,
+                metadata={"agent_id": "agent-stream-usage"},
+            )
+        )
         assert ledger.snapshot().reserved_tokens == 0
         chunks = list(chunks_iter)
         assert chunks[-1].response is not None
@@ -566,6 +572,7 @@ class TestStreaming:
         assert record.actual_cost_usd is None
         assert record.estimated_cost_usd is not None
         assert record.pricing_version == "model_spec"
+        assert record.agent_id == "agent-stream-usage"
 
     def test_generate_estimates_tokens_when_provider_omits_usage(self) -> None:
         class NoUsageProvider(MockProvider):
@@ -589,7 +596,13 @@ class TestStreaming:
             sleep=_no_sleep,
         )
 
-        result = router.generate(_request(provider=None, model=None))
+        result = router.generate(
+            _request(
+                provider=None,
+                model=None,
+                metadata={"agent_id": "agent-generate-usage"},
+            )
+        )
         record = ledger.usage_records()[-1]
         assert result.response.usage.input_tokens > 0
         assert result.response.usage.output_tokens > 0
@@ -597,6 +610,44 @@ class TestStreaming:
         assert record.cost_status == "estimated"
         assert record.actual_cost_usd is None
         assert record.estimated_cost_usd is not None
+        assert record.agent_id == "agent-generate-usage"
+
+    def test_provider_reported_zero_cost_is_not_unknown_or_estimated(self) -> None:
+        class ZeroCostProvider(MockProvider):
+            def generate(self, request):  # type: ignore[override]
+                return ModelResponse(
+                    request_id=request.request_id,
+                    provider=self.name,
+                    model=request.model or "mock-fast",
+                    content="ok",
+                    usage=ModelUsage(
+                        input_tokens=2,
+                        output_tokens=1,
+                        actual_cost_usd=0.0,
+                    ),
+                )
+
+        provider = ZeroCostProvider(name="zero-cost")
+        registry = _registry(("zero-cost", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=1.0))
+        router = ModelRouter(registry, budget_ledger=ledger, sleep=_no_sleep)
+
+        result = router.generate(
+            _request(
+                request_id="req_zero_cost",
+                provider="zero-cost",
+                model="mock-fast",
+            )
+        )
+
+        record = ledger.usage_records()[-1]
+        snapshot = ledger.snapshot()
+        assert result.actual_cost_usd == 0.0
+        assert result.cost_status == "actual_reported"
+        assert record.actual_cost_usd == 0.0
+        assert record.cost_status == "actual_reported"
+        assert snapshot.reported_actual_cost_usd == 0.0
+        assert snapshot.unknown_cost_requests == 0
 
     def test_closing_partial_stream_retains_uncertain_reservation(self) -> None:
         provider = MockProvider()

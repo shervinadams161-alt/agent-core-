@@ -4,27 +4,27 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Mapping, Protocol, Sequence, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from agent_core.errors import PlanningError, ValidationError
+from agent_core.reasoning._validators import validate_identifier, validate_input
 from agent_core.reasoning.config import ReasoningConfig
 from agent_core.reasoning.decisions import DecisionEngine
 from agent_core.reasoning.graph import DependencyGraph
 from agent_core.reasoning.models import (
-    DecisionRecord,
     EvaluationResult,
     Goal,
     Plan,
+    PlanningContext,
     PlanProposal,
     PlanValidation,
-    PlanningContext,
     TaskOutcome,
     TaskRunStatus,
     TaskSpec,
 )
-from agent_core.reasoning._validators import validate_identifier, validate_input
 
 
 @dataclass(frozen=True)
@@ -97,8 +97,8 @@ class PlanningEngine:
         config: ReasoningConfig | None = None,
         *,
         decisions: DecisionEngine | None = None,
-        clock=time.time,
-    ):
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self.config = config if config is not None else ReasoningConfig()
         if not isinstance(self.config, ReasoningConfig):
             raise ValidationError("config must be a ReasoningConfig")

@@ -197,6 +197,7 @@ class UsageRecord:
     actual_cost_usd: float | None
     cost_known: bool
     cost_status: str = "unknown"
+    agent_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +231,7 @@ class BudgetSnapshot:
     estimated_cost_usd: float = 0.0
     reported_actual_cost_usd: float = 0.0
     uncertain_requests: int = 0
+    active_reservations: int = 0
 
 
 class BudgetLedger:
@@ -583,7 +585,10 @@ class BudgetLedger:
                     ) AS unknown_cost_requests,
                     COALESCE(
                         SUM(CASE WHEN state = 'uncertain' THEN 1 ELSE 0 END), 0
-                    ) AS uncertain_requests
+                    ) AS uncertain_requests,
+                    COALESCE(
+                        SUM(CASE WHEN state IN ('reserved', 'uncertain') THEN 1 ELSE 0 END), 0
+                    ) AS active_reservations
                 FROM provider_budget_ledger
                 """
             )
@@ -597,6 +602,7 @@ class BudgetLedger:
                 actual_cost=float(totals["actual_cost"]),
                 unknown_cost_requests=int(totals["unknown_cost_requests"]),
                 uncertain_requests=int(totals["uncertain_requests"]),
+                active_reservations=int(totals["active_reservations"]),
             )
         with self._lock:
             reserved_tokens = sum(tokens for tokens, _ in self._reservations.values())
@@ -612,6 +618,7 @@ class BudgetLedger:
                 actual_cost=self._used_actual_cost,
                 unknown_cost_requests=self._unknown_cost_requests,
                 uncertain_requests=len(self._uncertain_ids),
+                active_reservations=len(self._reservations),
             )
 
     def _snapshot(
@@ -625,6 +632,7 @@ class BudgetLedger:
         actual_cost: float,
         unknown_cost_requests: int,
         uncertain_requests: int,
+        active_reservations: int,
     ) -> BudgetSnapshot:
         return BudgetSnapshot(
             used_tokens=used_tokens,
@@ -641,6 +649,7 @@ class BudgetLedger:
             estimated_cost_usd=round(estimated_cost, 6),
             reported_actual_cost_usd=round(actual_cost, 6),
             uncertain_requests=uncertain_requests,
+            active_reservations=active_reservations,
         )
 
 

@@ -5,18 +5,24 @@ from __future__ import annotations
 import threading
 import uuid
 from collections import deque
-from typing import Sequence
+from collections.abc import Sequence
 
 from agent_core.errors import PlanningError, ValidationError
-from agent_core.reasoning.config import ReasoningConfig
-from agent_core.reasoning.models import DecisionRecord, Goal, PlanProposal, PlanValidation, PlanningContext
 from agent_core.reasoning._validators import validate_identifier, validate_input
+from agent_core.reasoning.config import ReasoningConfig
+from agent_core.reasoning.models import (
+    DecisionRecord,
+    Goal,
+    PlanningContext,
+    PlanProposal,
+    PlanValidation,
+)
 
 
 class DecisionEngine:
     """Selects among validated options and records rationale/confidence metadata."""
 
-    def __init__(self, config: ReasoningConfig | None = None):
+    def __init__(self, config: ReasoningConfig | None = None) -> None:
         self.config = config if config is not None else ReasoningConfig()
         if not isinstance(self.config, ReasoningConfig):
             raise ValidationError("config must be a ReasoningConfig")
@@ -113,7 +119,7 @@ class DecisionEngine:
         return record
 
     @staticmethod
-    def _bounded_constraint(value) -> str:
+    def _bounded_constraint(value: object) -> str:
         text = str(value)
         return text if len(text) <= 1024 else text[:1008] + "...[truncated]"
 

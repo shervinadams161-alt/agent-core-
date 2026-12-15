@@ -1,17 +1,11 @@
 """Tests for integrated Goal-Oriented Reasoning Engine and Orchestration Bridge."""
 
 from __future__ import annotations
-from agent_core.agents.service import RegisterAgentRequest
-
-import json
-import threading
-from pathlib import Path
 
 import pytest
 
+from agent_core.agents.service import RegisterAgentRequest
 from agent_core.bootstrap import Container
-from agent_core.models import AgentStatus
-from agent_core.providers.base import ModelMessage, ModelRequest, ModelResponse, ModelUsage
 from agent_core.reasoning import (
     DeterministicPlanningStrategy,
     EvaluationCriteria,
@@ -30,7 +24,7 @@ from agent_core.reasoning.advanced import (
     ModelBackedPlanningStrategy,
     ResourceBudget,
 )
-from agent_core.reasoning.bridge import ReasoningOrchestrationBridge, ThreadPoolPlanOrchestrator
+from agent_core.reasoning.bridge import ThreadPoolPlanOrchestrator
 from agent_core.reasoning.models import PlanProposal
 
 
@@ -100,6 +94,52 @@ def test_goal_runner_executes_and_replans_on_failure() -> None:
     finally:
         orch.close()
 
+def test_goal_runner_uses_configured_agent_as_default_handler() -> None:
+    class AgentConfig:
+        default_timeout = 8.0
+
+    class StubAgent:
+        def __init__(self) -> None:
+            self.config = AgentConfig()
+            self.prompts: list[str] = []
+            self.timeouts: list[float] = []
+
+        def run(self, prompt: str, *, timeout: float) -> str:
+            self.prompts.append(prompt)
+            self.timeouts.append(timeout)
+            return "verified by the configured agent"
+
+    goals = GoalManager()
+    goal = goals.create(
+        "Run an agent task",
+        criteria=EvaluationCriteria(required_terms=("verified",)),
+    )
+    agent = StubAgent()
+    orchestrator = ThreadPoolPlanOrchestrator()
+    try:
+        runner = GoalRunner(goals, orchestrator, agent=agent)
+        strategy = ScriptedPlanningStrategy(
+            {
+                0: [
+                    PlanProposal(
+                        strategy_id="agent-plan",
+                        tasks=(TaskSpec(id="agent-task", description="Verify the result"),),
+                        rationale="Exercise the configured agent handler.",
+                    )
+                ]
+            }
+        )
+        result = runner.run_goal(goal.id, strategy=strategy, context=PlanningContext())
+    finally:
+        orchestrator.close()
+
+    assert result.status == GoalStatus.COMPLETED
+    assert len(agent.prompts) == 1
+    assert "Action:" in agent.prompts[0]
+    assert agent.timeouts[0] > 0
+    assert "verified" in result.output
+
+
 def test_reasoning_bridge_materializes_canonical_task(container: Container) -> None:
     agent = container.agents.register(RegisterAgentRequest(name="reasoner", allowed_tools=("echo",)))
     session = container.sessions.create(agent_id=agent.id, title="reasoning-session")
@@ -108,7 +148,6 @@ def test_reasoning_bridge_materializes_canonical_task(container: Container) -> N
     assert container.reasoning_bridge is not None
 
     goal = container.goal_manager.create("Materialize into TaskService")
-    from agent_core.reasoning.planning import PlanningRequest
 
     plan = container.planning_engine.plan(
         goal, DeterministicPlanningStrategy(), PlanningContext(),

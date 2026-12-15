@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
-import threading
+import math
 import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Callable, Mapping, Sequence
+from typing import Protocol
 
 from agent_core.errors import PlanningError, ValidationError
+from agent_core.reasoning._validators import SecretRedactor
+from agent_core.reasoning.bridge import PlanOrchestrator, ThreadPoolPlanOrchestrator
 from agent_core.reasoning.config import ReasoningConfig
 from agent_core.reasoning.decisions import DecisionEngine
 from agent_core.reasoning.evaluation import Evaluator, SelfEvaluator
-from agent_core.reasoning.bridge import PlanOrchestrator, ThreadPoolPlanOrchestrator
-from agent_core.reasoning.execution import PlanExecutionResult, PlanExecutor, TaskContext, TaskHandler
+from agent_core.reasoning.execution import (
+    PlanExecutionResult,
+    PlanExecutor,
+    TaskContext,
+    TaskHandler,
+)
 from agent_core.reasoning.goals import GoalManager
 from agent_core.reasoning.models import (
     DecisionRecord,
@@ -28,7 +35,6 @@ from agent_core.reasoning.models import (
 )
 from agent_core.reasoning.planning import PlanningEngine, PlanningStrategy
 from agent_core.reasoning.strategies import DeterministicPlanningStrategy
-from agent_core.reasoning._validators import SecretRedactor
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,17 @@ class GoalRunResult:
         object.__setattr__(self, "decisions", tuple(self.decisions))
 
 
+class _AgentConfigProto(Protocol):
+    default_timeout: float
+
+
+class _RunnableAgent(Protocol):
+    config: _AgentConfigProto
+
+    def run(self, prompt: str, *, timeout: float) -> str:
+        ...
+
+
 class GoalRunner:
     """Runs a goal through separate planning, execution, and evaluation layers."""
 
@@ -65,6 +82,7 @@ class GoalRunner:
         planning_engine: PlanningEngine | None = None,
         evaluator: Evaluator | None = None,
         default_handler: TaskHandler | None = None,
+        agent: _RunnableAgent | None = None,
         clock: Callable[[], float] = time.time,
     ):
         if not isinstance(goals, GoalManager):
@@ -84,7 +102,22 @@ class GoalRunner:
         self.evaluator = evaluator if evaluator is not None else SelfEvaluator()
         if not callable(getattr(self.evaluator, "evaluate", None)):
             raise ValidationError("evaluator must implement evaluate(output, criteria)")
+        if agent is not None:
+            if not callable(getattr(agent, "run", None)):
+                raise ValidationError("agent must implement run(prompt, timeout=...)")
+            agent_config = getattr(agent, "config", None)
+            agent_timeout = getattr(agent_config, "default_timeout", None)
+            if (
+                isinstance(agent_timeout, bool)
+                or not isinstance(agent_timeout, int | float)
+                or not math.isfinite(float(agent_timeout))
+                or agent_timeout <= 0
+            ):
+                raise ValidationError(
+                    "agent.config.default_timeout must be a finite positive number"
+                )
         self.default_handler = default_handler
+        self.agent: _RunnableAgent | None = agent
         self.clock = clock
         self.decisions: DecisionEngine = self.planning_engine.decisions
         self.executor = PlanExecutor(orchestrator, self.config, clock=clock)
@@ -121,9 +154,12 @@ class GoalRunner:
         chosen_strategy = strategy if strategy is not None else DeterministicPlanningStrategy()
         chosen_handler = handler
         if chosen_handler is None:
-            if self.default_handler is None:
-                raise ValidationError("provide a TaskHandler or default_handler")
-            chosen_handler = self.default_handler
+            if self.default_handler is not None:
+                chosen_handler = self.default_handler
+            elif self.agent is not None:
+                chosen_handler = self._agent_handler
+            else:
+                raise ValidationError("provide a TaskHandler, default_handler, or agent")
         if not callable(getattr(chosen_strategy, "propose", None)):
             raise ValidationError("strategy must implement propose(request)")
         if evidence_provider is not None and not callable(evidence_provider):
@@ -290,7 +326,12 @@ class GoalRunner:
             prompt = prompt[:99_980] + "...[truncated]"
         return self.agent.run(prompt, timeout=min(context.timeout, self.agent.config.default_timeout))
 
-    def _context_for(self, goal: Goal, source) -> PlanningContext:
+    def _context_for(
+        self,
+        goal: Goal,
+        source: PlanningContext | Callable[[], PlanningContext] | None,
+    ) -> PlanningContext:
+        current: PlanningContext | None
         if callable(source):
             current = source()
         else:
@@ -329,7 +370,18 @@ class GoalRunner:
             return output[:99_980] + "...[truncated]"
         return output
 
-    def _fail(self, goal_id, error, plans, outcomes, history, evaluations, decisions, revisions, evaluation_rounds):
+    def _fail(
+        self,
+        goal_id: str,
+        error: str,
+        plans: Sequence[Plan],
+        outcomes: Mapping[str, TaskOutcome],
+        history: Sequence[TaskOutcome],
+        evaluations: Sequence[EvaluationResult],
+        decisions: Sequence[DecisionRecord],
+        revisions: int,
+        evaluation_rounds: int,
+    ) -> GoalRunResult:
         self.goals.expire_due(now=self._now())
         goal = self.goals.get(goal_id)
         if goal.status == GoalStatus.ACTIVE:
@@ -340,8 +392,19 @@ class GoalRunner:
     def _empty_result(self, goal: Goal, *, error: str | None = None) -> GoalRunResult:
         return self._result(goal.id, goal.status, (), {}, (), (), (), 0, 0, error)
 
-    def _result(self, goal_id, status, plans, outcomes, history, evaluations, decisions,
-                revisions, evaluation_rounds, error=None):
+    def _result(
+        self,
+        goal_id: str,
+        status: GoalStatus,
+        plans: Sequence[Plan],
+        outcomes: Mapping[str, TaskOutcome],
+        history: Sequence[TaskOutcome],
+        evaluations: Sequence[EvaluationResult],
+        decisions: Sequence[DecisionRecord],
+        revisions: int,
+        evaluation_rounds: int,
+        error: str | None = None,
+    ) -> GoalRunResult:
         return GoalRunResult(
             goal_id=goal_id,
             status=status,

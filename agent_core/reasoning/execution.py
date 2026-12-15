@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Mapping, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from agent_core.errors import ValidationError
-from agent_core.reasoning.bridge import PlanOrchestrator, TaskStatus, ThreadPoolPlanOrchestrator
+from agent_core.reasoning._validators import validate_identifier, validate_input, validate_timeout
+from agent_core.reasoning.bridge import (
+    PlanOrchestrator,
+    TaskHandle,
+    TaskStatus,
+    ThreadPoolPlanOrchestrator,
+)
 from agent_core.reasoning.config import ReasoningConfig
 from agent_core.reasoning.graph import DependencyGraph
 from agent_core.reasoning.models import ExecutionStatus, Plan, TaskOutcome, TaskRunStatus, TaskSpec
-from agent_core.reasoning._validators import validate_identifier, validate_input, validate_timeout
 
 
 @dataclass(frozen=True)
@@ -72,9 +78,9 @@ class PlanExecutor:
         orchestrator: PlanOrchestrator | None = None,
         config: ReasoningConfig | None = None,
         *,
-        clock=time.time,
+        clock: Callable[[], float] = time.time,
         poll_interval: float = 0.001,
-    ):
+    ) -> None:
         self.orchestrator = orchestrator if orchestrator is not None else ThreadPoolPlanOrchestrator()
         if not isinstance(self.orchestrator, PlanOrchestrator):
             raise ValidationError("orchestrator must implement PlanOrchestrator")
@@ -123,7 +129,7 @@ class PlanExecutor:
                 self._mark_unstarted(by_id, outcomes, TaskRunStatus.TIMED_OUT, "goal deadline expired")
                 return PlanExecutionResult(ExecutionStatus.TIMED_OUT, outcomes, outputs, "goal deadline expired")
 
-            submitted: dict[str, tuple[TaskSpec, object]] = {}
+            submitted: dict[str, tuple[TaskSpec, TaskHandle]] = {}
             for task_id in batch:
                 spec = by_id[task_id]
                 if not all(dependency in outputs for dependency in spec.dependencies):
@@ -150,8 +156,14 @@ class PlanExecutor:
                     cancellation_event=cancel,
                 )
                 try:
+                    def run_handler(
+                        task_spec: TaskSpec = spec,
+                        context: TaskContext = task_context,
+                    ) -> str:
+                        return handler(task_spec, context)
+
                     scheduled = self.orchestrator.submit(
-                        lambda spec=spec, context=task_context: handler(spec, context),
+                        run_handler,
                         timeout=effective_timeout,
                         max_retries=attempt_retries,
                     )
@@ -181,7 +193,14 @@ class PlanExecutor:
 
         return PlanExecutionResult(ExecutionStatus.SUCCEEDED, outcomes, outputs)
 
-    def _wait_batch(self, submitted, outcomes, outputs, plan, cancel):
+    def _wait_batch(
+        self,
+        submitted: dict[str, tuple[TaskSpec, TaskHandle]],
+        outcomes: dict[str, TaskOutcome],
+        outputs: dict[str, str],
+        plan: Plan,
+        cancel: threading.Event,
+    ) -> tuple[ExecutionStatus, str] | None:
         pending = dict(submitted)
         while pending:
             if cancel.is_set():
@@ -200,14 +219,25 @@ class PlanExecutor:
         return None
 
     @staticmethod
-    def _collect_finished(pending, outcomes, outputs, *, cancelled=False, timed_out=False):
+    def _collect_finished(
+        pending: dict[str, tuple[TaskSpec, TaskHandle]],
+        outcomes: dict[str, TaskOutcome],
+        outputs: dict[str, str],
+        *,
+        cancelled: bool = False,
+        timed_out: bool = False,
+    ) -> bool:
         finished_ids = []
         for task_id, (spec, scheduled) in pending.items():
             status = scheduled.status
             if status == TaskStatus.SUCCEEDED:
-                outcome = TaskOutcome(spec, TaskRunStatus.SUCCEEDED, result=scheduled.result, attempts=scheduled.attempts)
+                result = scheduled.result
+                assert result is not None
+                outcome = TaskOutcome(
+                    spec, TaskRunStatus.SUCCEEDED, result=result, attempts=scheduled.attempts
+                )
                 outcomes[task_id] = outcome
-                outputs[task_id] = scheduled.result
+                outputs[task_id] = result
                 finished_ids.append(task_id)
             elif status == TaskStatus.FAILED:
                 outcomes[task_id] = TaskOutcome(spec, TaskRunStatus.FAILED, error=scheduled.error, attempts=scheduled.attempts)
@@ -258,22 +288,30 @@ class PlanExecutor:
                     raise ValidationError(f"plan batch violates dependency order for {task_id!r}")
             done.update(batch)
 
-    def _remaining(self, deadline_at):
+    def _remaining(self, deadline_at: float | None) -> float | None:
         if deadline_at is None:
             return None
         return float(deadline_at) - float(self._clock())
 
-    def _deadline_expired(self, deadline_at) -> bool:
-        return deadline_at is not None and self._remaining(deadline_at) <= 0
+    def _deadline_expired(self, deadline_at: float | None) -> bool:
+        remaining = self._remaining(deadline_at)
+        return remaining is not None and remaining <= 0
 
     @staticmethod
-    def _mark_unstarted(by_id, outcomes, status, message):
+    def _mark_unstarted(
+        by_id: Mapping[str, TaskSpec],
+        outcomes: dict[str, TaskOutcome],
+        status: TaskRunStatus,
+        message: str,
+    ) -> None:
         for task_id, spec in by_id.items():
             if task_id not in outcomes:
                 outcomes[task_id] = TaskOutcome(spec, status, error=message)
 
     @staticmethod
-    def _status_from_outcomes(outcomes):
+    def _status_from_outcomes(
+        outcomes: Mapping[str, TaskOutcome],
+    ) -> ExecutionStatus:
         statuses = {outcome.status for outcome in outcomes.values()}
         if TaskRunStatus.CANCELLED in statuses:
             return ExecutionStatus.CANCELLED
@@ -282,5 +320,5 @@ class PlanExecutor:
         return ExecutionStatus.FAILED
 
     @staticmethod
-    def _first_error(outcomes):
+    def _first_error(outcomes: Mapping[str, TaskOutcome]) -> str:
         return next((outcome.error for outcome in outcomes.values() if outcome.error), "task execution failed")

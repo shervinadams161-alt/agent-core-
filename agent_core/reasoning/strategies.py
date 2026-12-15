@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Mapping, Sequence
 
 from agent_core.errors import ValidationError
-from agent_core.reasoning.models import PlanProposal, TaskRunStatus, TaskSpec
-from agent_core.reasoning.planning import PlanningRequest
 from agent_core.reasoning._validators import validate_input
+from agent_core.reasoning.models import PlanProposal, TaskOutcome, TaskRunStatus, TaskSpec
+from agent_core.reasoning.planning import PlanningRequest
 
 
 class DeterministicPlanningStrategy:
@@ -23,7 +23,7 @@ class DeterministicPlanningStrategy:
 
     strategy_id = "deterministic-linear-v1"
 
-    def __init__(self, alternatives: Sequence[PlanProposal] = ()):
+    def __init__(self, alternatives: Sequence[PlanProposal] = ()) -> None:
         self.alternatives = tuple(alternatives)
         if any(not isinstance(item, PlanProposal) for item in self.alternatives):
             raise ValidationError("alternatives must contain PlanProposal instances")
@@ -49,8 +49,8 @@ class DeterministicPlanningStrategy:
         ]
         if not parts:
             parts = [request.goal.description.strip()]
-        tasks = []
-        previous = ()
+        tasks: list[TaskSpec] = []
+        previous: tuple[str, ...] = ()
         for index, part in enumerate(parts, start=1):
             task_id = f"step-{index}"
             tasks.append(TaskSpec(
@@ -69,10 +69,15 @@ class DeterministicPlanningStrategy:
         )
 
     @staticmethod
-    def _failure_recovery(request: PlanningRequest, failures) -> PlanProposal:
+    def _failure_recovery(
+        request: PlanningRequest, failures: Sequence[TaskOutcome]
+    ) -> PlanProposal:
+        previous_plan = request.previous_plan
+        if previous_plan is None:
+            raise ValidationError("failure recovery requires a previous plan")
         failed_ids = {outcome.task.id for outcome in failures}
-        recovered = []
-        for task in request.previous_plan.tasks:
+        recovered: list[TaskSpec] = []
+        for task in previous_plan.tasks:
             if task.id in request.completed_results:
                 continue
             if task.id in failed_ids:
@@ -127,7 +132,7 @@ class DeterministicPlanningStrategy:
 class ScriptedPlanningStrategy:
     """Deterministic test/example strategy returning configured candidates by revision."""
 
-    def __init__(self, proposals_by_revision: Mapping[int, Sequence[PlanProposal]]):
+    def __init__(self, proposals_by_revision: Mapping[int, Sequence[PlanProposal]]) -> None:
         copied = {}
         for revision, proposals in proposals_by_revision.items():
             if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:

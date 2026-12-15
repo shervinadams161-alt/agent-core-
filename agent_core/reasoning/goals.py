@@ -6,13 +6,18 @@ import math
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import replace
-from typing import Callable
 
 from agent_core.errors import NotFoundError, ValidationError
+from agent_core.reasoning._validators import (
+    SecretRedactor,
+    validate_identifier,
+    validate_input,
+    validate_timeout,
+)
 from agent_core.reasoning.config import ReasoningConfig
-from agent_core.reasoning.models import EvaluationResult, Goal, GoalStatus
-from agent_core.reasoning._validators import SecretRedactor, validate_identifier, validate_input, validate_timeout
+from agent_core.reasoning.models import EvaluationCriteria, EvaluationResult, Goal, GoalStatus
 
 _TERMINAL = {GoalStatus.COMPLETED, GoalStatus.FAILED, GoalStatus.CANCELLED, GoalStatus.EXPIRED}
 
@@ -20,7 +25,9 @@ _TERMINAL = {GoalStatus.COMPLETED, GoalStatus.FAILED, GoalStatus.CANCELLED, Goal
 class GoalManager:
     """Owns goal identity, parent-child links, deadlines, and cancellation signals."""
 
-    def __init__(self, config: ReasoningConfig | None = None, *, clock: Callable[[], float] = time.time):
+    def __init__(
+        self, config: ReasoningConfig | None = None, *, clock: Callable[[], float] = time.time
+    ) -> None:
         self.config = config if config is not None else ReasoningConfig()
         if not isinstance(self.config, ReasoningConfig):
             raise ValidationError("config must be a ReasoningConfig")
@@ -44,14 +51,12 @@ class GoalManager:
         *,
         priority: int = 50,
         parent_id: str | None = None,
-        criteria=None,
+        criteria: EvaluationCriteria | None = None,
         deadline_at: float | None = None,
         ttl_seconds: float | None = None,
         goal_id: str | None = None,
         owner_agent_id: str | None = None,
     ) -> Goal:
-        from agent_core.reasoning.models import EvaluationCriteria
-
         validate_input(description, field="goal description", max_len=100_000)
         if not description.strip():
             raise ValidationError("goal description must not be empty")

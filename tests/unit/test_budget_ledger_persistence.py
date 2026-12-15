@@ -32,6 +32,7 @@ def test_persisted_reservation_settlement_and_usage_survive_restart(tmp_path: Pa
     second = BudgetLedger(limits, database=second_db)
     assert second.snapshot().reserved_tokens == 30
     assert second.snapshot().reserved_cost_usd == 0.25
+    assert second.snapshot().active_reservations == 1
 
     usage = UsageRecord(
         request_id="req-1",
@@ -46,6 +47,7 @@ def test_persisted_reservation_settlement_and_usage_survive_restart(tmp_path: Pa
         actual_cost_usd=None,
         cost_known=True,
         cost_status="estimated",
+        agent_id="agent-budget-test",
     )
     second.commit(
         "req-1",
@@ -62,13 +64,16 @@ def test_persisted_reservation_settlement_and_usage_survive_restart(tmp_path: Pa
     assert snapshot.estimated_cost_usd == 0.18
     assert snapshot.reported_actual_cost_usd == 0
     assert snapshot.unknown_cost_requests == 0
+    assert snapshot.active_reservations == 0
     assert second.usage_records() == (usage,)
     second_db.close()
 
     restarted_db = _database(path)
     restarted = BudgetLedger(limits, database=restarted_db)
     assert restarted.snapshot() == snapshot
+    assert restarted.snapshot().active_reservations == 0
     assert restarted.usage_records() == (usage,)
+    assert restarted.usage_records()[0].agent_id == "agent-budget-test"
     restarted_db.close()
 
 
@@ -90,11 +95,13 @@ def test_release_retry_and_uncertain_stream_reservations_are_explicit(tmp_path: 
     assert snapshot.reserved_tokens == 20
     assert snapshot.reserved_cost_usd == 0.3
     assert snapshot.uncertain_requests == 1
+    assert snapshot.active_reservations == 1
 
     ledger.commit("retryable", actual_tokens=7, actual_cost_usd=0.1)
     settled = ledger.snapshot()
     assert settled.reserved_tokens == 0
     assert settled.uncertain_requests == 0
+    assert settled.active_reservations == 0
     assert settled.used_tokens == 7
     assert settled.reported_actual_cost_usd == 0.1
     db.close()

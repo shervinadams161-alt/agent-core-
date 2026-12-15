@@ -85,6 +85,17 @@ def _non_negative_cost(value: object) -> float | None:
     return float(value)
 
 
+def _request_agent_id(request: ModelRequest) -> str | None:
+    metadata = request.metadata
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get("agent_id")
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    return normalized or None
+
+
 @dataclass(frozen=True, slots=True)
 class FallbackPolicy:
     """Explicit fallback configuration.  Empty by default — no silent substitution."""
@@ -559,6 +570,7 @@ class ModelRouter:
                         actual_cost_usd=supplied_actual,
                         cost_known=cost_known,
                         cost_status=cost_status,
+                        agent_id=_request_agent_id(request),
                     )
                     self._budget_ledger.commit(
                         res_id,
@@ -805,6 +817,7 @@ class ModelRouter:
                         actual_cost_usd=actual_cost,
                         cost_known=cost_status != "unknown",
                         cost_status=cost_status,
+                        agent_id=_request_agent_id(request),
                     )
                     self._budget_ledger.commit(
                         request.request_id,

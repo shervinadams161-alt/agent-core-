@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import Mapping
 
 from agent_core.errors import ValidationError
 from agent_core.reasoning._validators import validate_identifier, validate_input, validate_timeout
@@ -37,7 +37,9 @@ class ExecutionStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
-def _tuple_of_strings(value, *, field_name: str, max_items: int = 10_000) -> tuple[str, ...]:
+def _tuple_of_strings(
+    value: object, *, field_name: str, max_items: int = 10_000
+) -> tuple[str, ...]:
     if not isinstance(value, (tuple, list)):
         raise ValidationError(f"{field_name} must be a sequence of strings")
     if len(value) > max_items:
@@ -50,7 +52,9 @@ def _tuple_of_strings(value, *, field_name: str, max_items: int = 10_000) -> tup
     return result
 
 
-def _freeze_string_mapping(value: Mapping[str, str], *, field_name: str, max_value: int = 100_000):
+def _freeze_string_mapping(
+    value: Mapping[str, str], *, field_name: str, max_value: int = 100_000
+) -> Mapping[str, str]:
     if not isinstance(value, Mapping):
         raise ValidationError(f"{field_name} must be a mapping")
     copied = {}

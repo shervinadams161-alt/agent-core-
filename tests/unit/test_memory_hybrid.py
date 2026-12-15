@@ -1,16 +1,17 @@
 """Tests for unified layered memory, hybrid retrieval, consolidation, and context optimization."""
 
 from __future__ import annotations
+
 from agent_core.agents.service import RegisterAgentRequest
-
-import pytest
-
 from agent_core.bootstrap import Container
-from agent_core.memory.embeddings import DeterministicHashEmbedding, cosine_similarity
+from agent_core.memory.embeddings import (
+    DeterministicHashEmbedding,
+    EmbeddingProvider,
+    cosine_similarity,
+)
 from agent_core.memory.hybrid import (
     ContextOptimizer,
     HybridMemoryRetriever,
-    MemoryConsolidator,
     MemoryLayer,
 )
 from agent_core.memory.permissions import MemoryActor
@@ -71,6 +72,52 @@ def test_hybrid_retrieval_respects_permissions_and_layers(container: Container) 
         include_shared=True,
     )
     assert all(h.record.agent_id != a1.id or h.record.scope == MemoryScope.SHARED for h in hits_a2)
+
+
+class _ConceptualEmbedder(EmbeddingProvider):
+    is_neural_semantic = True
+    dimensions = 3
+
+    def embed(self, text: str) -> tuple[float, ...]:
+        normalized = text.lower()
+        if "canine" in normalized or "dog" in normalized:
+            return (1.0, 0.0, 0.0)
+        if "feline" in normalized or "cat" in normalized:
+            return (0.0, 1.0, 0.0)
+        return (0.0, 0.0, 1.0)
+
+
+def test_semantic_retrieval_finds_zero_overlap_without_cross_agent_leak(
+    container: Container,
+) -> None:
+    agent = container.agents.register(RegisterAgentRequest(name="semantic-agent"))
+    other_agent = container.agents.register(RegisterAgentRequest(name="private-agent"))
+    actor = MemoryActor.agent(agent.id)
+    other_actor = MemoryActor.agent(other_agent.id)
+    container.memories.remember(
+        actor=actor,
+        agent_id=agent.id,
+        content="My dog loves running",
+        scope=MemoryScope.AGENT,
+    )
+    container.memories.remember(
+        actor=other_actor,
+        agent_id=other_agent.id,
+        content="Secret canine mission",
+        scope=MemoryScope.AGENT,
+    )
+
+    retriever = HybridMemoryRetriever(
+        container.memories, embedding_provider=_ConceptualEmbedder()
+    )
+    hits = retriever.search(
+        actor=actor, agent_id=agent.id, query="canine", limit=5
+    )
+
+    assert len(hits) == 1
+    assert hits[0].record.content == "My dog loves running"
+    assert hits[0].retrieval_sources == ("semantic",)
+    assert hits[0].embedding_mode == "neural_semantic"
 
 
 def test_memory_consolidator_deduplicates_near_identical_records(container: Container) -> None:

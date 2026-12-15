@@ -7,31 +7,31 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 
 from agent_core.errors import PlanningError, ValidationError
-from agent_core.reasoning.models import TaskSpec
 from agent_core.reasoning._validators import validate_identifier
+from agent_core.reasoning.models import TaskSpec
 
 
 class DependencyGraph:
     """Validated task DAG with external completed IDs treated as satisfied nodes."""
 
-    def __init__(self, tasks: Iterable[TaskSpec], *, completed_ids: Iterable[str] = ()):
+    def __init__(self, tasks: Iterable[TaskSpec], *, completed_ids: Iterable[str] = ()) -> None:
         if isinstance(tasks, (str, bytes)):
             raise ValidationError("graph tasks must be an iterable of TaskSpec values")
         try:
             iterator = iter(tasks)
         except TypeError as exc:
             raise ValidationError("graph tasks must be an iterable of TaskSpec values") from exc
-        task_list = []
+        task_list: list[TaskSpec] = []
         for task in iterator:
             if len(task_list) >= 10_000:
                 raise ValidationError("dependency graph exceeds the 10000-task safety limit")
             task_list.append(task)
-        task_list = tuple(task_list)
-        if any(not isinstance(task, TaskSpec) for task in task_list):
+        task_tuple = tuple(task_list)
+        if any(not isinstance(task, TaskSpec) for task in task_tuple):
             raise ValidationError("graph tasks must be TaskSpec instances")
         self._tasks: dict[str, TaskSpec] = {}
         self._order: dict[str, int] = {}
-        for index, task in enumerate(task_list):
+        for index, task in enumerate(task_tuple):
             if task.id in self._tasks:
                 raise PlanningError(f"duplicate task id {task.id!r}")
             self._tasks[task.id] = task
@@ -54,14 +54,14 @@ class DependencyGraph:
 
         self._internal_dependencies: dict[str, tuple[str, ...]] = {}
         self._dependents: dict[str, list[str]] = {task_id: [] for task_id in self._tasks}
-        for task in task_list:
+        for task in task_tuple:
             dependencies = tuple(dep for dep in task.dependencies if dep in self._tasks)
             self._internal_dependencies[task.id] = dependencies
             for dependency in dependencies:
                 self._dependents[dependency].append(task.id)
         self._missing_dependencies = {
             task.id: tuple(dep for dep in task.dependencies if dep not in self._tasks and dep not in self._completed_ids)
-            for task in task_list
+            for task in task_tuple
         }
         self._cycles = self._find_cycles()
 
@@ -155,12 +155,10 @@ class DependencyGraph:
         """Produce deterministic batches respecting dependencies and resource budgets."""
         if isinstance(max_parallel_tasks, bool) or not isinstance(max_parallel_tasks, int) or max_parallel_tasks < 1:
             raise ValidationError("max_parallel_tasks must be a positive integer")
-        if resource_capacities is None:
-            capacities = {}
-        elif not isinstance(resource_capacities, Mapping):
-            raise ValidationError("resource_capacities must be a mapping")
-        else:
-            capacities = {}
+        capacities: dict[str, int] = {}
+        if resource_capacities is not None:
+            if not isinstance(resource_capacities, Mapping):
+                raise ValidationError("resource_capacities must be a mapping")
             for name, amount in resource_capacities.items():
                 validate_identifier(name, field="resource name")
                 if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
