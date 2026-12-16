@@ -72,6 +72,8 @@ class EventType:
     AGENT_SHUTDOWN_COMPLETED = "agent.shutdown_completed"
     AGENT_SUSPENDED = "agent.suspended"
     AGENT_ARCHIVED = "agent.archived"
+    # ---- Provider budget ledger ----
+    BUDGET_RESET = "budget.reset"
 
 
 #: The agent lifecycle, as a stream of named phases.  ``created`` is the
@@ -174,6 +176,7 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.TASK_STEP_CANCELLED,
         EventType.TASK_STEP_RESET,
     ),
+    "budget": (EventType.BUDGET_RESET,),
 }
 
 

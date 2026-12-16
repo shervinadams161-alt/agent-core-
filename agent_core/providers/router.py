@@ -31,9 +31,10 @@ Guarantees
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..errors import (
@@ -50,14 +51,49 @@ from .base import (
     ModelProvider,
     ModelRequest,
     ModelResponse,
-    estimate_tokens,
+    ModelSpec,
     ModelUsage,
     StreamChunk,
+    estimate_tokens,
 )
 from .config import ProviderConfig, RetryPolicy
-from .intelligence import BudgetLedger, CircuitBreaker, PricingCatalog, ProviderPerformanceTracker, UsageRecord
+from .intelligence import (
+    BudgetLedger,
+    CircuitBreaker,
+    PricingCatalog,
+    ProviderPerformanceTracker,
+    UsageRecord,
+)
 from .registry import ProviderRegistry
 from .retry import run_with_retries
+
+
+def _non_negative_int(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _non_negative_cost(value: object) -> float | None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(float(value))
+        or value < 0
+    ):
+        return None
+    return float(value)
+
+
+def _request_agent_id(request: ModelRequest) -> str | None:
+    metadata = request.metadata
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get("agent_id")
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    return normalized or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,13 +161,16 @@ class RoutedResult:
     attempts: int
     retries: int
     cost_estimate_usd: float | None
+    actual_cost_usd: float | None = None
+    cost_status: str = "unknown"
+    pricing_version: str | None = None
     # Candidate providers actually attempted, in order (primary first).  When a
     # fallback served the request, ``decision`` names the fallback and
     # ``attempted`` shows which candidates failed before it.
     attempted: tuple[tuple[str, str], ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class RoutedStream:
     decision: RoutingDecision
     attempts: int
@@ -149,7 +188,7 @@ class ModelRouter:
         retry_policy: RetryPolicy | None = None,
         logger: JsonLogger | None = None,
         sleep: Callable[[float], None] = time.sleep,
-        allow_stream_fallback: bool = False,
+        allow_stream_fallback: bool = True,
         circuit_breaker: CircuitBreaker | None = None,
         budget_ledger: BudgetLedger | None = None,
         performance_tracker: ProviderPerformanceTracker | None = None,
@@ -181,7 +220,53 @@ class ModelRouter:
     def defaults(self) -> tuple[str | None, str | None]:
         return self._default_provider, self._default_model
 
+    def _model_spec(self, provider: str, model: str) -> ModelSpec | None:
+        try:
+            return next(
+                (spec for spec in self._registry.models(provider) if spec.name == model),
+                None,
+            )
+        except Exception:
+            return None
+
     # -- routing (pure) --------------------------------------------------------
+    def _provider_default_model(self, provider: str) -> str | None:
+        """The configured (or first exposed) model of a provider, when it exists."""
+        try:
+            config = self._registry.config(provider)
+        except Exception:
+            config = None
+        if config is not None and config.default_model:
+            return config.default_model
+        try:
+            models = self._registry.models(provider)
+        except Exception:
+            models = ()
+        if models:
+            return models[0].name
+        return None
+
+    def _auto_default_provider(self) -> str | None:
+        """Registry-aware default provider when none is configured.
+
+        A usable default exists only when it is unambiguous: an explicitly
+        registered ``mock`` provider (the offline default) or a single
+        registered provider.  Two or more non-mock providers without a
+        configured default stay an explicit routing error instead of silently
+        picking one.
+        """
+        try:
+            names = self._registry.names()
+        except Exception:
+            return None
+        if not names:
+            return None
+        if "mock" in names:
+            return "mock"
+        if len(names) == 1:
+            return names[0]
+        return None
+
     def _requested_identity(self, request: ModelRequest) -> tuple[str | None, str | None, str]:
         """Determine the (provider, model, source) the request asks for."""
         if request.provider and request.model:
@@ -192,21 +277,26 @@ class ModelRouter:
             return request.provider, self._default_model, "default"
         if request.provider:
             # provider pinned, model unspecified: use that provider's default model
-            try:
-                config = self._registry.config(request.provider)
-            except Exception:
-                config = None
-            if config is not None and config.default_model:
-                return request.provider, config.default_model, "default"
-            try:
-                models = self._registry.models(request.provider)
-            except Exception:
-                models = ()
-            if models:
-                return request.provider, models[0].name, "default"
+            model = self._provider_default_model(request.provider)
+            if model is not None:
+                return request.provider, model, "default"
             return None, None, "default"
         if self._default_provider and self._default_model:
             return self._default_provider, self._default_model, "default"
+        if self._default_provider:
+            model = self._provider_default_model(self._default_provider)
+            if model is not None:
+                return self._default_provider, model, "default"
+            return None, None, "default"
+        if self._default_model:
+            # A default model without a provider is resolved across providers
+            # exposing that exact model name.
+            return None, self._default_model, "default"
+        auto_provider = self._auto_default_provider()
+        if auto_provider is not None:
+            model = self._provider_default_model(auto_provider)
+            if model is not None:
+                return auto_provider, model, "default"
         return None, None, "default"
 
     def _candidate_list(self, request: ModelRequest) -> list[tuple[str, str, str]]:
@@ -423,15 +513,11 @@ class ModelRouter:
             )
             res_id = request.request_id
             t_start = time.perf_counter()
-            try:
-                spec_obj = self._registry.model_spec(candidate.provider, candidate.model)
-                model_caps = spec_obj.capabilities if spec_obj is not None else None
-            except Exception:
-                model_caps = None
-            est_in_tokens = estimate_tokens(request.system or "") + sum(
-                estimate_tokens(m.content) for m in request.messages
-            )
-            est_out_tokens = max(1, int(request.max_output_tokens or 256))
+            provider_succeeded = False
+            spec_obj = self._model_spec(candidate.provider, candidate.model)
+            model_caps = spec_obj.capabilities if spec_obj is not None else None
+            est_in_tokens = request.estimated_input_tokens()
+            est_out_tokens = max(1, _non_negative_int(request.max_output_tokens) or 256)
             est_cost, est_pricing_ver = self._pricing.calculate_cost(
                 candidate.provider,
                 candidate.model,
@@ -446,7 +532,6 @@ class ModelRouter:
                     cost_usd=est_cost,
                     cost_known=(est_cost is not None),
                 )
-            resolved_cost: float | None = None
             try:
                 with span_cm:
                     response, outcome = run_with_retries(
@@ -456,6 +541,7 @@ class ModelRouter:
                         sleep=self._sleep,
                         on_retry=on_retry,
                     )
+                provider_succeeded = True
                 lat_ms = (time.perf_counter() - t_start) * 1000.0
                 if self._circuit_breaker is not None:
                     self._circuit_breaker.record_success(candidate.provider)
@@ -465,13 +551,16 @@ class ModelRouter:
                         succeeded=True,
                         latency_ms=lat_ms,
                     )
-                in_tok = int(getattr(response.usage, "input_tokens", 0) or 0)
-                out_tok = int(getattr(response.usage, "output_tokens", 0) or 0)
-                cached_tok = int(getattr(response.usage, "cached_input_tokens", 0) or 0)
-                actual_tok = int(getattr(response.usage, "total_tokens", 0) or (in_tok + out_tok))
-                supplied_actual = getattr(response.usage, "actual_cost_usd", None)
-                supplied_est = getattr(response.usage, "estimated_cost_usd", None)
-                calc_cost, pricing_ver = self._pricing.calculate_cost(
+                in_tok = _non_negative_int(response.usage.input_tokens)
+                out_tok = _non_negative_int(response.usage.output_tokens)
+                cached_tok = _non_negative_int(response.usage.cached_input_tokens)
+                if in_tok == 0 and out_tok == 0:
+                    in_tok = est_in_tokens
+                    out_tok = estimate_tokens(response.content) if response.content else 0
+                actual_tok = _non_negative_int(response.usage.total_tokens) or (in_tok + out_tok)
+                supplied_actual = _non_negative_cost(response.usage.actual_cost_usd)
+                supplied_estimate = _non_negative_cost(response.usage.estimated_cost_usd)
+                calculated_estimate, pricing_version = self._pricing.calculate_cost(
                     candidate.provider,
                     candidate.model,
                     input_tokens=in_tok,
@@ -479,12 +568,32 @@ class ModelRouter:
                     cached_input_tokens=cached_tok,
                     fallback_capabilities=model_caps,
                 )
-                resolved_cost = (
-                    float(supplied_actual)
-                    if supplied_actual is not None
-                    else (calc_cost if calc_cost is not None else supplied_est)
+                estimated_cost = (
+                    calculated_estimate if calculated_estimate is not None else supplied_estimate
                 )
-                cost_known = resolved_cost is not None
+                pricing_version = (
+                    pricing_version or response.usage.pricing_version or est_pricing_ver
+                )
+                cost_status = (
+                    "actual_reported"
+                    if supplied_actual is not None
+                    else "estimated"
+                    if estimated_cost is not None
+                    else "unknown"
+                )
+                response = replace(
+                    response,
+                    usage=replace(
+                        response.usage,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        cached_input_tokens=cached_tok,
+                        estimated_cost_usd=estimated_cost,
+                        actual_cost_usd=supplied_actual,
+                        pricing_version=pricing_version,
+                    ),
+                )
+                cost_known = cost_status != "unknown"
                 if self._budget_ledger is not None:
                     usage_rec = UsageRecord(
                         request_id=request.request_id,
@@ -494,22 +603,28 @@ class ModelRouter:
                         output_tokens=out_tok,
                         cached_input_tokens=cached_tok,
                         total_tokens=actual_tok,
-                        pricing_version=pricing_ver or est_pricing_ver,
-                        estimated_cost_usd=est_cost if est_cost is not None else supplied_est,
-                        actual_cost_usd=resolved_cost,
+                        pricing_version=pricing_version,
+                        estimated_cost_usd=estimated_cost,
+                        actual_cost_usd=supplied_actual,
                         cost_known=cost_known,
+                        cost_status=cost_status,
+                        agent_id=_request_agent_id(request),
                     )
                     self._budget_ledger.commit(
                         res_id,
                         actual_tokens=actual_tok,
-                        actual_cost_usd=resolved_cost,
+                        actual_cost_usd=supplied_actual,
+                        estimated_cost_usd=estimated_cost,
                         cost_known=cost_known,
                         usage_record=usage_rec,
                     )
             except ProviderError as exc:
                 lat_ms = (time.perf_counter() - t_start) * 1000.0
                 if self._budget_ledger is not None:
-                    self._budget_ledger.release(res_id)
+                    if provider_succeeded:
+                        self._budget_ledger.mark_uncertain(res_id)
+                    else:
+                        self._budget_ledger.release(res_id)
                 if self._circuit_breaker is not None:
                     self._circuit_breaker.record_failure(candidate.provider)
                 if self._performance_tracker is not None:
@@ -548,6 +663,13 @@ class ModelRouter:
                 has_next = index < len(ordered) - 1
                 if has_next and exc.fallback_eligible:
                     continue
+                raise
+            except BaseException:
+                if self._budget_ledger is not None:
+                    if provider_succeeded:
+                        self._budget_ledger.mark_uncertain(res_id)
+                    else:
+                        self._budget_ledger.release(res_id)
                 raise
             self._registry.record_success(candidate.provider, latency_ms=response.latency_ms)
             self._log.info(
@@ -591,7 +713,10 @@ class ModelRouter:
                 decision=serving,
                 attempts=total_attempts,
                 retries=total_retries,
-                cost_estimate_usd=resolved_cost if resolved_cost is not None else response.usage.estimated_cost_usd,
+                cost_estimate_usd=estimated_cost,
+                actual_cost_usd=supplied_actual,
+                cost_status=cost_status,
+                pricing_version=pricing_version,
                 attempted=tuple((c.provider, c.model) for c in ordered[: index + 1]),
             )
         assert last_error is not None  # pragma: no cover - loop always returns or raises
@@ -602,8 +727,12 @@ class ModelRouter:
     ) -> tuple[Iterator[StreamChunk], RoutedStream]:
         """Route and stream.  Returns the chunk iterator plus routing metadata.
 
-        A fallback is only attempted when the *first* attempt fails before any
-        chunk has been delivered, and never after partial output.
+        A fallback candidate is attempted only when the preceding candidate
+        fails *before* it produced any output and the error is
+        fallback-eligible (the same rule as :meth:`generate`), and only when
+        ``allow_stream_fallback`` is enabled.  A failure after partial output
+        is never rerouted: it is raised as ``ProviderStreamError`` so partial
+        output cannot be silently duplicated.
         """
         decision = self.plan(request)
         self._log_decision(decision)
@@ -616,76 +745,258 @@ class ModelRouter:
                 "no compatible provider/model is currently available",
                 details={"candidates": [c.to_dict() for c in decision.candidates]},
             )
-        candidate = ordered[0]
-        provider = self._registry.get(candidate.provider)
-        pinned = request.with_route(candidate.provider, candidate.model)
         started = time.perf_counter()
+        meta = RoutedStream(decision=decision, attempts=0, retries=0)
 
         def chunk_iter() -> Iterator[StreamChunk]:
-            emitted = False
-            collected: list[str] = []
-            final: ModelResponse | None = None
-            try:
-                for chunk in provider.stream(pinned):
-                    if chunk.done:
-                        final = chunk.response
-                        break
-                    if chunk.delta:
-                        emitted = True
-                        collected.append(chunk.delta)
-                    yield chunk
-            except ProviderStreamError as exc:
-                self._registry.record_failure(
-                    candidate.provider, error=f"{exc.code}: {exc.message}", cooldown=False
+            last_error: ProviderError | None = None
+            for index, candidate in enumerate(ordered):
+                provider = self._registry.get(candidate.provider)
+                pinned = request.with_route(candidate.provider, candidate.model)
+                emitted = False
+                stream_started = False
+                release_on_exit = True
+                collected: list[str] = []
+                final: ModelResponse | None = None
+                estimated_input_tokens = request.estimated_input_tokens()
+                estimated_output_tokens = max(
+                    1, _non_negative_int(request.max_output_tokens) or 256
                 )
-                self._log.warning(
-                    "router.stream_failure",
-                    request_id=request.request_id,
-                    provider=candidate.provider,
-                    model=candidate.model,
-                    error_code=exc.code,
-                    partial_output=emitted,
-                )
-                raise
-            except ProviderError as exc:
-                self._registry.record_failure(
-                    candidate.provider, error=f"{exc.code}: {exc.message}", cooldown=False
-                )
-                if emitted:
-                    raise ProviderStreamError(
-                        "provider stream was interrupted after partial output",
-                        provider=candidate.provider,
-                        upstream_code=exc.details.get("upstream_code"),
-                        cause=exc.message,
-                        details={"partial_output": True},
-                    ) from exc
-                raise
-            if final is None:
-                final = ModelResponse(
-                    request_id=request.request_id,
-                    provider=candidate.provider,
-                    model=candidate.model,
-                    content="".join(collected),
-                    finish_reason="stop",
-                    latency_ms=(time.perf_counter() - started) * 1000.0,
-                    streamed=True,
-                )
-            self._registry.record_success(candidate.provider, latency_ms=final.latency_ms)
-            self._log.info(
-                "router.provider_success",
-                request_id=request.request_id,
-                provider=candidate.provider,
-                model=candidate.model,
-                finish_reason=final.finish_reason,
-                latency_ms=round(final.latency_ms, 3),
-                usage=final.usage.to_dict(),
-                attempts=1,
-                retries=0,
-                streamed=True,
-            )
-            yield StreamChunk(delta="", index=0, done=True, response=final)
+                meta.attempts = index + 1
+                try:
+                    model_spec = self._model_spec(candidate.provider, candidate.model)
+                    model_caps = model_spec.capabilities if model_spec is not None else None
+                    reserved_cost, reserved_pricing_version = self._pricing.calculate_cost(
+                        candidate.provider,
+                        candidate.model,
+                        input_tokens=estimated_input_tokens,
+                        output_tokens=estimated_output_tokens,
+                        fallback_capabilities=model_caps,
+                    )
+                    if self._budget_ledger is not None:
+                        self._budget_ledger.reserve(
+                            request.request_id,
+                            tokens=estimated_input_tokens + estimated_output_tokens,
+                            cost_usd=reserved_cost,
+                            cost_known=reserved_cost is not None,
+                        )
+                    stream_started = True
+                    for chunk in provider.stream(pinned):
+                        if chunk.done:
+                            final = chunk.response
+                            break
+                        if chunk.delta:
+                            emitted = True
+                            collected.append(chunk.delta)
+                        yield chunk
 
-        meta = RoutedStream(decision=decision, attempts=1, retries=0)
+                    if final is None:
+                        content = "".join(collected)
+                        final = ModelResponse(
+                            request_id=request.request_id,
+                            provider=candidate.provider,
+                            model=candidate.model,
+                            content=content,
+                            finish_reason="stop",
+                            latency_ms=(time.perf_counter() - started) * 1000.0,
+                            streamed=True,
+                        )
+                    input_tokens = _non_negative_int(final.usage.input_tokens)
+                    output_tokens = _non_negative_int(final.usage.output_tokens)
+                    cached_tokens = _non_negative_int(final.usage.cached_input_tokens)
+                    if input_tokens == 0 and output_tokens == 0:
+                        input_tokens = estimated_input_tokens
+                        output_tokens = estimate_tokens(final.content) if final.content else 0
+                    actual_cost = _non_negative_cost(final.usage.actual_cost_usd)
+                    reported_estimate = _non_negative_cost(final.usage.estimated_cost_usd)
+                    calculated_estimate, pricing_version = self._pricing.calculate_cost(
+                        candidate.provider,
+                        candidate.model,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        cached_input_tokens=cached_tokens,
+                        fallback_capabilities=model_caps,
+                    )
+                    estimated_cost = (
+                        calculated_estimate
+                        if calculated_estimate is not None
+                        else reported_estimate
+                    )
+                    pricing_version = (
+                        pricing_version or final.usage.pricing_version or reserved_pricing_version
+                    )
+                    cost_status = (
+                        "actual_reported"
+                        if actual_cost is not None
+                        else "estimated"
+                        if estimated_cost is not None
+                        else "unknown"
+                    )
+                    final = replace(
+                        final,
+                        streamed=True,
+                        usage=replace(
+                            final.usage,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            cached_input_tokens=cached_tokens,
+                            estimated_cost_usd=estimated_cost,
+                            actual_cost_usd=actual_cost,
+                            pricing_version=pricing_version,
+                        ),
+                    )
+                    if self._budget_ledger is not None:
+                        total_tokens = _non_negative_int(final.usage.total_tokens)
+                        if total_tokens == 0:
+                            total_tokens = input_tokens + output_tokens
+                        usage_record = UsageRecord(
+                            request_id=request.request_id,
+                            provider=candidate.provider,
+                            model=candidate.model,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            cached_input_tokens=cached_tokens,
+                            total_tokens=total_tokens,
+                            pricing_version=pricing_version,
+                            estimated_cost_usd=estimated_cost,
+                            actual_cost_usd=actual_cost,
+                            cost_known=cost_status != "unknown",
+                            cost_status=cost_status,
+                            agent_id=_request_agent_id(request),
+                        )
+                        self._budget_ledger.commit(
+                            request.request_id,
+                            actual_tokens=total_tokens,
+                            actual_cost_usd=actual_cost,
+                            estimated_cost_usd=estimated_cost,
+                            cost_known=cost_status != "unknown",
+                            usage_record=usage_record,
+                        )
+                    release_on_exit = False
+                    self._registry.record_success(candidate.provider, latency_ms=final.latency_ms)
+                    self._log.info(
+                        "router.provider_success",
+                        request_id=request.request_id,
+                        provider=candidate.provider,
+                        model=candidate.model,
+                        finish_reason=final.finish_reason,
+                        latency_ms=round(final.latency_ms, 3),
+                        usage=final.usage.to_dict(),
+                        attempts=index + 1,
+                        retries=0,
+                        streamed=True,
+                    )
+                    serving = decision
+                    if (candidate.provider, candidate.model) != (
+                        decision.provider,
+                        decision.model,
+                    ):
+                        skipped = [
+                            f"{e.provider}/{e.model}"
+                            for e in decision.candidates
+                            if e.compatible
+                            and (e.provider, e.model) != (candidate.provider, candidate.model)
+                        ]
+                        explanation = (
+                            f"selected {candidate.provider}/{candidate.model} (fallback; earlier "
+                            f"candidate(s) failed: " + "; ".join(skipped) + ")"
+                        )
+                        serving = RoutingDecision(
+                            request_id=decision.request_id,
+                            provider=candidate.provider,
+                            model=candidate.model,
+                            source="fallback",
+                            explanation=explanation,
+                            candidates=decision.candidates,
+                        )
+                    meta.decision = serving
+                    yield StreamChunk(delta="", index=0, done=True, response=final)
+                    return
+                except ProviderStreamError as exc:
+                    if self._budget_ledger is not None:
+                        if emitted:
+                            self._budget_ledger.mark_uncertain(request.request_id)
+                            release_on_exit = False
+                        else:
+                            self._budget_ledger.release(request.request_id)
+                            release_on_exit = False
+                    self._registry.record_failure(
+                        candidate.provider, error=f"{exc.code}: {exc.message}", cooldown=False
+                    )
+                    self._log.warning(
+                        "router.stream_failure",
+                        request_id=request.request_id,
+                        provider=candidate.provider,
+                        model=candidate.model,
+                        error_code=exc.code,
+                        partial_output=emitted,
+                    )
+                    raise
+                except ProviderError as exc:
+                    if self._budget_ledger is not None:
+                        if emitted:
+                            self._budget_ledger.mark_uncertain(request.request_id)
+                            release_on_exit = False
+                        else:
+                            self._budget_ledger.release(request.request_id)
+                            release_on_exit = False
+                    self._registry.record_failure(
+                        candidate.provider, error=f"{exc.code}: {exc.message}", cooldown=False
+                    )
+                    if emitted:
+                        self._log.warning(
+                            "router.stream_failure",
+                            request_id=request.request_id,
+                            provider=candidate.provider,
+                            model=candidate.model,
+                            error_code=exc.code,
+                            partial_output=True,
+                        )
+                        raise ProviderStreamError(
+                            "provider stream was interrupted after partial output",
+                            provider=candidate.provider,
+                            upstream_code=exc.details.get("upstream_code"),
+                            cause=exc.message,
+                            details={"partial_output": True},
+                        ) from exc
+                    has_next = index < len(ordered) - 1
+                    if has_next and self._allow_stream_fallback and exc.fallback_eligible:
+                        next_candidate = ordered[index + 1]
+                        self._log.warning(
+                            "router.stream_fallback",
+                            request_id=request.request_id,
+                            provider=candidate.provider,
+                            model=candidate.model,
+                            error_code=exc.code,
+                            classification=exc.classification,
+                            next_provider=next_candidate.provider,
+                            next_model=next_candidate.model,
+                        )
+                        last_error = exc
+                        continue
+                    raise
+                except GeneratorExit:
+                    if self._budget_ledger is not None:
+                        if stream_started:
+                            self._budget_ledger.mark_uncertain(request.request_id)
+                        else:
+                            self._budget_ledger.release(request.request_id)
+                        release_on_exit = False
+                    raise
+                except BaseException:
+                    if self._budget_ledger is not None:
+                        if stream_started:
+                            self._budget_ledger.mark_uncertain(request.request_id)
+                        else:
+                            self._budget_ledger.release(request.request_id)
+                        release_on_exit = False
+                    raise
+                finally:
+                    if self._budget_ledger is not None and release_on_exit:
+                        self._budget_ledger.release(request.request_id)
+            assert last_error is not None  # pragma: no cover - last candidate raises
+            raise last_error
+
         return chunk_iter(), meta
 
 

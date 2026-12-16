@@ -38,8 +38,20 @@ first compatible candidate wins.
 |---|---|
 | `provider` + `model` given | that pair, source `requested` |
 | only `model` given | every registered provider that exposes that exact model name (in registration order), source `requested` |
-| only `provider` given | that provider's configured/default model, source `default` |
-| neither | configured default provider+model, source `default` |
+| only `provider` given | that provider's configured/default model, or its first exposed model, source `default` |
+| neither, and `AGENT_CORE_MODEL_PROVIDER` + `AGENT_CORE_MODEL` are configured | that pair, source `default` |
+| neither, no default configured | see registry-aware default below, source `default` |
+| neither, nothing usable registered | `no_compatible_provider` (`configured_providers: []`) |
+
+**Registry-aware default (no `AGENT_CORE_MODEL_PROVIDER`/`AGENT_CORE_MODEL`):**
+when neither is set the router resolves a default from the registry instead of
+failing: an explicitly registered `mock` provider is preferred (the offline
+default) and its configured `default_model` is used; otherwise, if exactly one
+provider is registered, its configured/default model is used. With two or more
+non-mock providers and no configured default the choice would be ambiguous, so
+routing fails with `no_compatible_provider` until a default is configured.
+`POST /v1/models/route` shows the resolved pair and its `source` without
+calling a provider.
 
 Then the fallback pairs from `FallbackPolicy` are appended (source `fallback`).
 Nothing else is ever substituted: a candidate must match an exact model name.
@@ -129,13 +141,18 @@ Current behaviour (implemented, with a known limitation):
   raised as the normalized provider error; a failure **after** partial output
   is raised as `ProviderStreamError` (`partial_output: True`) and never
   retried.
-- **Limitation:** `stream()` does not currently fall back to a second
-  candidate after the first candidate fails (the `allow_stream_fallback`
-  constructor flag is reserved and unused). For model tasks with streaming
-  enabled, a failed stream surfaces as a task failure unless a non-streaming
-  request is retried. See [`LIMITATIONS.md`](LIMITATIONS.md).
-
-Non-streaming `generate()` does support cross-candidate fallback.
+- **Pre-output fallback:** if the candidate fails **before** producing any
+  chunk and the error is fallback-eligible (`fallback_eligible`, the same rule
+  as `generate()`: authentication, rate limit, timeout, unavailable, invalid
+  response), the router tries the next compatible candidate
+  (`allow_stream_fallback`, enabled by default). `RoutedStream.attempts`
+  counts candidates tried and `RoutedStream.decision` names the candidate that
+  served the stream (`source = "fallback"` with an explanation listing the
+  earlier failures). A non-eligible error (`provider_invalid_request`) fails
+  immediately, and a failure **after** any chunk raises `ProviderStreamError`
+  with `partial_output: True` and is never rerouted.
+- **Budget:** the reservation is made per attempt and released when an attempt
+  fails before output, so a fallback attempt gets a clean reservation.
 
 ## Configuration summary
 
@@ -148,5 +165,6 @@ Non-streaming `generate()` does support cross-candidate fallback.
 | `AGENT_CORE_MODEL_TIMEOUT_SECONDS` | per-request timeout |
 | `AGENT_CORE_MODEL_STREAMING` | request streaming |
 | `AGENT_CORE_MODEL_MAX_OUTPUT_TOKENS` | default output cap / requirement |
+| `AGENT_CORE_BUDGET_MAX_TOKENS` / `AGENT_CORE_BUDGET_MAX_COST_USD` / `AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING` | provider budget ledger ceilings; a call over a ceiling fails with `budget_exceeded` |
 
 See [`CONFIGURATION.md`](CONFIGURATION.md) for full details and bounds.

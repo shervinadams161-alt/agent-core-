@@ -361,8 +361,29 @@ class TestDiagnosticsEndpoint:
         assert body["worker"]["running"] is False
         assert [p["provider"] for p in body["providers"]] == ["mock"]
         assert body["tools"]["registered"] >= 5 and body["tools"]["disabled"] == []
+        assert body["budget"]["limits"]["max_tokens"] == 100_000
+        assert body["budget"]["limits"]["max_cost_usd"] == 10.0
+        assert body["budget"]["limits"]["fail_on_unknown_pricing"] is False
+        assert body["budget"]["used_tokens"] == 0
+        assert body["budget"]["remaining_tokens"] == 100_000
+        assert body["budget"]["active_reservations"] == 0
         assert set(body["recent_errors"]) == {"tasks", "tools", "models"}
         assert body["configuration"]["api_token_configured"] is True
+
+    def test_budget_block_is_null_when_the_database_is_unreachable(
+        self, settings: Settings
+    ) -> None:
+        container = build_container(settings, env={})
+        server = create_server(container)
+        try:
+            container.db.close()
+            response = _call(server, "GET", "/v1/diagnostics", headers=AUTH)
+            assert response.status == 200
+            assert response.body["status"] == "failing"
+            assert response.body["budget"] is None
+        finally:
+            server.close()
+            container.close()
 
     def test_no_secret_or_path_leaks(self, server: ApiServer) -> None:
         response = _call(server, "GET", "/v1/diagnostics", headers=AUTH)
@@ -436,3 +457,48 @@ class TestDiagnosticsEndpoint:
         finally:
             server.close()
             container.close()
+
+
+class TestBudgetResetEndpoint:
+    URL = "/v1/budget/reset"
+
+    def test_requires_the_operator_key(self, server: ApiServer) -> None:
+        response = _call(server, "POST", self.URL, body={"confirm": True}, headers=AUTH)
+        assert response.status == 401
+        assert response.body["error"]["details"]["reason"] == "operator_key_required"
+
+    def test_requires_explicit_confirmation(self, server: ApiServer) -> None:
+        response = _call(server, "POST", self.URL, body={}, headers=OPERATOR)
+        assert response.status == 400
+        assert response.body["error"]["details"]["field"] == "confirm"
+        response = _call(server, "POST", self.URL, body={"confirm": False}, headers=OPERATOR)
+        assert response.status == 400
+        response = _call(server, "POST", self.URL, body={"confirm": "yes"}, headers=OPERATOR)
+        assert response.status == 400
+
+    def test_reset_clears_the_ledger_and_emits_an_audit_event(
+        self, server: ApiServer, container: Container
+    ) -> None:
+        assert container.budget_ledger is not None
+        container.budget_ledger.reserve("req_budget_test", tokens=50, cost_usd=0.5)
+        before = _call(server, "GET", "/v1/diagnostics", headers=AUTH).body
+        assert before["budget"]["reserved_tokens"] == 50
+        response = _call(server, "POST", self.URL, body={"confirm": True}, headers=OPERATOR)
+        assert response.status == 200
+        assert response.body["removed"] == 1
+        assert response.body["budget"]["reserved_tokens"] == 0
+        assert response.body["budget"]["used_tokens"] == 0
+        assert response.body["budget"]["limits"]["max_tokens"] == 100_000
+        after = _call(server, "GET", "/v1/diagnostics", headers=AUTH).body
+        assert after["budget"]["reserved_tokens"] == 0
+        events = container.events.list(event_type="budget.reset")
+        assert len(events) == 1
+        assert events[0]["payload"]["removed_records"] == 1
+        assert events[0]["payload"]["actor"] == "operator"
+
+    def test_budget_reset_is_a_known_audit_category(self, server: ApiServer) -> None:
+        response = _call(server, "POST", self.URL, body={"confirm": True}, headers=OPERATOR)
+        assert response.status == 200
+        audit = _call(server, "GET", "/v1/audit?category=budget", headers=OPERATOR)
+        assert audit.status == 200
+        assert [event["type"] for event in audit.body["events"]] == ["budget.reset"]

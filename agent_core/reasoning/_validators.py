@@ -28,8 +28,10 @@ def validate_input(value: Any, *, field: str = "input", max_len: int = 100_000) 
     return value
 
 
-def validate_timeout(value: Any, *, field: str = "timeout_seconds", maximum: float | None = None) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def validate_timeout(
+    value: Any, *, field: str = "timeout_seconds", maximum: float | None = None
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValidationError(f"{field} must be a positive number")
     f = float(value)
     if not math.isfinite(f) or f <= 0:

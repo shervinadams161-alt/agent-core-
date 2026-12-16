@@ -567,6 +567,7 @@ ROUTES: tuple[RouteSpec, ...] = (
         "events",
         query=(
             Q("aggregate_id", "Only events of this aggregate."),
+            Q("aggregate_type", "Aggregate type required for agent-scoped callers."),
             Q("type", "Only events of this type."),
             *_PAGE,
         ),
@@ -602,9 +603,9 @@ ROUTES: tuple[RouteSpec, ...] = (
         "auth",
         auth="operator",
         body=(
-            BodyField("agent_id", "string", True, "target agent id"),
-            BodyField("scopes", "array", False, "granted scopes"),
-            BodyField("ttl_seconds", "integer", False, "token lifetime in seconds"),
+            B("agent_id", "string", "target agent id", required=True),
+            B("scopes", "array", "granted scopes"),
+            B("ttl_seconds", "integer", "token lifetime in seconds"),
         ),
     ),
     _route(
@@ -613,9 +614,9 @@ ROUTES: tuple[RouteSpec, ...] = (
         "create a reasoning goal",
         "reasoning",
         body=(
-            BodyField("description", "string", True, "goal description"),
-            BodyField("priority", "integer", False, "goal priority"),
-            BodyField("parent_id", "string", False, "optional parent goal id"),
+            B("description", "string", "goal description", required=True),
+            B("priority", "integer", "goal priority"),
+            B("parent_id", "string", "optional parent goal id"),
         ),
     ),
     _route(
@@ -632,10 +633,10 @@ ROUTES: tuple[RouteSpec, ...] = (
         "generate and optionally execute a reasoning plan for a goal",
         "reasoning",
         body=(
-            BodyField("agent_id", "string", False, "target agent id"),
-            BodyField("session_id", "string", False, "target session id"),
-            BodyField("execute", "boolean", False, "execute materialized task"),
-            BodyField("tool_mapping", "object", False, "step-to-tool mapping"),
+            B("agent_id", "string", "target agent id"),
+            B("session_id", "string", "target session id"),
+            B("execute", "boolean", "execute materialized task"),
+            B("tool_mapping", "object", "step-to-tool mapping"),
         ),
     ),
     _route(
@@ -644,11 +645,13 @@ ROUTES: tuple[RouteSpec, ...] = (
         "execute a tool-step workflow through TaskService",
         "workflows",
         body=(
-            BodyField("workflow_id", "string", True, "workflow identifier"),
-            BodyField("agent_id", "string", True, "executing agent id"),
-            BodyField("session_id", "string", True, "session id"),
-            BodyField("steps", "array", True, "ordered/dependent tool steps"),
+            B("workflow_id", "string", "workflow identifier", required=True),
+            B("agent_id", "string", "executing agent id", required=True),
+            B("session_id", "string", "session id", required=True),
+            B("steps", "array", "ordered/dependent tool steps", required=True),
+            B("deadline_s", "number", "workflow-wide deadline in seconds"),
         ),
+        success=(201,),
     ),
     _route(
         "GET",
@@ -660,16 +663,32 @@ ROUTES: tuple[RouteSpec, ...] = (
     ),
     _route(
         "POST",
+        "/v1/workflows/{workflow_id}/cancel",
+        "request cancellation of an active workflow",
+        "workflows",
+        success=(202,),
+    ),
+    _route(
+        "POST",
         "/v1/supervisor/coordinate",
-        "delegate steps via SupervisorAgent through canonical runtime",
+        "operator-only: delegate steps via SupervisorAgent through canonical runtime",
         "multi-agent",
-        body=(BodyField("steps", "array", True, "delegated steps with capabilities"),),
+        auth="operator",
+        body=(B("steps", "array", "delegated steps with capabilities", required=True),),
     ),
     _route(
         "GET",
         "/v1/evaluation/report",
         "run behavioral system evaluation over persisted runtime state",
         "observability",
+    ),
+    _route(
+        "POST",
+        "/v1/budget/reset",
+        "operator only: clear provider budget usage and reservations (requires confirm)",
+        "observability",
+        auth="operator",
+        body=(B("confirm", "boolean", "must be true to erase recorded usage", required=True),),
     ),
 )
 

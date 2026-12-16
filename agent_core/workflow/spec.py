@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+import math
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
 
 from ..errors import ValidationError
 from ..reasoning.models import Plan
@@ -39,6 +41,23 @@ class WorkflowStep:
     condition: Condition | None = None
     compensation: Compensation | None = None
     idempotency_key: str | None = None
+    canonical_task_id: str | None = None
+    on_cancel: Callable[[], None] | None = None
+    on_timeout: Callable[[], None] | None = None
+    recover: Callable[[], tuple[str, Any]] | None = None
+
+
+def _validate_positive_seconds(field: str, value: object) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValidationError(f"{field} must be a finite positive number")
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        finite = False
+    if not finite or value <= 0:
+        raise ValidationError(f"{field} must be a finite positive number")
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,10 +68,38 @@ class WorkflowSpec:
     deadline_s: float | None = None
 
     def __post_init__(self) -> None:
-        if not self.workflow_id or not self.workflow_id.strip():
+        if not isinstance(self.workflow_id, str) or not self.workflow_id.strip():
             raise ValidationError("workflow_id must be non-empty")
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise ValidationError("workflow version must be non-empty")
+        _validate_positive_seconds("deadline_s", self.deadline_s)
         seen: set[str] = set()
         for step in self.steps:
+            if not isinstance(step.step_id, str) or not step.step_id.strip():
+                raise ValidationError("step_id must be non-empty")
+            if step.step_id == "__meta__":
+                raise ValidationError("Step id '__meta__' is reserved for workflow metadata")
+            if not callable(step.action):
+                raise ValidationError(f"Step {step.step_id!r} action must be callable")
+            if step.canonical_task_id is not None and (
+                not isinstance(step.canonical_task_id, str) or not step.canonical_task_id.strip()
+            ):
+                raise ValidationError(f"Step {step.step_id!r} canonical_task_id must be non-empty")
+            if step.on_cancel is not None and not callable(step.on_cancel):
+                raise ValidationError(f"Step {step.step_id!r} on_cancel must be callable")
+            if step.on_timeout is not None and not callable(step.on_timeout):
+                raise ValidationError(f"Step {step.step_id!r} on_timeout must be callable")
+            if step.recover is not None and not callable(step.recover):
+                raise ValidationError(f"Step {step.step_id!r} recover must be callable")
+            if (
+                isinstance(step.max_retries, bool)
+                or not isinstance(step.max_retries, int)
+                or step.max_retries < 0
+            ):
+                raise ValidationError(
+                    f"Step {step.step_id!r} max_retries must be a non-negative integer"
+                )
+            _validate_positive_seconds(f"Step {step.step_id!r} timeout_s", step.timeout_s)
             if step.step_id in seen:
                 raise ValidationError(f"Duplicate workflow step_id: {step.step_id!r}")
             seen.add(step.step_id)

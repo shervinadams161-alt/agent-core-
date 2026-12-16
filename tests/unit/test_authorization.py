@@ -136,3 +136,205 @@ class TestOperatorKey:
         response = _call(server_without_operator_key, method, path, AUTH)
         assert response.status == 401
         assert response.body["error"]["details"]["reason"] == "operator_key_not_configured"
+
+
+class TestScopeTable:
+    """The scope table describes exactly the live surface: no phantom keys."""
+
+    def test_every_scope_entry_is_a_live_route(self) -> None:
+        from agent_core.permissions.authorization import AuthorizationPolicy
+
+        live = {(route.method, route.path) for route in ROUTES}
+        stale = sorted(set(AuthorizationPolicy._EXACT) - live)
+        assert stale == []
+
+    def test_every_non_public_route_has_an_explicit_scope(self) -> None:
+        from agent_core.permissions.authorization import AuthorizationPolicy
+
+        missing = sorted(
+            (route.method, route.path)
+            for route in ROUTES
+            if route.auth != "public"
+            and (route.method, route.path) not in AuthorizationPolicy._EXACT
+        )
+        assert missing == []
+
+    def test_admin_only_scopes_are_not_granted_to_bearer_routes(self) -> None:
+        from agent_core.permissions.authorization import AuthorizationPolicy
+
+        admin_routes = sorted(
+            (route.method, route.path)
+            for route in ROUTES
+            if route.auth == "bearer"
+            and AuthorizationPolicy.required_scope(route.method, route.path) == "operator:admin"
+        )
+        assert admin_routes == [
+            ("GET", "/v1/config"),
+            ("GET", "/v1/diagnostics"),
+            ("GET", "/v1/docs"),
+            ("GET", "/v1/metrics"),
+            ("GET", "/v1/metrics/prometheus"),
+            ("GET", "/v1/models"),
+            ("GET", "/v1/openapi.json"),
+            ("GET", "/v1/queue"),
+            ("GET", "/v1/traces"),
+            ("GET", "/v1/worker"),
+            ("POST", "/v1/models/route"),
+        ]
+
+
+class TestScopedTokenOnBearerRoutes:
+    """A scoped agent token cannot read operator-grade bearer endpoints."""
+
+    @pytest.fixture()
+    def scoped_server(self, tmp_path):
+        settings = Settings(
+            db_path=tmp_path / "scoped.db",
+            api_token="operator-secret",
+            operator_key="operator-secret",
+            token_signing_secret="dedicated-signing-secret-xyz",
+            log_level="ERROR",
+        )
+        container = build_container(settings, env={})
+        server = create_server(container)
+        try:
+            from agent_core.agents.service import RegisterAgentRequest
+
+            agent = container.agents.register(
+                RegisterAgentRequest(name="scoped-agent", allowed_tools=("echo",))
+            )
+            token = server.handle(
+                Request(
+                    method="POST",
+                    path="/v1/tokens",
+                    headers={
+                        "authorization": "Bearer operator-secret",
+                        "x-operator-key": "operator-secret",
+                    },
+                    body=(
+                        '{"agent_id": "'
+                        + agent.id
+                        + '", "scopes": ["agent:run", "memory:read", '
+                        + '"observability:read", "tasks:read", "sessions:read", '
+                        + '"agents:read", "reasoning:read", "workflow:read", '
+                        + '"operator:admin"], "ttl_seconds": 3600}'
+                    ).encode(),
+                )
+            )
+            assert token.status == 201
+            yield server, agent, token.body["token"]
+        finally:
+            server.close()
+            container.close()
+
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("GET", "/v1/config"),
+            ("GET", "/v1/diagnostics"),
+            ("GET", "/v1/docs"),
+            ("GET", "/v1/metrics"),
+            ("GET", "/v1/metrics/prometheus"),
+            ("GET", "/v1/models"),
+            ("GET", "/v1/openapi.json"),
+            ("GET", "/v1/queue"),
+            ("GET", "/v1/traces"),
+            ("GET", "/v1/worker"),
+            ("POST", "/v1/models/route"),
+        ],
+        ids=lambda value: value if isinstance(value, str) else None,
+    )
+    def test_admin_scoped_bearer_routes_reject_a_scoped_token(
+        self, scoped_server, method: str, path: str
+    ) -> None:
+        server, agent, _token = scoped_server
+        # A token minted without operator:admin cannot reach these routes even
+        # though they are bearer-only at the route-table level.
+        run_only = server.handle(
+            Request(
+                method="POST",
+                path="/v1/tokens",
+                headers={
+                    "authorization": "Bearer operator-secret",
+                    "x-operator-key": "operator-secret",
+                },
+                body=(
+                    '{"agent_id": "' + agent.id + '", "scopes": ["agent:run"], "ttl_seconds": 3600}'
+                ).encode(),
+            )
+        )
+        assert run_only.status == 201
+        response = server.handle(
+            Request(
+                method=method,
+                path=path,
+                headers={"authorization": f"Bearer {run_only.body['token']}"},
+                body=b"{}" if method == "POST" else b"",
+            )
+        )
+        assert response.status == 403
+        assert response.body["error"]["details"]["required_scope"] == "operator:admin"
+
+    def test_operator_admin_scope_is_required_not_the_operator_key(self, scoped_server) -> None:
+        server, _agent, token = scoped_server
+        # A scoped token cannot satisfy the operator-key check: require_operator
+        # rejects it before any scope logic (both a bearer and operator route).
+        response = server.handle(
+            Request(
+                method="POST",
+                path="/v1/budget/reset",
+                headers={"authorization": f"Bearer {token}"},
+                body=b'{"confirm": true}',
+            )
+        )
+        assert response.status == 403
+
+    def test_observability_read_scope_reaches_the_evaluation_report(self, scoped_server) -> None:
+        server, _agent, token = scoped_server
+        response = server.handle(
+            Request(
+                method="GET",
+                path="/v1/evaluation/report",
+                headers={"authorization": f"Bearer {token}"},
+            )
+        )
+        assert response.status == 200
+
+    def test_read_scope_reaches_its_own_bearer_route(self, scoped_server) -> None:
+        server, _agent, token = scoped_server
+        response = server.handle(
+            Request(
+                method="GET",
+                path="/v1/workflows",
+                headers={"authorization": f"Bearer {token}"},
+            )
+        )
+        assert response.status == 200
+
+    def test_missing_scope_is_reported_with_the_required_scope(
+        self, scoped_server, tmp_path
+    ) -> None:
+        server, agent, _token = scoped_server
+        run_only = server.handle(
+            Request(
+                method="POST",
+                path="/v1/tokens",
+                headers={
+                    "authorization": "Bearer operator-secret",
+                    "x-operator-key": "operator-secret",
+                },
+                body=(
+                    '{"agent_id": "' + agent.id + '", "scopes": ["agent:run"], "ttl_seconds": 3600}'
+                ).encode(),
+            )
+        )
+        assert run_only.status == 201
+        response = server.handle(
+            Request(
+                method="GET",
+                path="/v1/workflows",
+                headers={"authorization": f"Bearer {run_only.body['token']}"},
+            )
+        )
+        assert response.status == 403
+        assert response.body["error"]["details"]["required_scope"] == "workflow:read"

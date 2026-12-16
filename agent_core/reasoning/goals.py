@@ -6,13 +6,18 @@ import math
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import replace
-from typing import Callable
 
 from agent_core.errors import NotFoundError, ValidationError
+from agent_core.reasoning._validators import (
+    SecretRedactor,
+    validate_identifier,
+    validate_input,
+    validate_timeout,
+)
 from agent_core.reasoning.config import ReasoningConfig
-from agent_core.reasoning.models import EvaluationResult, Goal, GoalStatus
-from agent_core.reasoning._validators import SecretRedactor, validate_identifier, validate_input, validate_timeout
+from agent_core.reasoning.models import EvaluationCriteria, EvaluationResult, Goal, GoalStatus
 
 _TERMINAL = {GoalStatus.COMPLETED, GoalStatus.FAILED, GoalStatus.CANCELLED, GoalStatus.EXPIRED}
 
@@ -20,7 +25,9 @@ _TERMINAL = {GoalStatus.COMPLETED, GoalStatus.FAILED, GoalStatus.CANCELLED, Goal
 class GoalManager:
     """Owns goal identity, parent-child links, deadlines, and cancellation signals."""
 
-    def __init__(self, config: ReasoningConfig | None = None, *, clock: Callable[[], float] = time.time):
+    def __init__(
+        self, config: ReasoningConfig | None = None, *, clock: Callable[[], float] = time.time
+    ) -> None:
         self.config = config if config is not None else ReasoningConfig()
         if not isinstance(self.config, ReasoningConfig):
             raise ValidationError("config must be a ReasoningConfig")
@@ -34,7 +41,11 @@ class GoalManager:
 
     def now(self) -> float:
         value = self._clock()
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(float(value))
+        ):
             raise ValidationError("clock must return a finite numeric timestamp")
         return float(value)
 
@@ -44,14 +55,12 @@ class GoalManager:
         *,
         priority: int = 50,
         parent_id: str | None = None,
-        criteria=None,
+        criteria: EvaluationCriteria | None = None,
         deadline_at: float | None = None,
         ttl_seconds: float | None = None,
         goal_id: str | None = None,
         owner_agent_id: str | None = None,
     ) -> Goal:
-        from agent_core.reasoning.models import EvaluationCriteria
-
         validate_input(description, field="goal description", max_len=100_000)
         if not description.strip():
             raise ValidationError("goal description must not be empty")
@@ -63,10 +72,16 @@ class GoalManager:
             raise ValidationError("provide deadline_at or ttl_seconds, not both")
         now = self.now()
         if ttl_seconds is not None:
-            ttl_seconds = validate_timeout(ttl_seconds, field="ttl_seconds", maximum=365 * 24 * 60 * 60)
+            ttl_seconds = validate_timeout(
+                ttl_seconds, field="ttl_seconds", maximum=365 * 24 * 60 * 60
+            )
             deadline_at = now + ttl_seconds
         if deadline_at is not None:
-            if isinstance(deadline_at, bool) or not isinstance(deadline_at, (int, float)) or not math.isfinite(float(deadline_at)):
+            if (
+                isinstance(deadline_at, bool)
+                or not isinstance(deadline_at, int | float)
+                or not math.isfinite(float(deadline_at))
+            ):
                 raise ValidationError("deadline_at must be a finite numeric timestamp")
             if deadline_at <= now:
                 raise ValidationError("deadline_at must be in the future")
@@ -111,7 +126,13 @@ class GoalManager:
             raise NotFoundError(f"unknown goal {goal_id!r}")
         return goal
 
-    def list_goals(self, *, parent_id: str | None = None, active_only: bool = False, owner_agent_id: str | None = None) -> list[Goal]:
+    def list_goals(
+        self,
+        *,
+        parent_id: str | None = None,
+        active_only: bool = False,
+        owner_agent_id: str | None = None,
+    ) -> list[Goal]:
         if parent_id is not None:
             validate_identifier(parent_id, field="parent_id")
         with self._lock:
@@ -156,13 +177,20 @@ class GoalManager:
 
     def expire_due(self, *, now: float | None = None) -> list[Goal]:
         current = self.now() if now is None else now
-        if isinstance(current, bool) or not isinstance(current, (int, float)) or not math.isfinite(float(current)):
+        if (
+            isinstance(current, bool)
+            or not isinstance(current, int | float)
+            or not math.isfinite(float(current))
+        ):
             raise ValidationError("now must be a finite numeric timestamp")
         current = float(current)
         with self._lock:
             expired = [
-                goal.id for goal in self._goals.values()
-                if goal.status == GoalStatus.ACTIVE and goal.deadline_at is not None and goal.deadline_at <= current
+                goal.id
+                for goal in self._goals.values()
+                if goal.status == GoalStatus.ACTIVE
+                and goal.deadline_at is not None
+                and goal.deadline_at <= current
             ]
             for goal_id in expired:
                 if self._goals[goal_id].status == GoalStatus.ACTIVE:
@@ -184,12 +212,15 @@ class GoalManager:
                 self._cancel_descendants_locked(goal_id, parent_expired=True)
                 return self._goals[goal_id]
             unfinished_children = [
-                child_id for child_id in self._children.get(goal_id, ())
+                child_id
+                for child_id in self._children.get(goal_id, ())
                 if self._goals[child_id].status != GoalStatus.COMPLETED
             ]
             if unfinished_children:
                 raise ValidationError("all child goals must be completed before their parent")
-            completed = replace(goal, status=GoalStatus.COMPLETED, result=result, completed_at=now, error=None)
+            completed = replace(
+                goal, status=GoalStatus.COMPLETED, result=result, completed_at=now, error=None
+            )
             self._goals[goal_id] = completed
             return completed
 
@@ -213,7 +244,9 @@ class GoalManager:
             raise ValidationError(f"goal {goal_id!r} is {goal.status.value}")
         return goal
 
-    def _set_status_locked(self, goal_id: str, status: GoalStatus, *, error: str | None = None) -> None:
+    def _set_status_locked(
+        self, goal_id: str, status: GoalStatus, *, error: str | None = None
+    ) -> None:
         goal = self._goals[goal_id]
         self._goals[goal_id] = replace(goal, status=status, error=error, completed_at=self.now())
         self._cancellation[goal_id].set()

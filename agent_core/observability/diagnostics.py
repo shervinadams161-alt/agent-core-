@@ -57,6 +57,13 @@ class _Worker(Protocol):
     def status(self) -> dict[str, Any]: ...
 
 
+class _BudgetLedger(Protocol):
+    def snapshot(self) -> Any: ...
+
+    @property
+    def limits(self) -> Any: ...
+
+
 def _error_fields(raw: Any) -> tuple[str | None, str | None]:
     """``(code, message)`` of a stored error JSON, redacted."""
     if not raw:
@@ -90,6 +97,7 @@ class Diagnostics:
         registry: _ToolRegistry | None = None,
         worker: _Worker | None = None,
         stuck_after_seconds: int | None = None,
+        budget_ledger: _BudgetLedger | None = None,
     ) -> None:
         self._db = db
         self._statistics = statistics
@@ -99,6 +107,7 @@ class Diagnostics:
         self._providers = providers
         self._registry = registry
         self._worker = worker
+        self._budget_ledger = budget_ledger
         self._stuck_after = (
             settings.diagnostics_stuck_task_seconds
             if stuck_after_seconds is None
@@ -219,6 +228,20 @@ class Diagnostics:
             return []
         return [health.to_dict() for health in self._providers.health_snapshot()]
 
+    def _budget(self) -> dict[str, Any] | None:
+        if self._budget_ledger is None:
+            return None
+        snapshot = self._budget_ledger.snapshot()
+        limits = self._budget_ledger.limits
+        return {
+            "limits": {
+                "max_tokens": limits.max_tokens,
+                "max_cost_usd": limits.max_cost_usd,
+                "fail_on_unknown_pricing": limits.fail_on_unknown_pricing,
+            },
+            **snapshot.to_dict(),
+        }
+
     def _tools(self) -> dict[str, Any]:
         if self._registry is None:
             return {"registered": 0, "enabled": 0, "disabled": []}
@@ -274,6 +297,7 @@ class Diagnostics:
             },
             "worker": self._worker.status() if self._worker is not None else None,
             "providers": providers,
+            "budget": self._budget() if database["reachable"] else None,
             "tools": self._tools(),
             "recent_errors": self._recent_errors() if database["reachable"] else {},
             "configuration": self._settings.to_public_dict(include_paths=False),

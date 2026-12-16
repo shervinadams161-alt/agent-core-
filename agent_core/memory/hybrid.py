@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Sequence
+from typing import Any
 
 from ..models import MemoryRecord, MemoryScope, MemoryStatus
 from .embeddings import DeterministicHashEmbedding, EmbeddingProvider, cosine_similarity
 from .permissions import MemoryActor
-from .retrieval import ScoredMemory, ScoringWeights, index_terms, rank_memories
+from .retrieval import ScoredMemory
 from .service import MemoryService
 
 
@@ -41,6 +42,7 @@ class HybridScoredMemory:
     recency_score: float
     layer: MemoryLayer
     embedding_mode: str = "deterministic_hash"
+    retrieval_sources: tuple[str, ...] = ("lexical",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +62,8 @@ class ConsolidationReport:
 
 
 def infer_layer(record: MemoryRecord) -> MemoryLayer:
-    meta_layer = (record.data or {}).get("layer") if isinstance(getattr(record, "data", None), dict) else None
+    data = getattr(record, "data", None)
+    meta_layer = data.get("layer") if isinstance(data, dict) else None
     if isinstance(meta_layer, str):
         try:
             return MemoryLayer(meta_layer)
@@ -84,9 +87,13 @@ class HybridMemoryRetriever:
         embedding_provider: EmbeddingProvider | None = None,
         *,
         semantic_weight: float = 0.35,
+        use_embeddings: bool = True,
     ) -> None:
         self._service = service
-        self._embedder: EmbeddingProvider = embedding_provider or DeterministicHashEmbedding()
+        self._embedder: EmbeddingProvider = (
+            embedding_provider if embedding_provider is not None else DeterministicHashEmbedding()
+        )
+        self._use_embeddings = use_embeddings
         self._semantic_weight = max(0.0, min(1.0, semantic_weight))
 
     def search(
@@ -102,65 +109,121 @@ class HybridMemoryRetriever:
         limit: int = 10,
         now: datetime | None = None,
     ) -> list[HybridScoredMemory]:
-        # Permission checks are enforced by MemoryService.search
-        scopes = [scope] if scope is not None else ([MemoryScope.AGENT, MemoryScope.SESSION, MemoryScope.SHARED] if include_shared else [MemoryScope.AGENT, MemoryScope.SESSION])
+        # Permission checks are enforced by MemoryService.search on both paths.
+        scopes = (
+            [scope]
+            if scope is not None
+            else (
+                [MemoryScope.AGENT, MemoryScope.SESSION, MemoryScope.SHARED]
+                if include_shared
+                else [MemoryScope.AGENT, MemoryScope.SESSION]
+            )
+        )
+        owner_filter = agent_id if scope is not None and not include_shared else None
+        session_filter = session_id if scope == MemoryScope.SESSION else None
         lexical_hits: list[ScoredMemory] = self._service.search(
             actor=actor,
             query=query,
-            owner_agent_id=agent_id if (scope is not None and not include_shared) else None,
-            session_id=session_id if scope == MemoryScope.SESSION else None,
+            owner_agent_id=owner_filter,
+            session_id=session_filter,
             scopes=scopes,
             limit=max(limit * 3, 25),
         )
-        if not lexical_hits:
-            return []
-        emb_mode = (
-            "neural_semantic"
-            if getattr(self._embedder, "is_neural_semantic", False)
-            else "deterministic_hash"
-        )
-        q_vec: list[float] | None = None
-        try:
-            q_vec = self._embedder.embed(query)
-        except Exception:
-            q_vec = None
-            emb_mode = "lexical_fallback"
+        lexical_by_id = {hit.record.id: hit for hit in lexical_hits}
 
-        combined: list[HybridScoredMemory] = []
-        seen_ids: set[str] = set()
-        lex_w = 1.0 - self._semantic_weight
-        for hit in lexical_hits:
-            rec = hit.record
-            if rec.id in seen_ids:
-                continue
-            seen_ids.add(rec.id)
-            rec_layer = infer_layer(rec)
-            if layer is not None and rec_layer != layer:
-                continue
-            sem = 0.0
-            if q_vec is not None:
+        if self._use_embeddings:
+            embedding_mode = (
+                "neural_semantic"
+                if getattr(self._embedder, "is_neural_semantic", False)
+                else "deterministic_hash"
+            )
+            try:
+                query_vector = self._embedder.embed(query)
+            except Exception:
+                query_vector = None
+                embedding_mode = "lexical_fallback"
+        else:
+            query_vector = None
+            embedding_mode = "lexical_only"
+
+        # Semantic retrieval has its own permission-filtered candidate pool.
+        # An empty lexical query returns all readable records ranked by
+        # importance, confidence, and recency, so lexical misses do not prevent
+        # a relevant embedded record from being considered.
+        semantic_by_id: dict[str, tuple[ScoredMemory, float]] = {}
+        if query_vector is not None and self._semantic_weight > 0.0:
+            candidates = self._service.search(
+                actor=actor,
+                query="",
+                owner_agent_id=owner_filter,
+                session_id=session_filter,
+                scopes=scopes,
+                limit=max(limit * 5, 100),
+            )
+            threshold = 0.20 if getattr(self._embedder, "is_neural_semantic", False) else 0.65
+            for candidate in candidates:
+                record = candidate.record
                 try:
-                    r_vec = self._embedder.embed(f"{rec.key or ''} {rec.content}")
-                    sem = max(0.0, cosine_similarity(q_vec, r_vec))
-                    final_score = lex_w * hit.score + self._semantic_weight * sem
+                    record_vector = self._embedder.embed(f"{record.key or ''} {record.content}")
+                    semantic_score = max(0.0, cosine_similarity(query_vector, record_vector))
                 except Exception:
-                    emb_mode = "lexical_fallback"
-                    final_score = hit.score
+                    embedding_mode = "lexical_fallback"
+                    semantic_by_id.clear()
+                    break
+                if record.id in lexical_by_id or semantic_score >= threshold:
+                    semantic_by_id[record.id] = (candidate, semantic_score)
+
+        candidate_ids = list(dict.fromkeys((*lexical_by_id.keys(), *semantic_by_id.keys())))
+        combined: list[HybridScoredMemory] = []
+        lexical_weight = 1.0 - self._semantic_weight
+        for record_id in candidate_ids:
+            lexical_hit = lexical_by_id.get(record_id)
+            semantic_entry = semantic_by_id.get(record_id)
+            semantic_hit = semantic_entry[0] if semantic_entry is not None else None
+            if lexical_hit is not None:
+                record = lexical_hit.record
             else:
-                final_score = hit.score
+                assert semantic_hit is not None
+                record = semantic_hit.record
+            record_layer = infer_layer(record)
+            if layer is not None and record_layer != layer:
+                continue
+
+            semantic_score = semantic_entry[1] if semantic_entry is not None else 0.0
+            sources: list[str] = []
+            if lexical_hit is not None:
+                sources.append("lexical")
+            if semantic_entry is not None and semantic_score > 0.0:
+                sources.append("semantic")
+
+            if lexical_hit is not None and semantic_entry is not None:
+                score = lexical_weight * lexical_hit.score + self._semantic_weight * semantic_score
+            elif lexical_hit is not None:
+                score = lexical_hit.score
+            else:
+                assert semantic_hit is not None
+                score = lexical_weight * semantic_hit.score + self._semantic_weight * semantic_score
+
+            components = lexical_hit or semantic_hit
+            assert components is not None
             combined.append(
                 HybridScoredMemory(
-                    record=rec,
-                    score=round(final_score, 6),
-                    lexical_score=hit.components.get("lexical", 0.0),
-                    semantic_score=round(sem, 6),
-                    importance_score=hit.components.get("importance", 0.0),
-                    recency_score=hit.components.get("recency", 0.0),
-                    layer=rec_layer,
-                    embedding_mode=emb_mode,
+                    record=record,
+                    score=round(score, 6),
+                    lexical_score=(
+                        lexical_hit.components.get("lexical", 0.0)
+                        if lexical_hit is not None
+                        else 0.0
+                    ),
+                    semantic_score=round(semantic_score, 6),
+                    importance_score=components.components.get("importance", 0.0),
+                    recency_score=components.components.get("recency", 0.0),
+                    layer=record_layer,
+                    embedding_mode=embedding_mode,
+                    retrieval_sources=tuple(sources),
                 )
             )
-        combined.sort(key=lambda h: (-h.score, h.record.id))
+        combined.sort(key=lambda hit: (-hit.score, hit.record.id))
         return combined[:limit]
 
 
@@ -173,9 +236,13 @@ class MemoryConsolidator:
         embedding_provider: EmbeddingProvider | None = None,
         *,
         similarity_threshold: float = 0.88,
+        use_embeddings: bool = True,
     ) -> None:
         self._service = service
-        self._embedder = embedding_provider or DeterministicHashEmbedding()
+        self._embedder = (
+            embedding_provider if embedding_provider is not None else DeterministicHashEmbedding()
+        )
+        self._use_embeddings = use_embeddings
         self._threshold = similarity_threshold
         self._audit_log: list[dict[str, Any]] = []
 
@@ -223,7 +290,7 @@ class MemoryConsolidator:
             limit=min(limit, 100),
         )
         records = [h.record for h in hits if h.record.status == MemoryStatus.ACTIVE]
-        if len(records) < 2:
+        if len(records) < 2 or not self._use_embeddings:
             return ConsolidationReport(
                 scanned=len(records),
                 duplicates_found=0,

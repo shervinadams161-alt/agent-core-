@@ -10,7 +10,7 @@ served at `GET /v1/docs`.
 |---|---|
 | `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
-| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/approvals/{id}/decision`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
 If no token is configured the server refuses to bind any non-loopback address
 (`ConfigError`). Tokens are compared in constant time and never logged or
@@ -111,8 +111,8 @@ request-id header), `diagnostics` (stuck-task threshold), `coordination`
 retries, streaming, max output tokens), `context` (max tokens, truncation
 strategy), `tasks` (retry backoff base/cap), `worker` (enabled, poll interval,
 batch size, concurrency), `memory` (retention cap, token budget, retrieval
-limit), `sessions` (default TTL) and `extensions` (allowlist, allowed
-capabilities) blocks.
+limit), `sessions` (default TTL), `budget` (token/cost ceilings, unknown-pricing
+policy) and `extensions` (allowlist, allowed capabilities) blocks.
 
 ### Error taxonomy additions (Phase 2)
 
@@ -124,6 +124,7 @@ capabilities) blocks.
 | `context_overflow` | 400 | prompt/history exceeded the context budget |
 | `provider_*` subclasses (authentication/rate limit/timeout/unavailable/invalid request/invalid response/stream interrupted) | 502 | normalized provider failures (`classification` in details) |
 | `validation_error` | 400 | bad request body/plan/model-task input |
+| `budget_exceeded` | 429 | provider budget ledger ceiling (token or cost) reached, or unknown pricing with `AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING=true`; task error code, never retried |
 
 ## Observability
 
@@ -184,6 +185,11 @@ histograms. Labels always come from bounded sets — never ids or free text.
  "tasks": {"by_status": {...}, "stuck_after_seconds": 900, "stuck": []},
  "worker": {"running": false, "concurrency": 1, "agent_max_concurrent_tasks": 1, ...},
  "providers": [{"provider": "mock", "status": "unknown", "available": true, ...}],
+ "budget": {"limits": {"max_tokens": 100000, "max_cost_usd": 10.0, "fail_on_unknown_pricing": false},
+            "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0,
+            "remaining_tokens": 100000, "remaining_cost_usd": 10.0, "unknown_cost_requests": 0,
+            "estimated_cost_usd": 0.0, "reported_actual_cost_usd": 0.0, "uncertain_requests": 0,
+            "active_reservations": 0},
  "tools": {"registered": 7, "enabled": 7, "disabled": []},
  "recent_errors": {"tasks": [], "tools": [], "models": []},
  "configuration": {"env": "development", "api": {"rate_limit_per_minute": 0}, ...}}
@@ -196,6 +202,8 @@ histograms. Labels always come from bounded sets — never ids or free text.
   `AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS`) overrides the stuck-task
   threshold for this call. A non-integer or a value below 1 → `400`.
 * A stuck task (always `running`) is reported with its id, agent, title, timestamps and idle time.
+* `budget` is the provider budget ledger state and configured limits; `null`
+  when the database is unreachable.
 * `recent_errors` are redacted like log records. `configuration` is the public
   configuration snapshot **without** `db_path`.
 
@@ -372,7 +380,8 @@ The four routes are `POST /v1/sessions/{session_id}/activate`,
 `POST /v1/sessions/{session_id}/idle`, `POST /v1/sessions/{session_id}/close`
 and `POST /v1/sessions/{session_id}/fail`. Optional body `{"reason": "..."}`
 → `200 {"session": {...}}`. Invalid transition → `409 invalid_transition`.
-`close`/`fail` set `ended_at`.
+`close`/`fail` set `ended_at`. The transition records the acting principal:
+`agent:<id>` for a scoped agent token, `operator` for the static bearer token.
 
 ### `GET /v1/sessions/{session_id}/messages?limit=…`
 
@@ -784,6 +793,7 @@ event log — the same events the runtime emits, not a second store.
 | `sessions` | `session.created`, `session.status_changed`, `session.expired` |
 | `agent_lifecycle` | `agent.status_changed`, `agent.initialized`, `agent.ready`, `agent.degraded`, `agent.failed`, `agent.shutdown_requested`, `agent.shutdown_completed`, `agent.suspended`, `agent.archived` |
 | `tasks` | `task.created`, `task.status_changed`, `task.attempt_started`, `task.attempt_finished`, `task.retry_scheduled`, `task.recovered`, `task.steps_created`, `task.step_started`, `task.step_succeeded`, `task.step_failed`, `task.step_cancelled`, `task.step_reset` |
+| `budget` | `budget.reset` |
 
 ```json
 {"events": [{"id": 41, "type": "tool.executed", "aggregate_type": "task",
@@ -806,6 +816,20 @@ event log — the same events the runtime emits, not a second store.
   `aggregate_type=task&aggregate_id=tsk_…`).
 * Event payloads can contain tool arguments, approval arguments and memory
   content, which is why the endpoint requires the operator key.
+### `POST /v1/budget/reset` — operator only
+
+Header `X-Operator-Key` required. Body `{"confirm": true}` (missing or false → `400`,
+`details.field = confirm`). Clears every provider budget ledger record — settled
+usage, reservations, uncertain marks and in-memory counters; the configured limits
+(`AGENT_CORE_BUDGET_MAX_TOKENS`, `AGENT_CORE_BUDGET_MAX_COST_USD`,
+`AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING`) are unchanged.
+
+→ `200 {"removed": n, "budget": {"limits": {"max_tokens": …, "max_cost_usd": …,
+"fail_on_unknown_pricing": …}, …ledger snapshot fields}}`.
+
+Emits one `budget.reset` event (aggregate `budget`, payload `removed_records`,
+`actor`, `limits`) so the reset is auditable. Use it for budget rollover or after
+an incident; nothing resets the ledger automatically.
 
 ## Built-in tools and their schemas
 
@@ -857,6 +881,7 @@ Output validation runs on every successful result whose `ToolSpec` declares an
 properties are rejected. A tool without an `output_schema` is not checked.
 
 ## Deep Integration Endpoints
+
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/v1/tokens` | Operator | Issue a scoped HMAC-SHA256 agent token |
@@ -865,5 +890,12 @@ properties are rejected. A tool without an `output_schema` is not checked.
 | `POST` | `/v1/goals/{goal_id}/plan` | Bearer | Generate and optionally execute a reasoning plan |
 | `POST` | `/v1/workflows` | Bearer | Execute a tool-step workflow via `TaskService` |
 | `GET` | `/v1/workflows` | Bearer | List persisted workflows (paginated) |
-| `POST` | `/v1/supervisor/coordinate` | Bearer | Delegate steps via `SupervisorAgent` |
+| `POST` | `/v1/workflows/{workflow_id}/cancel` | Bearer | Request cancellation of an active workflow |
+| `POST` | `/v1/supervisor/coordinate` | Operator | Delegate steps via `SupervisorAgent` |
 | `GET` | `/v1/evaluation/report` | Bearer | Run behavioral `SystemEvaluator` report |
+| `POST` | `/v1/budget/reset` | Operator | Clear the provider budget ledger (`{"confirm": true}`) |
+
+Token-authenticated requests: `POST /v1/tokens` is the only way to obtain a
+scoped agent token. `POST /v1/tasks/{task_id}/execute` and
+`POST /v1/tasks/{task_id}/resume` require the `agent:run` scope; operator
+routes reject a scoped token even when it carries `operator:admin`.

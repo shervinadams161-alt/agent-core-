@@ -155,7 +155,9 @@ right now?" in one call:
   `AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS`, overridable per call with
   `?stuck_after_seconds=`);
 * `worker` (running, concurrency, cycles, last report, totals), `providers`
-  (health), `tools` (registered / enabled / disabled names);
+  (health), `budget` (configured limits and the provider budget ledger
+  snapshot: tokens/cost used and reserved, remaining, unknown-cost requests,
+  uncertain reservations), `tools` (registered / enabled / disabled names);
 * `recent_errors` per source, redacted like logs;
 * `configuration` — the public configuration snapshot, **without** `db_path`.
 
@@ -191,8 +193,8 @@ exported anywhere.
 Every state change is appended to the event log with its aggregate, payload,
 trace id and timestamp. `GET /v1/events` pages the raw log; `GET /v1/audit`
 (operator key) filters it by category — `permissions`, `approvals`, `tools`,
-`memory`, `sessions`, `agent_lifecycle`, `tasks` — and pages with a cursor
-that stays valid while new events arrive.
+`memory`, `sessions`, `agent_lifecycle`, `tasks`, `budget` — and pages with a
+cursor that stays valid while new events arrive.
 
 Event payloads can contain tool arguments, approval arguments and memory
 content. They are stored as emitted: the audit view filters and pages, it does

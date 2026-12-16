@@ -36,6 +36,7 @@ from ..clock import Clock, SystemClock, format_iso
 from ..context.model_context import ModelContextBuilder
 from ..errors import (
     AgentCoreError,
+    BudgetExceededError,
     ConflictError,
     ContextOverflowError,
     NoCompatibleProviderError,
@@ -53,8 +54,8 @@ from ..ids import (
 from ..ids import (
     model_request_id as new_request_id,
 )
-from ..memory.permissions import MemoryActor
 from ..memory.hybrid import ContextOptimizer, HybridMemoryRetriever
+from ..memory.permissions import MemoryActor
 from ..memory.service import MemoryService
 from ..models import (
     TERMINAL_PROPOSAL_STATUSES,
@@ -564,6 +565,39 @@ class ModelTaskRunner(RuntimeSupport):
                 reason="no compatible model provider",
                 trace_id=trace.trace_id,
                 error_details=exc.details,
+            )
+        except BudgetExceededError as exc:
+            self._record_failed_invocation(
+                task=task,
+                agent=agent,
+                session=session,
+                request=request,
+                decision=None,
+                response_status="not_received",
+                request_status="not_sent",
+                error_code=exc.code,
+                classification="budget",
+                error_message=exc.message,
+                latency_ms=0.0,
+                attempts=0,
+                retries=0,
+                streamed=self._options.streaming,
+            )
+            self._log.warning(
+                "model.budget_exceeded",
+                task_id=task.id,
+                request_id=request.request_id,
+                error_code=exc.code,
+                trace_id=trace.trace_id,
+            )
+            return self._finish_failure(
+                task,
+                [],
+                code=exc.code,
+                message=exc.message,
+                reason="model budget exceeded",
+                trace_id=trace.trace_id,
+                error_details={"classification": "budget"},
             )
         except ProviderError as exc:
             response_status = _response_status_for(exc)

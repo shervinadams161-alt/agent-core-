@@ -341,7 +341,7 @@ records what Increment 3 of the roadmap changed (see
 | Area | Baseline | After Increment 3 |
 |---|---|---|
 | G. Risk classification | Missing — binary `sensitive` flag only | `RiskLevel` on `ToolSpec`; approval required for `sensitive` **or** risk `high`/`critical`; the level is recorded on the approval and in `approval.requested` (migration v5, `approvals.risk`). The level is declared, not inferred |
-| G. Audit trails | Partial — events exist, no audit query | `GET /v1/audit` (operator key): six categories, exclusive cursor, `aggregate_type` / `aggregate_id` filters. Payloads are returned as emitted, which is why the endpoint is operator-only |
+| G. Audit trails | Partial — events exist, no audit query | `GET /v1/audit` (operator key): seven categories initially (`agent_lifecycle` added in Increment 4, `budget` added by the remediation), exclusive cursor, `aggregate_type` / `aggregate_id` filters. Payloads are returned as emitted, which is why the endpoint is operator-only |
 | H. Execution timeouts | Missing | Closed in Increment 1 (registry-bounded execution, `tool_timeout`); unchanged here |
 | H. Enable/disable | Missing | Registry enable state with audited changes (`tool.enabled` / `tool.disabled`, `PATCH /v1/tools/{name}`); a disabled tool cannot execute or be newly granted and is not advertised to a model. Process-local, not persisted |
 | H. Output validation | Missing — `output_schema` declared but never checked | Every successful result is validated against a declared `output_schema`; a mismatch is an `invalid_output` failure carrying the path, not the output |
@@ -390,7 +390,7 @@ records what Increment 5 of the roadmap changed (see
 | A. Agent lifecycle management | Partial — state machine and operator transitions only; no initialization, shutdown, health or lifecycle view; no per-agent serialization | `AgentLifecycleService`: `POST /v1/agents/{id}/initialize` (validates grants against the registry), operator-only idempotent `POST /v1/agents/{id}/shutdown` (cancels the agent's non-terminal tasks with their approvals, then suspends or archives), `GET /v1/agents/{id}/health`, `GET /v1/agents/{id}/lifecycle`; eight lifecycle event types and the `agent_lifecycle` audit category; per-agent concurrency limit enforced inside the atomic claim (`409 agent_busy`), worker thread pool, queue blocked reasons, orphaned-agent recovery |
 | B. Task management | "Still open: per-agent serialization" (after Increment 1) | Closed — `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` (default 1) in the claim statement; `running_count(s)`, `status_counts`, `count_queued`; paged task list. Still open: multi-process workers, re-running terminal tasks |
 | F. Execution orchestration | "the worker executes one task at a time" | `AGENT_CORE_WORKER_CONCURRENCY` (1..32) with a thread pool; a claim that loses a race is a `skipped` outcome, not an error. Still open: isolation between concurrent tasks |
-| G. Audit trails | six categories | seven — `agent_lifecycle` added for initialization, shutdown, degraded and failed transitions |
+| G. Audit trails | six categories | seven — `agent_lifecycle` added for initialization, shutdown, degraded and failed transitions (the remediation later added an eighth, `budget`, for `budget.reset`) |
 
 Test status after Increment 5 (executed in this session, offline): 1334
 passed, 19 skipped; `ruff format --check`, `ruff check` and `mypy` clean.
@@ -407,10 +407,10 @@ changed no runtime code: it is documentation, verification and delivery (see
 | Area | Before | After Increment 6 |
 |---|---|---|
 | H. Tool management | Partial — gate implemented, no tool reference | `docs/TOOLS.md` documents the contract, the gate order, the failure codes, the argument-schema subset, the built-ins, grants, governance and extension admission, each checked against the code |
-| K. API and internal communication | `docs/API.md` maintained by hand | `tests/unit/test_docs_consistency.py` compares every document with the route table, the environment variables, the settings defaults and the state machines; the 62 routes are documented and none is invented |
-| G. Permission and approval management | operator routes behind `require_operator` | `tests/unit/test_authorization.py` pins the ten operator-only routes, the bearer requirement on every other route and the disabled state when no operator key is configured |
+| K. API and internal communication | `docs/API.md` maintained by hand | `tests/unit/test_docs_consistency.py` compares every document with the route table, the environment variables, the settings defaults and the state machines; the 72 routes are documented and none is invented |
+| G. Permission and approval management | operator routes behind `require_operator` | `tests/unit/test_authorization.py` pins the thirteen operator-only routes, the bearer requirement on every other route and the disabled state when no operator key is configured |
 | I. Configuration and secret management | — | security review recorded in `docs/SECURITY.md`; `.env.example` lists the `AGENT_CORE_GEMINI_API_KEY` alias; test-only variables are marked as such in `docs/CONFIGURATION.md` |
-| Migrations not atomic | open | still open — recorded in `docs/LIMITATIONS.md` and `docs/SECURITY.md` |
+| Migrations not atomic | open | resolved in the remediation — each migration and its version row commit in one transaction (`test_migration_failure_rolls_back_ddl_and_retry_succeeds`); docs updated in `docs/LIMITATIONS.md` and `docs/SECURITY.md` |
 
 Test status after Increment 6 (executed in this session, offline, Python
 3.11.2): 1553 passed, 19 skipped, 0 failed; `ruff format --check` (149 files),

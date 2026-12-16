@@ -6,9 +6,10 @@ import concurrent.futures
 import threading
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ..errors import PermissionDeniedError, PlanningError, ToolNotFoundError
 from ..events.bus import EventBus
@@ -114,8 +115,7 @@ class PlanOrchestrator(Protocol):
         timeout: float | None = None,
         max_retries: int = 0,
         cancellation_event: threading.Event | None = None,
-    ) -> TaskHandle:
-        ...
+    ) -> TaskHandle: ...
 
 
 class ThreadPoolPlanOrchestrator:
@@ -248,16 +248,25 @@ class ReasoningOrchestrationBridge:
             args = dict(raw_args) if raw_args is not None else {}
             if self._tools is not None:
                 tool_spec = self._tools.spec(resolved_tool)
-                props = tool_spec.input_schema.get("properties", {}) if isinstance(tool_spec.input_schema, dict) else {}
+                props = (
+                    tool_spec.input_schema.get("properties", {})
+                    if isinstance(tool_spec.input_schema, dict)
+                    else {}
+                )
                 if isinstance(props, dict):
                     for prop_name, prop_schema in props.items():
-                        if prop_name not in args and isinstance(prop_schema, dict) and "default" in prop_schema:
+                        if (
+                            prop_name not in args
+                            and isinstance(prop_schema, dict)
+                            and "default" in prop_schema
+                        ):
                             args[prop_name] = prop_schema["default"]
                 try:
                     self._tools.validate(resolved_tool, args)
                 except Exception as exc:
                     raise PlanningError(
-                        f"Invalid arguments for planned step {spec.id!r} (tool {resolved_tool!r}): {exc}"
+                        f"Invalid arguments for planned step {spec.id!r} "
+                        f"(tool {resolved_tool!r}): {exc}"
                     ) from exc
             step_payload: dict[str, Any] = {
                 "id": spec.id,
@@ -337,15 +346,18 @@ class ReasoningOrchestrationBridge:
 
         if executed.status == CanonicalTaskStatus.SUCCEEDED:
             from .evaluation import SelfEvaluator
+
             res_str = str(executed.result or "succeeded")
-            goal_manager.complete(goal.id, result=res_str, evaluation=SelfEvaluator().evaluate(res_str, goal.criteria))
+            goal_manager.complete(
+                goal.id, result=res_str, evaluation=SelfEvaluator().evaluate(res_str, goal.criteria)
+            )
         elif executed.status == CanonicalTaskStatus.CANCELLED:
             goal_manager.cancel(goal.id)
         elif executed.status in (CanonicalTaskStatus.FAILED, CanonicalTaskStatus.TIMED_OUT):
             err_msg = (
                 executed.error.get("message")
                 if isinstance(executed.error, dict)
-                else str(executed.error or executed.status.value)
+                else executed.error
             )
-            goal_manager.fail(goal.id, err_msg)
+            goal_manager.fail(goal.id, str(err_msg or executed.status.value))
         return report

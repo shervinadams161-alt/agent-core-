@@ -879,3 +879,61 @@ class TestObservabilityAndSanitization:
         assert inv.error_code == "provider_unavailable"
         assert inv.error_message is not None
         assert len(inv.error_message) <= 500
+
+
+class TestModelBudgetFailure:
+    def test_budget_refusal_fails_the_task_as_budget_exceeded(
+        self, settings: Any, tmp_path: Any
+    ) -> None:
+        from agent_core.bootstrap import build_container
+        from agent_core.config import Settings
+
+        budget_settings = Settings(
+            db_path=settings.db_path,
+            api_token=settings.api_token,
+            operator_key=settings.operator_key,
+            log_level=settings.log_level,
+            model_provider="mock",
+            model="mock-fast",
+            budget_max_tokens=0,
+        )
+        container = build_container(budget_settings, env={})
+        try:
+            agent, session = _setup(container)
+            task = _model_task(container, agent.id, session.id, "Hello model")
+            report = container.runtime.execute(task.id)
+            assert report.task.status is TaskStatus.FAILED
+            assert report.task.error is not None
+            assert report.task.error["code"] == "budget_exceeded"
+            history = container.tasks.history(task.id)
+            assert len(history.model_invocations) == 1
+            invocation = history.model_invocations[0]
+            assert invocation["status"] == "failed"
+            assert invocation["request_status"] == "not_sent"
+            assert invocation["response_status"] == "not_received"
+            assert invocation["error_code"] == "budget_exceeded"
+            assert invocation["error_classification"] == "budget"
+        finally:
+            container.close()
+
+    def test_budget_ceiling_from_settings_is_wired_into_the_ledger(self, settings: Any) -> None:
+        from agent_core.bootstrap import build_container
+        from agent_core.config import Settings
+
+        budget_settings = Settings(
+            db_path=settings.db_path,
+            api_token=settings.api_token,
+            operator_key=settings.operator_key,
+            log_level=settings.log_level,
+            budget_max_tokens=123,
+            budget_max_cost_usd=4.5,
+            budget_fail_on_unknown_pricing=True,
+        )
+        container = build_container(budget_settings, env={})
+        try:
+            assert container.budget_ledger is not None
+            assert container.budget_ledger.limits.max_tokens == 123
+            assert container.budget_ledger.limits.max_cost_usd == 4.5
+            assert container.budget_ledger.limits.fail_on_unknown_pricing is True
+        finally:
+            container.close()

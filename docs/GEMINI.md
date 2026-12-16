@@ -222,7 +222,7 @@ The invalid key used in negative tests is a harmless non-credential string
   drift; confirm with `available_model_names()` and override via
   `AGENT_CORE_GEMINI_MODELS`.
 - **No pricing metadata** — token usage is recorded; cost is never computed.
-- **Streaming has no cross-candidate fallback** (shared router limitation).
+- **Streaming falls back only before the first chunk** — a stream failure before any output is rerouted to the next compatible candidate like `generate()`; a failure after partial output is `provider_stream_interrupted` and never retried (shared router rule).
 - **Live tests are manual and token-consuming** — they never run in CI.
 
 ## 8. Troubleshooting

@@ -9,9 +9,9 @@ provider.
 > `MockProvider`, `AnthropicProvider` (Messages API via stdlib HTTP + SSE),
 > `GeminiProvider` (Google AI Studio Gemini API via stdlib HTTP + SSE),
 > `ProviderRegistry` with health tracking, config-from-env, retries and
-> fallback. Planned / not implemented: other vendor providers, per-model cost
-> optimization, streaming fallback across candidate providers, provider-side
-> prompt caching.
+> fallback (including pre-output fallback for streams). Planned / not
+> implemented: other vendor providers, per-model cost optimization,
+> provider-side prompt caching.
 
 ## The `ModelProvider` protocol
 

@@ -77,9 +77,9 @@ thread pool so different agents run concurrently, and recovery of agents left
 
 Out of scope (deliberately not implemented): autonomous multi-agent
 orchestration, autonomous planning loops, browsers, shell/terminal access,
-arbitrary code execution, real external side-effect tools, semantic (embedding)
-memory retrieval, multi-process workers, production deployment automation. The
-built-in tools remain safe mock tools (`echo`, `time.now`, `math.evaluate`,
+arbitrary code execution, real external side-effect tools, neural or hosted
+semantic memory embeddings, vector databases, multi-process workers, production
+deployment automation. The built-in tools remain safe mock tools (`echo`, `time.now`, `math.evaluate`,
 `text.summarize`, plus the sensitive `mock.publish_report`), joined by the
 grant-gated `memory.remember` and `memory.recall`.
 
@@ -106,8 +106,11 @@ curl -s -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" http://127.0.0.1:8430/v
 With `AGENT_CORE_API_TOKEN` set, every non-public route requires
 `Authorization: Bearer <token>`. Without a token the server refuses to bind
 any non-loopback address. `AGENT_CORE_OPERATOR_KEY` (sent as `X-Operator-Key`)
-is required for permission changes, model-config changes, agent shutdown and
-approval decisions — setting it is optional; it is **disabled** when unset.
+is required for the thirteen operator-only routes — permission and
+model-config changes, agent shutdown, session expiry, task recovery, worker
+start/stop, approval decisions, tool enable/disable, the audit trail, token
+issuance, supervisor coordination and the budget-ledger reset — setting it is
+optional; it is **disabled** when unset.
 `AGENT_CORE_ENV=production` makes both mandatory, refuses `DEBUG` logging and
 never registers the implicit mock provider. Every response carries an
 `X-Request-Id` (yours when it is well formed, otherwise generated).
@@ -182,10 +185,15 @@ tests/
                    (real_gemini/ is opt-in Group 2, skipped without key + explicit flag)
 docs/              ARCHITECTURE, API, LIFECYCLE, TASKS, MEMORY, TOOLS, OBSERVABILITY, SECURITY, DEVELOPMENT,
                    LIMITATIONS, PROVIDERS, GEMINI, ROUTING, CONFIGURATION, REQUEST_LIFECYCLE,
-                   TROUBLESHOOTING, MANAGEMENT_CORE_AUDIT, MANAGEMENT_CORE_ROADMAP
+                   TROUBLESHOOTING, MANAGEMENT_CORE_AUDIT, MANAGEMENT_CORE_ROADMAP,
+                   FINAL_REPOSITORY_AUDIT, REPOSITORY_INVESTIGATION, TECHNICAL_RESEARCH,
+                   REMEDIATION_PLAN.md
 .github/workflows/ ci.yml (lint, typecheck, unit, integration, vertical slice, security),
                    real-gemini.yml (manual-only opt-in real Gemini tests)
 ```
+
+The current repository audit and remediation verification are documented in
+[`docs/FINAL_REPOSITORY_AUDIT.md`](docs/FINAL_REPOSITORY_AUDIT.md).
 
 ## How the two runtimes work
 
@@ -287,6 +295,9 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | common problems and how to diagnose them |
 | [`docs/MANAGEMENT_CORE_AUDIT.md`](docs/MANAGEMENT_CORE_AUDIT.md) | Phase 3 baseline audit of the management cores |
 | [`docs/MANAGEMENT_CORE_ROADMAP.md`](docs/MANAGEMENT_CORE_ROADMAP.md) | Phase 3 increments, designs and status |
+| [`docs/REPOSITORY_INVESTIGATION.md`](docs/REPOSITORY_INVESTIGATION.md) | baseline investigation: architecture, findings and evidence |
+| [`docs/TECHNICAL_RESEARCH.md`](docs/TECHNICAL_RESEARCH.md) | technical research behind the remediation decisions |
+| [`docs/REMEDIATION_PLAN.md`](docs/REMEDIATION_PLAN.md) | remediation plan, executed changes and verification |
 
 ## Constraints honored
 

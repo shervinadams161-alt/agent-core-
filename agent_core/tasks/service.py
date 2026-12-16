@@ -24,6 +24,7 @@ resuming a parked task as well.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -119,11 +120,57 @@ class TaskService:
         self._retry_base_delay = max(0.0, float(retry_base_delay_seconds))
         self._retry_max_delay = max(self._retry_base_delay, float(retry_max_delay_seconds))
         self._agent_max_concurrent = max(1, int(agent_max_concurrent_tasks))
+        self._status_changed = threading.Condition()
 
     @property
     def agent_max_concurrent_tasks(self) -> int:
         """How many tasks one agent may run at the same time (>= 1)."""
         return self._agent_max_concurrent
+
+    def wait_for_agent_capacity(
+        self,
+        agent_id: str,
+        *,
+        timeout_seconds: float = 0.25,
+        cancellation_event: threading.Event | None = None,
+    ) -> bool:
+        """Wait briefly for a canonical task slot, then recheck persisted counts.
+
+        Local task transitions notify the condition immediately. The bounded
+        wait also rechecks SQLite for transitions made by another process.
+        """
+        timeout = max(0.0, float(timeout_seconds))
+        with self._status_changed:
+            if cancellation_event is not None and cancellation_event.is_set():
+                return False
+            if self._uow.tasks.count_running(agent_id) < self._agent_max_concurrent:
+                return True
+            if timeout:
+                self._status_changed.wait(timeout)
+            return (
+                cancellation_event is None or not cancellation_event.is_set()
+            ) and self._uow.tasks.count_running(agent_id) < self._agent_max_concurrent
+
+    def wait_for_task_status_change(
+        self,
+        task_id: str,
+        observed_status: TaskStatus,
+        *,
+        timeout_seconds: float = 0.25,
+        cancellation_event: threading.Event | None = None,
+    ) -> Task:
+        """Wait for a task transition or cancellation, with a bounded DB recheck."""
+        timeout = max(0.0, float(timeout_seconds))
+        with self._status_changed:
+            current = self.get(task_id)
+            if (
+                current.status is observed_status
+                and (cancellation_event is None or not cancellation_event.is_set())
+                and timeout
+            ):
+                self._status_changed.wait(timeout)
+                current = self.get(task_id)
+            return current
 
     # -- validation helpers -------------------------------------------------
     @staticmethod
@@ -244,6 +291,7 @@ class TaskService:
         timeout_seconds: float | None = None,
         max_attempts: int = 1,
         not_before: datetime | None = None,
+        task_id: str | None = None,
     ) -> Task:
         agent = self._uow.agents.get(agent_id)
         if agent is None:
@@ -288,11 +336,15 @@ class TaskService:
             )
         if input is not None and not isinstance(input, dict):
             raise ValidationError("input must be an object", details={"field": "input"})
+        if task_id is not None and (
+            not isinstance(task_id, str) or not task_id.strip() or len(task_id) > 128
+        ):
+            raise ValidationError("task_id must be a non-empty string of at most 128 chars")
         # Validate the plan/model-task contract at creation time so a malformed
         # task is never persisted (tool plans and model tasks alike).
         validate_task_input(input)
         parsed_priority = self._parse_priority(priority)
-        new_id = new_task_id()
+        new_id = task_id or new_task_id()
         parsed_depends_on = self._parse_depends_on(depends_on, task_id=new_id)
         parsed_timeout = self._parse_timeout(timeout_seconds)
         parsed_max_attempts = self._parse_max_attempts(max_attempts)
@@ -314,6 +366,27 @@ class TaskService:
             not_before=parsed_not_before,
         )
         with self._uow.transaction():
+            existing = self._uow.tasks.get(task.id)
+            if existing is not None:
+                same_request = (
+                    task_id is not None
+                    and existing.agent_id == task.agent_id
+                    and existing.session_id == task.session_id
+                    and existing.title == task.title
+                    and existing.input == task.input
+                    and existing.metadata == task.metadata
+                    and existing.priority == task.priority
+                    and existing.depends_on == task.depends_on
+                    and existing.timeout_seconds == task.timeout_seconds
+                    and existing.max_attempts == task.max_attempts
+                    and existing.not_before == task.not_before
+                )
+                if not same_request:
+                    raise ConflictError(
+                        f"task id {task.id} is already used for a different request",
+                        details={"task_id": task.id},
+                    )
+                return existing
             self._uow.tasks.add(task)
             self._uow.tasks.add_transition(
                 TaskTransition(
@@ -360,8 +433,19 @@ class TaskService:
         trace_id: str | None = None,
         clear_error: bool = False,
         next_attempt_at: datetime | None = None,
+        expected_status: TaskStatus | None = None,
     ) -> Task:
         task = self.get(task_id)
+        if expected_status is not None and task.status is not expected_status:
+            raise ConflictError(
+                f"task {task_id} changed concurrently "
+                f"(expected {expected_status.value}, found {task.status.value})",
+                details={
+                    "task_id": task_id,
+                    "expected_status": expected_status.value,
+                    "current_status": task.status.value,
+                },
+            )
         task_machine().require(task.status, target)
         now = self._clock.now()
         updated = task.with_status(
@@ -402,6 +486,8 @@ class TaskService:
                     occurred_at=now,
                 )
             )
+        with self._status_changed:
+            self._status_changed.notify_all()
         self._events.emit(
             Event(
                 event_type=EventType.TASK_STATUS_CHANGED,
@@ -505,6 +591,8 @@ class TaskService:
                 occurred_at=now,
             )
         )
+        with self._status_changed:
+            self._status_changed.notify_all()
         self._events.emit(
             Event(
                 event_type=EventType.TASK_STATUS_CHANGED,
@@ -564,6 +652,8 @@ class TaskService:
                 occurred_at=now,
             )
         )
+        with self._status_changed:
+            self._status_changed.notify_all()
         self._events.emit(
             Event(
                 event_type=EventType.TASK_STATUS_CHANGED,
@@ -869,6 +959,55 @@ class TaskService:
             actor=actor,
             trace_id=trace_id,
         )
+        self._after_cancel(task_id, actor=actor, reason=reason, trace_id=trace_id)
+        return updated
+
+    def cancel_if_unstarted(
+        self,
+        task_id: str,
+        *,
+        reason: str | None = None,
+        actor: str = "system",
+        trace_id: str | None = None,
+    ) -> Task:
+        """Cancel a task only while it is not owned by a runtime execution.
+
+        The expected-status compare-and-set closes the race with a worker claim:
+        if the task becomes RUNNING first, this leaves it alone so a workflow
+        timeout cannot turn a late successful execution into a cancelled task.
+        """
+        cancellable_statuses = {
+            TaskStatus.CREATED,
+            TaskStatus.QUEUED,
+            TaskStatus.WAITING_APPROVAL,
+            TaskStatus.RETRY_SCHEDULED,
+        }
+        while True:
+            task = self.get(task_id)
+            if task.status not in cancellable_statuses:
+                return task
+            try:
+                updated = self.transition(
+                    task_id,
+                    TaskStatus.CANCELLED,
+                    reason=reason or "cancelled",
+                    actor=actor,
+                    trace_id=trace_id,
+                    expected_status=task.status,
+                )
+            except ConflictError:
+                continue
+            self._after_cancel(task_id, actor=actor, reason=reason, trace_id=trace_id)
+            return updated
+
+    def _after_cancel(
+        self,
+        task_id: str,
+        *,
+        actor: str,
+        reason: str | None,
+        trace_id: str | None,
+    ) -> None:
         self._approvals.cancel_pending_for_task(task_id, actor=actor)
         if self._proposals is not None:
             self._proposals.cancel_pending_for_task(task_id, actor=actor, trace_id=trace_id)
@@ -877,7 +1016,6 @@ class TaskService:
         self.finish_attempt(
             task_id, status="cancelled", reason=reason or "cancelled", trace_id=trace_id
         )
-        return updated
 
     # -- queries ------------------------------------------------------------
     def get(self, task_id: str) -> Task:

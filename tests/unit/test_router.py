@@ -21,9 +21,12 @@ from agent_core.providers.base import (
     ModelProvider,
     ModelRequest,
     ModelRequirements,
+    ModelResponse,
     ModelSpec,
+    ModelUsage,
 )
 from agent_core.providers.config import ProviderConfig, RetryPolicy
+from agent_core.providers.intelligence import BudgetLedger, BudgetLimits
 from agent_core.providers.mock import MockProvider, MockScriptEntry
 from agent_core.providers.registry import ProviderRegistry
 from agent_core.providers.router import FallbackPolicy, ModelRouter
@@ -539,6 +542,134 @@ class TestStreaming:
         assert meta.decision.provider == "mock"
         assert meta.attempts == 1
 
+    def test_stream_settles_estimated_usage_in_the_budget_ledger(self) -> None:
+        provider = MockProvider()
+        registry = _registry(("mock", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=10))
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            budget_ledger=ledger,
+            sleep=_no_sleep,
+        )
+
+        chunks_iter, _meta = router.stream(
+            _request(
+                provider=None,
+                model=None,
+                metadata={"agent_id": "agent-stream-usage"},
+            )
+        )
+        assert ledger.snapshot().reserved_tokens == 0
+        chunks = list(chunks_iter)
+        assert chunks[-1].response is not None
+        snapshot = ledger.snapshot()
+        assert snapshot.reserved_tokens == 0
+        assert snapshot.used_tokens > 0
+        record = ledger.usage_records()[-1]
+        assert record.cost_status == "estimated"
+        assert record.actual_cost_usd is None
+        assert record.estimated_cost_usd is not None
+        assert record.pricing_version == "model_spec"
+        assert record.agent_id == "agent-stream-usage"
+
+    def test_generate_estimates_tokens_when_provider_omits_usage(self) -> None:
+        class NoUsageProvider(MockProvider):
+            def generate(self, request):  # type: ignore[override]
+                return ModelResponse(
+                    request_id=request.request_id,
+                    provider=self.name,
+                    model=request.model or "mock-fast",
+                    content="some generated content",
+                    usage=ModelUsage(),
+                )
+
+        provider = NoUsageProvider()
+        registry = _registry(("mock", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=10))
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            budget_ledger=ledger,
+            sleep=_no_sleep,
+        )
+
+        result = router.generate(
+            _request(
+                provider=None,
+                model=None,
+                metadata={"agent_id": "agent-generate-usage"},
+            )
+        )
+        record = ledger.usage_records()[-1]
+        assert result.response.usage.input_tokens > 0
+        assert result.response.usage.output_tokens > 0
+        assert record.total_tokens > 0
+        assert record.cost_status == "estimated"
+        assert record.actual_cost_usd is None
+        assert record.estimated_cost_usd is not None
+        assert record.agent_id == "agent-generate-usage"
+
+    def test_provider_reported_zero_cost_is_not_unknown_or_estimated(self) -> None:
+        class ZeroCostProvider(MockProvider):
+            def generate(self, request):  # type: ignore[override]
+                return ModelResponse(
+                    request_id=request.request_id,
+                    provider=self.name,
+                    model=request.model or "mock-fast",
+                    content="ok",
+                    usage=ModelUsage(
+                        input_tokens=2,
+                        output_tokens=1,
+                        actual_cost_usd=0.0,
+                    ),
+                )
+
+        provider = ZeroCostProvider(name="zero-cost")
+        registry = _registry(("zero-cost", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=1.0))
+        router = ModelRouter(registry, budget_ledger=ledger, sleep=_no_sleep)
+
+        result = router.generate(
+            _request(
+                request_id="req_zero_cost",
+                provider="zero-cost",
+                model="mock-fast",
+            )
+        )
+
+        record = ledger.usage_records()[-1]
+        snapshot = ledger.snapshot()
+        assert result.actual_cost_usd == 0.0
+        assert result.cost_status == "actual_reported"
+        assert record.actual_cost_usd == 0.0
+        assert record.cost_status == "actual_reported"
+        assert snapshot.reported_actual_cost_usd == 0.0
+        assert snapshot.unknown_cost_requests == 0
+
+    def test_closing_partial_stream_retains_uncertain_reservation(self) -> None:
+        provider = MockProvider()
+        registry = _registry(("mock", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=10))
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            budget_ledger=ledger,
+            sleep=_no_sleep,
+        )
+
+        chunks_iter, _meta = router.stream(_request(provider=None, model=None))
+        iterator = iter(chunks_iter)
+        first = next(iterator)
+        assert first.delta
+        iterator.close()
+        snapshot = ledger.snapshot()
+        assert snapshot.uncertain_requests == 1
+        assert snapshot.reserved_tokens > 0
+
     def test_stream_requires_streaming_capability(self) -> None:
         provider = MockProvider()
         registry = _registry(("mock", provider, None))
@@ -565,8 +696,13 @@ class TestStreaming:
 
         provider = BrokenStream()
         registry = _registry(("mock", provider, None))
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=10))
         router = ModelRouter(
-            registry, default_provider="mock", default_model="mock-fast", sleep=_no_sleep
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            budget_ledger=ledger,
+            sleep=_no_sleep,
         )
         chunks_iter, _meta = router.stream(_request(provider=None, model=None))
         seen: list[str] = []
@@ -576,3 +712,206 @@ class TestStreaming:
                     seen.append(chunk.delta)
         assert "".join(seen) == "partial"
         assert info.value.details["partial_output"] is True
+        uncertain = ledger.snapshot()
+        assert uncertain.uncertain_requests == 1
+        assert uncertain.reserved_tokens > 0
+        ledger.release("req_route")
+        assert ledger.snapshot().reserved_tokens == 0
+
+
+class TestRegistryAwareDefaults:
+    """B-3: no configured default is resolved from the registry, never guessed."""
+
+    def test_no_default_prefers_mock_and_its_default_model(self) -> None:
+        primary = MockProvider()
+        other = MockProvider(name="other", models=BACKUP_MODELS)
+        registry = _registry(
+            (
+                "other",
+                other,
+                ProviderConfig(name="other", kind="mock", default_model="backup-model"),
+            ),
+            ("mock", primary, None),
+        )
+        router = ModelRouter(registry, sleep=_no_sleep)
+        decision = router.plan(_request(provider=None, model=None))
+        assert (decision.provider, decision.model) == ("mock", "mock-fast")
+        assert decision.source == "default"
+        result = router.generate(_request(provider=None, model=None))
+        assert len(primary.calls) == 1 and len(other.calls) == 0
+        assert result.decision.provider == "mock"
+
+    def test_no_default_single_registered_provider_uses_its_default_model(self) -> None:
+        other = MockProvider(name="solo", models=BACKUP_MODELS)
+        registry = _registry(
+            ("solo", other, ProviderConfig(name="solo", kind="mock", default_model="backup-model"))
+        )
+        router = ModelRouter(registry, sleep=_no_sleep)
+        decision = router.plan(_request(provider=None, model=None))
+        assert (decision.provider, decision.model) == ("solo", "backup-model")
+        assert decision.source == "default"
+
+    def test_no_default_ambiguous_providers_still_raise_no_compatible(self) -> None:
+        first = MockProvider(name="first", models=BACKUP_MODELS)
+        second = MockProvider(name="second", models=BACKUP_MODELS)
+        registry = _registry(("first", first, None), ("second", second, None))
+        router = ModelRouter(registry, sleep=_no_sleep)
+        with pytest.raises(NoCompatibleProviderError) as info:
+            router.plan(_request(provider=None, model=None))
+        assert info.value.details["configured_providers"] == ["first", "second"]
+        assert len(first.calls) == 0 and len(second.calls) == 0
+
+    def test_provider_pinned_without_model_uses_first_exposed_model_without_config_default(
+        self,
+    ) -> None:
+        provider = MockProvider(name="other", models=BACKUP_MODELS)
+        registry = _registry(
+            ("other", provider, ProviderConfig(name="other", kind="mock", default_model=""))
+        )
+        router = ModelRouter(registry, sleep=_no_sleep)
+        decision = router.plan(_request(provider="other", model=None))
+        assert (decision.provider, decision.model) == ("other", "backup-model")
+        assert decision.source == "default"
+
+
+class TestStreamFallback:
+    """Streaming falls back only before any output and only for eligible errors."""
+
+    def test_pre_output_fallback_serves_from_second_candidate(self) -> None:
+        from agent_core.providers.base import StreamChunk
+
+        class FailingStream(MockProvider):
+            def stream(self, request):  # type: ignore[override]
+                raise ProviderUnavailableError("down", provider=self.name)
+                yield StreamChunk(delta="never", index=0, done=False)  # pragma: no cover
+
+        primary = FailingStream()
+        backup = MockProvider(name="backup", models=BACKUP_MODELS)
+        registry = _registry(
+            ("mock", primary, None),
+            (
+                "backup",
+                backup,
+                ProviderConfig(name="backup", kind="mock", default_model="backup-model"),
+            ),
+        )
+        ledger = BudgetLedger(BudgetLimits(max_tokens=10_000, max_cost_usd=10))
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            fallback=FallbackPolicy.from_pairs([("backup", "backup-model")]),
+            budget_ledger=ledger,
+            sleep=_no_sleep,
+        )
+        chunks_iter, meta = router.stream(_request(provider=None, model=None))
+        chunks = list(chunks_iter)
+        assert chunks[-1].done is True
+        assert chunks[-1].response is not None
+        assert meta.attempts == 2
+        assert meta.decision.provider == "backup"
+        assert meta.decision.source == "fallback"
+        assert (meta.decision.model) == "backup-model"
+        # the failed attempt released its reservation; the fallback settled its own
+        snapshot = ledger.snapshot()
+        assert snapshot.reserved_tokens == 0
+        assert snapshot.used_tokens > 0
+
+    def test_partial_output_failure_is_not_rerouted(self) -> None:
+        from agent_core.errors import ProviderStreamError
+        from agent_core.providers.base import StreamChunk
+
+        class BrokenStream(MockProvider):
+            def stream(self, request):  # type: ignore[override]
+                yield StreamChunk(delta="partial", index=0, done=False)
+                raise ProviderUnavailableError("connection reset", provider=self.name)
+
+        primary = BrokenStream()
+        backup = MockProvider(name="backup", models=BACKUP_MODELS)
+        registry = _registry(
+            ("mock", primary, None),
+            (
+                "backup",
+                backup,
+                ProviderConfig(name="backup", kind="mock", default_model="backup-model"),
+            ),
+        )
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            fallback=FallbackPolicy.from_pairs([("backup", "backup-model")]),
+            sleep=_no_sleep,
+        )
+        chunks_iter, meta = router.stream(_request(provider=None, model=None))
+        seen: list[str] = []
+        with pytest.raises(ProviderStreamError):
+            for chunk in chunks_iter:
+                if not chunk.done:
+                    seen.append(chunk.delta)
+        assert "".join(seen) == "partial"
+        assert len(backup.calls) == 0
+        assert meta.attempts == 1
+
+    def test_non_eligible_error_fails_without_fallback(self) -> None:
+        from agent_core.providers.base import StreamChunk
+
+        class BadRequestStream(MockProvider):
+            def stream(self, request):  # type: ignore[override]
+                raise ProviderInvalidRequestError("bad input", provider=self.name)
+                yield StreamChunk(delta="never", index=0, done=False)  # pragma: no cover
+
+        primary = BadRequestStream()
+        backup = MockProvider(name="backup", models=BACKUP_MODELS)
+        registry = _registry(
+            ("mock", primary, None),
+            (
+                "backup",
+                backup,
+                ProviderConfig(name="backup", kind="mock", default_model="backup-model"),
+            ),
+        )
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            fallback=FallbackPolicy.from_pairs([("backup", "backup-model")]),
+            sleep=_no_sleep,
+        )
+        chunks_iter, meta = router.stream(_request(provider=None, model=None))
+        with pytest.raises(ProviderInvalidRequestError):
+            list(chunks_iter)
+        assert meta.attempts == 1
+        assert len(backup.calls) == 0
+
+    def test_stream_fallback_can_be_disabled(self) -> None:
+        from agent_core.providers.base import StreamChunk
+
+        class FailingStream(MockProvider):
+            def stream(self, request):  # type: ignore[override]
+                raise ProviderUnavailableError("down", provider=self.name)
+                yield StreamChunk(delta="never", index=0, done=False)  # pragma: no cover
+
+        primary = FailingStream()
+        backup = MockProvider(name="backup", models=BACKUP_MODELS)
+        registry = _registry(
+            ("mock", primary, None),
+            (
+                "backup",
+                backup,
+                ProviderConfig(name="backup", kind="mock", default_model="backup-model"),
+            ),
+        )
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            fallback=FallbackPolicy.from_pairs([("backup", "backup-model")]),
+            allow_stream_fallback=False,
+            sleep=_no_sleep,
+        )
+        chunks_iter, meta = router.stream(_request(provider=None, model=None))
+        with pytest.raises(ProviderUnavailableError):
+            list(chunks_iter)
+        assert meta.attempts == 1
+        assert len(backup.calls) == 0

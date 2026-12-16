@@ -43,11 +43,21 @@ def test_message_bus_blocks_sensitive_keys_and_unauthorized_routes() -> None:
 
 def test_supervisor_delegates_verifies_and_fails_over_to_backup() -> None:
     reg = CapabilityRegistry()
-    reg.register(AgentProfile(agent_id="a_primary", role=AgentRole.RESEARCHER, capabilities=frozenset({"search"})))
-    reg.register(AgentProfile(agent_id="b_backup", role=AgentRole.RESEARCHER, capabilities=frozenset({"search"})))
+    reg.register(
+        AgentProfile(
+            agent_id="a_primary", role=AgentRole.RESEARCHER, capabilities=frozenset({"search"})
+        )
+    )
+    reg.register(
+        AgentProfile(
+            agent_id="b_backup", role=AgentRole.RESEARCHER, capabilities=frozenset({"search"})
+        )
+    )
 
     bus = AgentMessageBus()
-    sup = SupervisorAgent("supervisor", reg, bus, policy=DelegationPolicy(require_result_verification=True))
+    sup = SupervisorAgent(
+        "supervisor", reg, bus, policy=DelegationPolicy(require_result_verification=True)
+    )
 
     def executor(agent: AgentProfile, step_id: str, payload) -> str:
         if agent.agent_id == "a_primary":

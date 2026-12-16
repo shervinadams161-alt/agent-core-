@@ -261,6 +261,7 @@ class ApprovalRepository(Protocol):
         self,
         *,
         task_id: str | None = None,
+        agent_id: str | None = None,
         status: ApprovalStatus | None = None,
         limit: int | None = None,
         offset: int = 0,
@@ -1300,6 +1301,7 @@ class SqliteApprovalRepository:
         self,
         *,
         task_id: str | None = None,
+        agent_id: str | None = None,
         status: ApprovalStatus | None = None,
         limit: int | None = None,
         offset: int = 0,
@@ -1309,6 +1311,9 @@ class SqliteApprovalRepository:
         if task_id is not None:
             clauses.append("task_id = ?")
             params.append(task_id)
+        if agent_id is not None:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
         if status is not None:
             clauses.append("status = ?")
             params.append(status.value)

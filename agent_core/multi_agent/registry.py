@@ -63,7 +63,9 @@ class CapabilityRegistry:
             if agent_id in self._profiles:
                 self._failures[agent_id] = 0
                 if self._profiles[agent_id].health != AgentHealth.HEALTHY:
-                    self._profiles[agent_id] = replace(self._profiles[agent_id], health=AgentHealth.HEALTHY)
+                    self._profiles[agent_id] = replace(
+                        self._profiles[agent_id], health=AgentHealth.HEALTHY
+                    )
 
     def record_failure(self, agent_id: str, *, unhealthy_threshold: int = 3) -> AgentHealth:
         with self._lock:
@@ -71,12 +73,14 @@ class CapabilityRegistry:
                 return AgentHealth.UNHEALTHY
             count = self._failures.get(agent_id, 0) + 1
             self._failures[agent_id] = count
-            new_health = AgentHealth.UNHEALTHY if count >= unhealthy_threshold else AgentHealth.DEGRADED
+            new_health = (
+                AgentHealth.UNHEALTHY if count >= unhealthy_threshold else AgentHealth.DEGRADED
+            )
             self._profiles[agent_id] = replace(self._profiles[agent_id], health=new_health)
             return new_health
 
     def sync_from_agent_service(self, agent_service: object) -> list[AgentProfile]:
-        """Discover registered agents from canonical AgentService and register their capabilities."""
+        """Discover registered agents and register their capabilities from AgentService."""
         from ..models import AgentStatus
 
         agents = agent_service.list(limit=200)  # type: ignore[attr-defined]

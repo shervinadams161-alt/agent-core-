@@ -133,9 +133,14 @@ later phase.
   filesystem, network or arbitrary code execution tool exists; no real
   external publication/notification integration exists. The extension host is
   the admission path for such tools, not an implementation of any of them.
-- **Semantic memory** — memory records exist (Increment 2) but retrieval is
-  lexical only: no embeddings, no vector store, no semantic similarity, no
-  automatic summarisation or knowledge base.
+- **Semantic memory** — the default hybrid retriever combines BM25 with a
+  deterministic local feature-hashing embedding (word unigrams and character
+  trigrams). It is not a pretrained or neural semantic model and does not
+  reliably identify synonyms or support cross-lingual matching. There is no
+  vector store or hosted embedding service. `AGENT_CORE_EMBEDDING_PROVIDER=none`
+  selects BM25-only retrieval and disables embedding-based duplicate
+  consolidation. Automatic summarisation and a knowledge base are not
+  implemented.
 - **Real external side effects via models** — a model can propose only tools
   the agent already has granted, and only the safe mock tools exist today, so
   model output cannot cause real side effects in this phase.
@@ -160,15 +165,18 @@ later phase.
 - **Anthropic is spoken directly over HTTP (stdlib), not via an SDK** — no
   SDK dependency; beta features, prompt caching and tool-use streaming
   subtleties beyond the implemented SSE handling are not covered.
-- **Streaming has no cross-candidate fallback** — `ModelRouter.stream()`
-  selects the first compatible streaming candidate; a failure after the first
-  candidate fails is surfaced (`provider_stream_interrupted` after partial
-  output, or the normalized error before output) and not rerouted to another
-  candidate. The `allow_stream_fallback` flag is reserved and unused. Use
-  non-streaming `generate()` for full fallback.
+- **Streaming falls back only before the first chunk** — `ModelRouter.stream()`
+  starts with the first compatible candidate and moves to the next one only
+  when the attempt fails **before** any output with a fallback-eligible error
+  (`allow_stream_fallback`, on by default; `RoutedStream.attempts` and
+  `RoutedStream.decision.source = "fallback"` show it). A failure after
+  partial output raises `provider_stream_interrupted` and is never rerouted,
+  so output cannot be duplicated.
 - **No cost-based optimization** — cost metadata (when a model declares
-  pricing) is recorded per invocation, but the router does not choose models
-  by cost and makes no cost-optimization claim.
+  pricing) is recorded per invocation and feeds the budget ledger, but the
+  router does not choose models by cost and makes no cost-optimization
+  claim. The dollar ceiling (`AGENT_CORE_BUDGET_MAX_COST_USD`) is advisory
+  for models without pricing unless `AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING=true`.
 - **No streaming model-task resumption mid-stream** — a streamed response is
   assembled in memory and normalized to a single `ModelResponse` before
   persistence.
@@ -286,10 +294,10 @@ later phase.
   down-migrations. Tasks created before v3 are backfilled with one attempt and
   `normal` priority; sessions created before v4 never expire; approvals created
   before v5 backfill to risk `high`.
-- **Migrations are not atomic** — each statement runs in autocommit mode and
-  the version row is written afterwards, so a crash in the middle of a
-  migration leaves it partially applied and the next start fails. Back up the
-  database before upgrading.
+- **Migrations are atomic per version, not reversible** — each migration runs
+  with its version row in one transaction, so a crash rolls it back and the
+  next start retries; there are no down-migrations. Back up the database
+  before upgrading.
 - Memory records: content ≤ 8000 characters, `data` ≤ 16 KiB encoded, ≤ 20
   tags, key ≤ 128 characters, `ttl_seconds` ≤ 31 536 000, search limit ≤ 100.
 
@@ -315,9 +323,11 @@ later phase.
   then age, computed from the database; there are no leases, heartbeats or
   multi-process workers.
 - **Retry is a blunt instrument** — a retry re-runs every unfinished step of
-  the plan. There is no per-step retry policy, no idempotency key and no
-  result cache, so a tool with side effects that succeeded in a later step of
-  a failed attempt is not repeated (it is checkpointed), but an external
+  the plan. There is no per-step retry policy, but each successful step is
+  checkpointed and its result is cached under an idempotency key that binds
+  the agent, task, step position, tool **and the resolved arguments**
+  (`tool_idempotency` table, migration v6), so a repeated identical invocation
+  reuses the cached result instead of running the tool again; an external
   effect started by a timed-out tool may still happen.
 - **Backoff is not jittered** and retries are released only by the worker or
   by an explicit `POST /v1/tasks/{id}/retry`.
@@ -371,7 +381,7 @@ later phase.
 - **Extension activation is programmatic** — there is no HTTP endpoint to
   list or activate extensions; an embedder calls
   `container.extensions.activate(...)` at startup.
-- **Audit categories are fixed** — the seven categories are a constant
+- **Audit categories are fixed** — the eight categories are a constant
   mapping in `events/contracts.py`; adding one is a code change, and events
   that belong to no category are only visible through `GET /v1/events` or an
   unfiltered `GET /v1/audit`.

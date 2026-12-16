@@ -389,11 +389,12 @@ only to agents whose input you trust. See [`MEMORY.md`](MEMORY.md).
 - **Single shared bearer token** — there is no per-agent identity or token
   scoping in Phase 1. An attacker holding the bearer token can act as any
   agent on the API; the operator key is the only privilege split.
-- **Migrations are not atomic** — `apply_migrations` runs each statement in
-  autocommit mode and writes the version row afterwards. A crash in the middle
-  of a migration leaves it partially applied without its version row, and the
-  next start fails on the first statement that already ran. There are no
-  down-migrations. Back up the database before upgrading.
+- **Migrations are atomic per version** — `apply_migrations` runs each
+  migration (its DDL statements and its `schema_migrations` row) inside one
+  `BEGIN IMMEDIATE` transaction, so a crash rolls the whole version back and
+  the next start retries it (pinned by
+  `test_migration_failure_rolls_back_ddl_and_retry_succeeds`). There are no
+  down-migrations; back up the database before upgrading anyway.
 - **The non-loopback bind rule lives in `create_server`** — `ApiServer(container)`
   itself does not re-check it, so an embedder that constructs the server
   directly could bind a non-loopback address without a token. Use
@@ -447,9 +448,11 @@ only to agents whose input you trust. See [`MEMORY.md`](MEMORY.md).
 - **API keys are passed by the provider to the external API over TLS** — no
   additional secrets manager or key rotation is built in; inject via
   environment/secrets as usual.
-- **Streaming does not fall back across providers** — a stream failure after
-  the first candidate fails is surfaced to the task (never silently retried
-  or duplicated); use non-streaming `generate()` for full fallback.
+- **Streaming falls back only before the first chunk** — when a stream fails
+  before any output and the error is fallback-eligible, the router tries the
+  next compatible candidate (same rule as `generate()`, `attempted`/`decision`
+  show it). A failure **after** partial output is never rerouted: it surfaces
+  as `provider_stream_interrupted` so partial output cannot be duplicated.
 - **No pricing-based cost optimization** — cost metadata (when a model
   declares it) is reported per invocation but the router does not select
   models by cost and makes no cost-optimization claim.
@@ -469,13 +472,13 @@ list above and in [`LIMITATIONS.md`](LIMITATIONS.md).
 | Area | Checked | Evidence |
 |---|---|---|
 | Authentication | the bearer token is compared with `hmac.compare_digest` on every non-public route; the public routes are exactly `/`, `/v1/health` and `/v1/version`; the operator key alone is not a bearer token | `tests/unit/test_authorization.py` — every non-public route answers `401` without a token and with a wrong token |
-| Operator authorization | the ten operator routes call `require_operator` and no other route does; the key is compared in constant time; the routes are disabled (`401`) when no key is configured | route-table/handler parity test and one `401` test per operator route |
+| Operator authorization | the thirteen operator routes call `require_operator` and no other route does; the key is compared in constant time; the routes are disabled (`401`) when no key is configured; a scoped agent token is rejected on operator routes even with `operator:admin` | route-table/handler parity test and one `401` test per operator route |
 | Secret redaction | field-name and value-shape redaction plus exact-match replacement of the registered API token, operator key and provider keys; used by the logger, the model context builder and diagnostics; a key-format error never contains the key | `test_redaction.py`, `test_context.py`, `test_api_hardening.py`, `test_environment_profile.py` |
 | Rate limiting | runs before authentication and routing; `429` with `Retry-After` and `X-RateLimit-*`; per process, per socket address, at most 10 000 tracked clients | `test_ratelimit.py`, `test_api_hardening.py` |
 | Tool approval enforcement | grant first (default-deny), then an approval for `sensitive` / risk ≥ `high` tools bound to the exact arguments, single use, spent even when the tool fails; the same gate for plan steps and model proposals; disabled tools never run | `test_permissions.py`, `test_tool_risk.py`, `test_tool_governance.py`, `test_approval_atomicity.py`, `test_model_runtime.py` |
 | Agent shutdown and task cancellation | operator-only and idempotent; cancels the agent's non-terminal tasks with their pending approvals; a running tool call is not preempted; a task that became terminal meanwhile is left alone | `test_agent_lifecycle.py`, `test_cancellation.py` |
 | Extension admission | allowlist, capability grants, namespaced names, all-or-nothing activation, every tool forced sensitive with risk ≥ `high`, audited | `test_extensions.py` |
-| SQLite persistence and migrations | one connection behind a re-entrant lock, WAL, foreign keys on; values are bound parameters and SQL text is assembled only from fixed internal identifiers; multi-write units of work run in a transaction; migrations are append-only and idempotent but **not atomic** | `test_persistence.py`, `test_migration_v3.py`–`test_migration_v5.py`, `test_approval_atomicity.py` |
+| SQLite persistence and migrations | one connection behind a re-entrant lock, WAL, foreign keys on; values are bound parameters and SQL text is assembled only from fixed internal identifiers; multi-write units of work run in a transaction; migrations are append-only, idempotent and atomic per version (DDL + version row in one transaction) | `test_persistence.py`, `test_migration_v3.py`–`test_migration_v5.py`, `test_approval_atomicity.py`, `test_workflow_runtime_safety.py` |
 | Production configuration | `production` refuses to start without an API token and an operator key, refuses `DEBUG` logging and never registers the implicit mock provider | `test_environment_profile.py`, `test_configuration.py` |
 
 ## Change policy

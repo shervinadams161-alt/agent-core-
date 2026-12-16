@@ -234,9 +234,14 @@ migration v4):
 
 ## Limitations
 
-* Retrieval is lexical only. There are no embeddings, no semantic similarity
-  and no cross-lingual matching; a record that shares no term with the prompt
-  is not retrieved for a model task.
+* The default hybrid retriever combines BM25 with a local deterministic
+  feature-hashing embedding (128 dimensions, lowercase word unigrams and
+  character trigrams). This is not a pretrained or neural semantic model: it
+  does not reliably identify synonyms or provide cross-lingual matching. There
+  is no vector database or hosted embedding service. Set
+  `AGENT_CORE_EMBEDDING_PROVIDER=none` for BM25-only retrieval; this also
+  disables embedding-based duplicate consolidation. If embedding computation
+  fails, retrieval falls back to lexical results.
 * BM25 is computed in Python over the candidate set (an agent's own records
   plus shared ones) on every search; there is no index for the scoring.
 * `shared` records are readable by every agent, so do not put secrets or

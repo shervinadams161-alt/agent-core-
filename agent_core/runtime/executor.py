@@ -48,6 +48,8 @@ Execution semantics
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 from dataclasses import replace
 from datetime import datetime
@@ -383,6 +385,25 @@ class SequentialRuntime(RuntimeSupport):
             trace_id=trace_id,
         )
 
+    @staticmethod
+    def _idempotency_key(
+        agent_id: str, task_id: str, step: TaskStep, arguments: dict[str, Any]
+    ) -> str:
+        """Stable idempotency scope for one tool step invocation.
+
+        The key binds the *resolved* arguments, not only the step position, so
+        a cached result is reused only when the exact same invocation is
+        repeated (same agent, task, step and tool with identical arguments).
+        Arguments that cannot be JSON-encoded fall back to their ``repr``, so
+        the key is always deterministic for equal inputs.
+        """
+        try:
+            canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            canonical = repr(arguments)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        return f"{agent_id}:{task_id}:{step.position}:{step.tool}:{digest}"
+
     def _run_step(
         self,
         task: Task,
@@ -571,7 +592,7 @@ class SequentialRuntime(RuntimeSupport):
                 trace_id=trace_id,
             )
 
-        idem_key = f"{agent.id}:{task.id}:{index}:{step.tool}"
+        idem_key = self._idempotency_key(agent.id, task.id, step, arguments)
         idem_hit = False
         cached_result: Any = None
         if self._tool_idempotency is not None:
@@ -583,7 +604,7 @@ class SequentialRuntime(RuntimeSupport):
                 output=cached_result.get("output"),
                 error=cached_result.get("error"),
             )
-            duration_ms = 0
+            duration_ms = 0.0
         else:
             with trace.span("tool.execute", tool=step.tool, step=index):
                 result, duration_ms = self._registry.execute(
@@ -593,7 +614,9 @@ class SequentialRuntime(RuntimeSupport):
                     timeout_seconds=min(timeouts) if timeouts else None,
                 )
             if self._tool_health is not None:
-                self._tool_health.record(step.tool, succeeded=result.ok, latency_ms=float(duration_ms))
+                self._tool_health.record(
+                    step.tool, succeeded=result.ok, latency_ms=float(duration_ms)
+                )
             if result.ok and self._tool_idempotency is not None:
                 if isinstance(self._tool_idempotency, SqliteToolIdempotencyStore):
                     self._tool_idempotency.put(idem_key, result.to_dict(), tool_name=step.tool)

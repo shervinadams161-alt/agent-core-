@@ -399,6 +399,30 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=7,
+        name="persistent_provider_budget_ledger",
+        sql=(
+            """
+            CREATE TABLE provider_budget_ledger (
+                reservation_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL CHECK (
+                    state IN ('reserved', 'settled', 'released', 'uncertain')
+                ),
+                reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0),
+                estimated_cost_usd REAL CHECK (
+                    estimated_cost_usd IS NULL OR estimated_cost_usd >= 0
+                ),
+                actual_tokens INTEGER CHECK (actual_tokens IS NULL OR actual_tokens >= 0),
+                actual_cost_usd REAL CHECK (actual_cost_usd IS NULL OR actual_cost_usd >= 0),
+                usage_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX idx_provider_budget_state ON provider_budget_ledger(state)",
+        ),
+    ),
 )
 
 
@@ -432,17 +456,17 @@ def apply_migrations(db: object) -> int:
         )
         """
     )
-    applied: set[int] = {
-        int(row["version"])
-        for row in db.query_all("SELECT version FROM schema_migrations")  # type: ignore[attr-defined]
-    }
     for migration in sorted(MIGRATIONS, key=lambda m: m.version):
-        if migration.version in applied:
-            continue
-        for statement in migration.sql:
-            db.execute(statement)  # type: ignore[attr-defined]
-        db.execute(  # type: ignore[attr-defined]
-            "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
-            (migration.version, migration.name),
-        )
+        with db.transaction() as conn:  # type: ignore[attr-defined]
+            already_applied = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ?", (migration.version,)
+            ).fetchone()
+            if already_applied is not None:
+                continue
+            for statement in migration.sql:
+                conn.execute(statement)
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
+                (migration.version, migration.name),
+            )
     return current_schema_version(db)
