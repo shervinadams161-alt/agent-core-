@@ -75,8 +75,20 @@ a time per agent enforced inside the atomic claim (`409 agent_busy`), a worker
 thread pool so different agents run concurrently, and recovery of agents left
 `busy` by a crash.
 
-Out of scope (deliberately not implemented): autonomous multi-agent
-orchestration, autonomous planning loops, browsers, shell/terminal access,
+The **deep-integration layer** adds a bounded reasoning engine
+(`agent_core/reasoning/`: goals, planning strategies, plan → execute →
+evaluate → replan within configured limits), a persisted workflow engine
+(`agent_core/workflow/`: DAG steps with cooperative timeout/cancellation and
+crash recovery), an operator-triggered multi-agent supervisor
+(`agent_core/multi_agent/`: capability discovery, route-authorized message
+bus, delegated steps verified and failed over; `POST /v1/supervisor/coordinate`),
+scoped HMAC-SHA256 per-agent tokens with an explicit route→scope policy
+(`POST /v1/tokens`), hybrid memory retrieval (BM25 plus a local
+feature-hashing embedding), and a persistent provider budget ledger.
+
+Out of scope (deliberately not implemented): unbounded autonomous multi-agent
+orchestration and model-driven planning loops (the reasoning engine's
+replanning is bounded by `ReasoningConfig`), browsers, shell/terminal access,
 arbitrary code execution, real external side-effect tools, neural or hosted
 semantic memory embeddings, vector databases, multi-process workers, production
 deployment automation. The built-in tools remain safe mock tools (`echo`, `time.now`, `math.evaluate`,
@@ -175,6 +187,11 @@ agent_core/
                    diagnostics
   api/             versioned /v1 HTTP API (stdlib ThreadingHTTPServer), paging, declarative route
                    table + OpenAPI, CLI
+  reasoning/       goals, dependency graph, planning strategies, plan executor, GoalRunner,
+                   reasoning-orchestration bridge
+  workflow/        DAG workflow spec, persisted workflow engine (cooperative timeout/cancel,
+                   crash recovery), task-backed dispatch
+  multi_agent/     capability registry, route-authorized agent message bus, supervisor
   lifecycle/       explicit state machines for agents, sessions, tasks
   bootstrap.py     composition root (dependency injection)
   config.py        typed env configuration with safe defaults and validation

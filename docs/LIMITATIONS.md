@@ -1,9 +1,11 @@
 # Known limitations and missing functionality
 
 This is the honest list for the repository at **Phase 2 (model router & AI
-provider integration) plus Phase 3 Increments 1–5**. Nothing here is claimed to
-work; each item is either a deliberate scope boundary or a gap to close in a
-later phase.
+provider integration) plus Phase 3 Increments 1–5 and the deep-integration
+additions (reasoning/goals, workflow engine, multi-agent supervisor, scoped
+agent tokens, hybrid memory, persistent budget ledger)**. Nothing here is
+claimed to work; each item is either a deliberate scope boundary or a gap to
+close in a later phase.
 
 ## Implemented in Phase 2 (for contrast with the list below)
 
@@ -121,12 +123,19 @@ later phase.
 
 ## Deliberately out of scope (not implemented)
 
-- **Autonomous multi-agent orchestration** — no orchestration, delegation,
-  agent-to-agent messaging or shared planning. Agents are independent.
+- **Autonomous multi-agent orchestration** — delegation is explicit and
+  bounded: `SupervisorAgent` (`POST /v1/supervisor/coordinate`, operator key)
+  delegates declared steps to healthy capable agents through their own session
+  and canonical task, with a depth limit, result verification and failover;
+  `AgentMessageBus` is route-authorized and audited. Agents do not share
+  private state or plan jointly.
 - **Autonomous planning loops** — a model task calls the model **once**. Tool
   results are recorded in the transcript for a *subsequent* task in the same
-  session, but are **not** fed back to the model within the same task. No
-  self-directed multi-turn tool loop, no planner/executor loop.
+  session, but are **not** fed back to the model within the same task. The
+  reasoning engine's `GoalRunner` provides a bounded
+  plan → execute → evaluate → replan loop (`max_plan_revisions`,
+  `max_evaluation_rounds`) driven by explicit strategies; there is no
+  self-directed multi-turn model tool loop.
 - **Real side-effect tools / external integrations** — built-ins remain safe
   mock tools (`echo`, `time.now`, `math.evaluate`, `text.summarize`, plus the
   sensitive simulation `mock.publish_report`). No shell, browser, terminal,
@@ -246,8 +255,14 @@ later phase.
 
 ## API and security limitations
 
-- **One shared bearer token**; no per-agent/user identity, no per-route authz
-  beyond bearer + operator key.
+- **Static bearer token plus optional scoped agent tokens** — with
+  `AGENT_CORE_TOKEN_SIGNING_SECRET` (or an ephemeral per-process key outside
+  `production`) `TokenAuthority` issues HMAC-SHA256 per-agent tokens with
+  explicit scopes (`POST /v1/tokens`, operator key); `AuthorizationPolicy`
+  maps every non-public route to a required scope and enforces resource
+  ownership for agent tokens. There is still no per-user identity and no
+  OAuth/OIDC; in `production` without the signing secret, scoped tokens are
+  disabled.
 - **Operator actions disabled unless `AGENT_CORE_OPERATOR_KEY` is set**.
 - **Rate limiting is optional, in-memory and per process** (off by default,
   keyed by socket address, not shared between replicas); **no TLS, no CORS**
@@ -290,10 +305,12 @@ later phase.
 - Model-task input: `prompt` (<= 32000 chars), optional `provider`, `model`,
   `max_output_tokens` (1..32000); unknown keys ignored.
 - Schema migrations are append-only (v1 Phase 1, v2 Phase 2, v3 Phase 3
-  Increment 1, v4 Phase 3 Increment 2, v5 Phase 3 Increment 3); no
-  down-migrations. Tasks created before v3 are backfilled with one attempt and
-  `normal` priority; sessions created before v4 never expire; approvals created
-  before v5 backfill to risk `high`.
+  Increment 1, v4 Phase 3 Increment 2, v5 Phase 3 Increment 3, v6
+  `deep_integration_persistence` for `tool_idempotency`, `workflows` and
+  `goals`, v7 `persistent_provider_budget_ledger`); no down-migrations. Tasks
+  created before v3 are backfilled with one attempt and `normal` priority;
+  sessions created before v4 never expire; approvals created before v5
+  backfill to risk `high`.
 - **Migrations are atomic per version, not reversible** — each migration runs
   with its version row in one transaction, so a crash rolls it back and the
   next start retries; there are no down-migrations. Back up the database
@@ -314,8 +331,8 @@ later phase.
   provider unit tests with a fake HTTP transport (`test_gemini_provider.py`)
   run in the standard offline suite with no key.
 - No load/performance test, no chaos/fault-injection beyond exploding
-  tools/providers, no cross-platform test (Linux/macOS CI only), no coverage
-  gate.
+  tools/providers, no cross-platform test (CI runs on `ubuntu-latest` only; the
+  unit suite is also exercised on Python 3.11 and 3.12), no coverage gate.
 
 ## Task orchestration limitations (Phase 3 Increment 1)
 
@@ -338,10 +355,15 @@ later phase.
 
 ## Memory and session expiry limitations (Phase 3 Increment 2)
 
-- **Lexical retrieval only** — a record that shares no term with the prompt
-  is not retrieved for a model task; there is no semantic or cross-lingual
-  matching, and BM25 is computed in Python over the candidate set on every
-  search.
+- **Retrieval is lexical plus a local hash embedding** — by default
+  (`AGENT_CORE_EMBEDDING_PROVIDER=deterministic_hash`) model-task recall
+  combines BM25 with a deterministic local feature-hashing embedding (word
+  unigrams and character trigrams); it is not a neural model and does not
+  reliably match synonyms or cross-lingual terms. With
+  `AGENT_CORE_EMBEDDING_PROVIDER=none` retrieval is BM25-only, and a record
+  that shares no term with the prompt is not retrieved. BM25 is computed in
+  Python over the candidate set on every search, and embedding fallback to
+  lexical results is reported as `lexical_fallback`.
 - **Injected memory is data, not a guarantee** — the section is delimited,
   labelled and redacted, but a model can still be influenced by instructions
   hidden in record content. Grant `memory.remember` only to trusted agents.

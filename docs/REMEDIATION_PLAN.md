@@ -6,7 +6,8 @@ behind each decision is in [`TECHNICAL_RESEARCH.md`](TECHNICAL_RESEARCH.md).
 
 - **Branch:** `arena/262a7a0f-agent-core`
 - **Date:** 2026-12-15 (UTC)
-- **Baseline:** 1 672 passed, 19 skipped
+- **Baseline:** 1 672 passed, 19 skipped; after the remediation (including the
+  rate-limiter fix): 1 737 passed, 19 skipped
 
 ## 1. Work items
 
@@ -21,6 +22,7 @@ behind each decision is in [`TECHNICAL_RESEARCH.md`](TECHNICAL_RESEARCH.md).
 | B-7 | Streaming fallback half-wired / docs inconsistent | pre-output fallback for fallback-eligible errors; partial output never rerouted |
 | B-8 | Documentation drift | corrected atomicity, counts, operator routes, audit categories, stale stats, `.env.example`; new behaviours documented |
 | B-9 | Investigation documents missing | `REPOSITORY_INVESTIGATION.md`, `TECHNICAL_RESEARCH.md`, `REMEDIATION_PLAN.md` created and linked from `README.md` |
+| B-10 | Rate limiter reported `X-RateLimit-Reset: 61` on a fresh 60 s window on Python 3.12 | reset seconds computed as `window - elapsed` so a fresh window reports exactly `60`; deterministic regression tests with injected clocks |
 
 ## 2. Code changes
 
@@ -60,6 +62,12 @@ behind each decision is in [`TECHNICAL_RESEARCH.md`](TECHNICAL_RESEARCH.md).
   registered last to match the table order.
 - `agent_core/api/openapi.py` — `POST /v1/budget/reset` spec appended in
   registration order (72 routes total).
+- `agent_core/observability/ratelimit.py` — `reset_seconds` is computed as
+  `math.ceil(self._window - (now - started))` instead of
+  `math.ceil(started + self._window - now)`. On the first request of a window
+  `started == now`, and for some `time.monotonic()` values (for example
+  `1000.0869388326295`) the old expression rounds to `60.000000000000114`,
+  which `ceil` turned into `61` in `X-RateLimit-Reset` and `Retry-After`.
 
 ### Documentation
 
@@ -120,6 +128,10 @@ New regression tests:
   audit event, audit category, `budget: null` when unreachable.
 - `tests/unit/test_sessions.py` — actor recorded from method argument and from
   the API request.
+- `tests/unit/test_ratelimit.py::TestDecisions::test_reset_seconds_on_a_fresh_window_is_exactly_the_window`
+  and `test_reset_seconds_stays_correct_across_a_window_rollover` —
+  deterministic `_Clock` values that failed under the old arithmetic report
+  exactly 60 seconds on a fresh window.
 
 Updated pins (justified):
 
@@ -131,11 +143,15 @@ Updated pins (justified):
 
 ## 4. Verification
 
-Executed on the working tree after all changes (offline, Python 3.11.2):
+Executed on the working tree after all changes (offline, Python 3.11.2; the
+rate-limiter regression was additionally run on Python 3.12.16):
 
 - `.venv/bin/python -m pytest tests -o 'addopts=' -q -ra -p no:cacheprovider`
-  — **1 732 passed, 19 skipped** (baseline 1 672 passed, 19 skipped; the 19
+  — **1 737 passed, 19 skipped** (baseline 1 672 passed, 19 skipped; the 19
   skips are the opt-in live-provider tests).
+- `tests/unit` — **1 703 passed**; `tests/integration` — **34 passed, 19 skipped**.
+- The full suite was also run on a locally built Python 3.12.16 interpreter:
+  **1 737 passed, 19 skipped**.
 - `.venv/bin/ruff format --check agent_core tests` — 189 files already
   formatted.
 - `.venv/bin/ruff check agent_core tests` — all checks passed.

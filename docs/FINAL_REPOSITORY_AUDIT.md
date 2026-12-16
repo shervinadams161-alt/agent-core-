@@ -1,19 +1,19 @@
 # Final Repository Audit and Workflow Reliability Remediation
 
 - **Audit date:** 2026-12-15 (UTC)
-- **Working branch:** `arena/1171a23e-agent-core`
+- **Working branch:** `arena/1171a23e-agent-core` (merged through PR #3; the remediation now lives on `arena/262a7a0f-agent-core`, PR #6)
 - **Remediation starting snapshot:** PR #4 HEAD `48a0317aa6e6403b650342406d4cdca1a3adeb69`
-- **Working-tree state:** remediation changes are local and uncommitted.
+- **Working-tree state:** committed on `arena/262a7a0f-agent-core` (commit `a6c5d7e`, PR #6).
 - **Main reference recorded during the initial audit:** `52ba9cb7235b8141709085ca4f678b557674e4a7`
 - **Merge base recorded during the initial audit:** `12fce4c0f67e7023a2bb1f997132442291e96a37`
 
 ## Executive summary
 
-The reproduced workflow reliability defects have local fixes and regression coverage for stable timeout/replay identity, task-capacity-aware scheduling, active-step cancellation, reserved workflow metadata IDs, and atomic migration retry. The key timeout case now survives an application restart without repeating the controlled side effect. Active Python tool handlers remain cooperative: they are not forcibly terminated, and an explicit cancellation request does not guarantee that an already-running external effect will be rolled back.
+The reproduced workflow reliability defects have fixes and regression coverage for stable timeout/replay identity, task-capacity-aware scheduling, active-step cancellation, reserved workflow metadata IDs, and atomic migration retry. The key timeout case now survives an application restart without repeating the controlled side effect. Active Python tool handlers remain cooperative: they are not forcibly terminated, and an explicit cancellation request does not guarantee that an already-running external effect will be rolled back.
 
-The separate unknown-pricing cost-ceiling issue remains unresolved. The current local patch has not been pushed and has no new GitHub Actions result. No PR or branch was merged, closed, deleted, or switched during this remediation.
+The unknown-pricing cost-ceiling issue (W-6) is resolved by the remediation recorded in [`REMEDIATION_PLAN.md`](REMEDIATION_PLAN.md): the budget ceilings are configuration, unknown pricing has an explicit fail-closed switch, and the ledger is observable and clearable by an operator. The remediation is committed on `arena/262a7a0f-agent-core` (PR #6); `.github/workflows/ci.yml` runs format/lint, mypy, unit tests on Python 3.11 and 3.12, integration tests, the demo vertical slice and the dependency/secret checks on every push and pull request. No PR or branch was merged, closed, deleted, or switched during this remediation.
 
-No live provider calls or credentials were used. Tests use temporary SQLite databases and controlled local tools.
+No live provider calls or credentials were used. Tests use temporary SQLite databases and controlled local tools. The 19 skips are the opt-in live-provider tests and were not executed.
 
 ## Remediation findings
 
@@ -83,11 +83,13 @@ unknown_pricing`). A budget refusal now fails the model task with
 
 ## Verification
 
-Final local verification on the remediation working tree:
+Latest local verification of this snapshot (offline, Python 3.11.2, plus the unit
+suite repeated on Python 3.12.16):
 
-- Targeted reliability regressions: **6 passed**.
-- Focused workflow-recovery, API-cancellation, and documentation-link checks: **9 passed**.
-- Full offline test suite: **1,672 passed, 19 skipped**. Skips are optional live-provider/real-Gemini tests.
+- Full offline test suite: **1,737 passed, 19 skipped**. Skips are the opt-in
+  live-provider/real-Gemini tests and were not executed (no credentials are
+  present in this environment).
+- Unit suite alone: **1,703 passed**; integration suite: **34 passed, 19 skipped**.
 - `.venv/bin/ruff format --check agent_core tests`: passed (**189 files already formatted**).
 - `.venv/bin/ruff check agent_core tests`: passed.
 - `.venv/bin/mypy agent_core`: passed (**112 source files**).
@@ -95,12 +97,12 @@ Final local verification on the remediation working tree:
 
 Repository-wide checks also report pre-existing issues in two untouched script files (`scripts/benchmark_unified.py` and `scripts/run_pytest_compat.py`): `ruff format --check .` says they would be reformatted, and `ruff check .` reports 23 lint findings there. They were left unchanged to keep this remediation scoped. The source/test format and lint checks above pass.
 
-The earlier PR #4 snapshot had seven passing GitHub checks, but those checks predate this local remediation. No new CI run has been requested for the working-tree changes.
+GitHub Actions runs the same checks on the committed branch (unit tests on Python 3.11 and 3.12 in the `unit` matrix job). The remediation was originally verified against the 1,672-test baseline recorded at audit time; the current suite grew to 1,737 passed tests (including the regression tests added by the remediation).
 
 ## Remaining risks and follow-up
 
 1. **External side-effect durability:** provider-side idempotency is still needed to cover a crash between an external commit and local persistence of its result.
 2. **Cooperative cancellation/timeouts:** a running tool can outlive the workflow response; an explicit cancel does not guarantee rollback or termination. A permanently blocked handler may retain a worker slot until it exits or process recovery intervenes.
 3. **Unknown pricing:** the dollar ceiling is advisory for models without pricing metadata unless `AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING=true`; the token ceiling always applies.
-4. **Review/CI:** review the local patch and run CI against the exact remediation commit when authorized. The patch is currently uncommitted and no GitHub status applies to it.
+4. **Live providers:** the 19 opt-in live-provider tests remain skipped in this environment; provider HTTP is exercised with fake transports only.
 5. **PR/branch disposition:** left to the user. No PR or branch was merged, closed, deleted, renamed, or switched as part of this work.

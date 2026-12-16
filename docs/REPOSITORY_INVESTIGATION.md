@@ -8,7 +8,9 @@
 - **Baseline at investigation time:** 1 672 passed, 19 skipped; `ruff format
   --check` clean; `ruff check` clean for `agent_core` and `tests` (23
   pre-existing findings in two `scripts/` files); `mypy agent_core` clean
-  (112 source files).
+  (112 source files). After the remediation (commit `a6c5d7e`) plus the
+  rate-limiter regression fix the suite is 1 737 passed, 19 skipped (the 19
+  skips are the opt-in live-provider tests; none was executed).
 
 ## 1. Repository shape
 

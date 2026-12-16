@@ -265,3 +265,47 @@ correct verified drift, not to restate the code:
 - the three new documents follow the same rules: routes are written as
   `METHOD /v1/...` only when they exist in `ROUTES`, environment variables only
   when the runtime names them, relative links only to existing files.
+
+## R-9 — Rate-limit reset seconds on a fresh window (B-10)
+
+**Question.** CI's Python 3.12 `unit` job failed on
+`tests/unit/test_api_hardening.py::TestRateLimiting::test_headers_are_present_on_every_response`,
+which asserted `int(X-RateLimit-Reset) == 60` for a fresh one-minute window.
+Was the limiter wrong, or was the test timing-dependent?
+
+**Investigation.** `FixedWindowRateLimiter.check` computed
+`max(0, math.ceil(started + self._window - now))`. On the first request of a
+window `started == now`, so the expression is `(now + 60.0) - now` in IEEE-754
+double arithmetic. For some `time.monotonic()` values — for example
+`1000.0869388326295` — that evaluates to `60.000000000000114`, and `ceil`
+turns it into `61`. The affected values cluster just below powers of two
+(roughly a quarter of the timestamps in `[512, 1024)` and `[1024, 2048)`),
+which is where a GitHub runner's host uptime lands; smaller monotonic values
+such as the local sandbox's `~267 s` are unaffected, so the test passed
+locally and failed in CI. A `Retry-After: 61` (or `X-RateLimit-Reset: 61`) on a
+brand-new 60-second window is a real API defect, not only a flaky test.
+
+**Options considered.**
+
+1. *Relax or sleep the test.* Rejected: the contract is that a fresh window
+   reports exactly the window length; a `61` value would still be emitted.
+2. *Round with `round()` instead of `ceil`.* Rejected: `ceil` is the intended
+   ceiling-based contract (a caller waiting `reset_seconds` must be past the
+   window end); changing it to `round` would break the `159.2 → 1` countdown
+   case.
+3. *Compute the remainder as `window - elapsed`.* Chosen:
+   `elapsed = now - started; reset_seconds = max(0, math.ceil(self._window - elapsed))`.
+   When `started == now` the subtraction is exact (`60.0`); a positive elapsed
+   time can only round the difference down towards `60`, never above it, so the
+   ceiling contract is preserved.
+
+**Decision.** Keep the ceiling contract and the headers unchanged; change only
+the arithmetic. Add deterministic regression tests with `_Clock` values that
+failed under the old expression (`1000.0869388326295`,
+`1000.4679077429008`, `2000.7135759691644`) asserting `reset_seconds == 60`
+and `X-RateLimit-Reset == "60"`, plus a near-zero-elapsed case. The existing
+`test_headers_are_present_on_every_response` assertion is left intact.
+
+**Verification.** The new tests fail against the old expression (3 failures)
+and pass with the fix; the full suite passes on Python 3.11.2 and on a locally
+built Python 3.12.16 (`1 737 passed, 19 skipped`).
