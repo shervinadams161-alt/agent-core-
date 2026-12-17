@@ -178,12 +178,35 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
+_DELEGATED_STEP_KEYS = frozenset(
+    {
+        "step_id",
+        "required_capability",
+        "payload",
+        "required_tool",
+        "depends_on",
+        "idempotent",
+        "output_contract",
+        "deadline_seconds",
+        "required_role",
+    }
+)
+
+
 def _parse_delegated_step(raw: Any, index: int) -> Any:
     """Strictly validate one API step; the supervisor re-validates the graph."""
     from ..multi_agent import AgentRole, DelegatedStep, OutputContract
 
     if not isinstance(raw, dict):
         raise ValidationError(f"steps[{index}] must be an object")
+    # Unknown keys are rejected, never ignored: a silently dropped flag such as
+    # requires_approval would otherwise look enforced when it is not.
+    unknown = sorted(set(raw) - _DELEGATED_STEP_KEYS)
+    if unknown:
+        raise ValidationError(
+            f"steps[{index}] has unsupported fields: {unknown}",
+            details={"fields": unknown},
+        )
     step_id = raw.get("step_id", f"step_{index}")
     if not isinstance(step_id, str) or not step_id.strip():
         raise ValidationError(f"steps[{index}].step_id must be a non-empty string")
@@ -2018,6 +2041,7 @@ def build_router(container: Container) -> Router:
                 "cancelled_steps": list(rep.cancelled_steps),
                 "expired_steps": list(rep.expired_steps),
                 "side_effect_steps": list(rep.side_effect_steps),
+                "waiting_steps": list(rep.waiting_steps),
                 "duration_seconds": rep.duration_seconds,
                 "results": {
                     k: {

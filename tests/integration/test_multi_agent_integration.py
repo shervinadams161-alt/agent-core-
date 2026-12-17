@@ -223,3 +223,28 @@ def test_api_validation_and_authorization(container: Container) -> None:
         assert "sk-leak" not in json.dumps(body)
     finally:
         server.close()
+
+
+def test_api_rejects_unknown_step_fields_instead_of_ignoring_them(container: Container) -> None:
+    """A client's requires_approval flag must never be silently dropped."""
+    _register_echo_workers(container, "api-unknown")
+    server = create_server(container)
+    status, body = _call(
+        server,
+        "POST",
+        "/v1/supervisor/coordinate",
+        {
+            "steps": [
+                {
+                    "step_id": "a",
+                    "required_capability": "echo",
+                    "payload": {"message": "hi"},
+                    "requires_approval": True,
+                }
+            ]
+        },
+    )
+    assert status == 400
+    assert body["error"]["details"]["fields"] == [
+        "requires_approval"
+    ] or "requires_approval" in str(body)

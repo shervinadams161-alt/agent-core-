@@ -527,7 +527,7 @@ class TestPlanStoreAndMigration:
             conn.commit()
             conn.close()
             assert current_schema_version(db) == 7
-            assert apply_migrations(db) == 10
+            assert apply_migrations(db) == MIGRATIONS[-1].version
             tables = {
                 r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")
             }
@@ -545,7 +545,7 @@ class TestPlanStoreAndMigration:
                 r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")
             }
             assert "plan_steps" in tables
-            assert apply_migrations(db) == 10  # idempotent
+            assert apply_migrations(db) == MIGRATIONS[-1].version  # idempotent
         finally:
             db.close()
 

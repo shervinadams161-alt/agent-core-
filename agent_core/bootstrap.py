@@ -28,7 +28,7 @@ from .memory.embeddings import DeterministicHashEmbedding
 from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsolidator
 from .memory.service import MemoryService
 from .memory.store import MemoryStore
-from .multi_agent import AgentMessageBus, CapabilityRegistry, SupervisorAgent
+from .multi_agent import AgentMessageBus, CapabilityRegistry, MissionStore, SupervisorAgent
 from .observability.diagnostics import Diagnostics
 from .observability.evaluation import SystemEvaluator
 from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
@@ -518,7 +518,14 @@ def build_container(
     )
     capability_registry = CapabilityRegistry()
     agent_bus = AgentMessageBus(events=events)
-    supervisor = SupervisorAgent("supervisor", capability_registry, agent_bus, events=events)
+    supervisor = SupervisorAgent(
+        "supervisor",
+        capability_registry,
+        agent_bus,
+        events=events,
+        mission_store=MissionStore(db),
+        metrics=metrics,
+    )
     planning_limits = PlanningLimits(
         max_steps=20,
         max_decomposition_depth=settings.planning_max_decomposition_depth,

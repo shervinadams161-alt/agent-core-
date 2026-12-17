@@ -35,6 +35,7 @@ from typing import Any
 from ..errors import ConflictError, DelegationError, ValidationError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
+from ..observability.metrics import MetricsRegistry
 from .approval_gate import DelegationApprovalGate, GateDecision
 from .bus import AgentMessageBus
 from .contracts import (
@@ -264,6 +265,7 @@ class SupervisorAgent:
         limits: CoordinationLimits | None = None,
         history_limit: int = 100,
         mission_store: MissionStore | None = None,
+        metrics: MetricsRegistry | None = None,
     ) -> None:
         if not supervisor_id.strip():
             raise ValidationError("supervisor_id must be non-empty")
@@ -278,6 +280,7 @@ class SupervisorAgent:
         self._recent: deque[CoordinationReport] = deque(maxlen=max(1, history_limit))
         self._recent_lock = threading.Lock()
         self._missions = mission_store
+        self._metrics = metrics
 
     # ------------------------------------------------------------ validation
     def _validate_graph(self, steps: Sequence[DelegatedStep]) -> None:
@@ -561,6 +564,7 @@ class SupervisorAgent:
             if waiting
             else (MissionStatus.COMPLETED if report.succeeded else MissionStatus.FAILED)
         )
+        self._record_metrics(report, resumed=resume_mission_id is not None)
         with self._recent_lock:
             self._recent.append(report)
         return report
@@ -671,6 +675,33 @@ class SupervisorAgent:
             error=outcome.reason,
             side_effects=False,
         )
+
+    def _metric(self, name: str, amount: float = 1.0, **labels: str) -> None:
+        if self._metrics is not None:
+            self._metrics.increment(name, amount, **labels)
+
+    def _record_metrics(self, report: CoordinationReport, resumed: bool) -> None:
+        """Counters use bounded label values only (states and fixed error codes)."""
+        if self._metrics is None:
+            return
+        self._metric(
+            "multi_agent_coordinations_total", outcome="succeeded" if report.succeeded else "failed"
+        )
+        if resumed:
+            self._metric("multi_agent_resumes_total")
+        self._metrics.observe("multi_agent_coordination_seconds", report.duration_seconds)
+        for result in report.results.values():
+            state = result.state.value if result.state is not None else "none"
+            self._metric("multi_agent_delegations_total", state=state)
+            code = result.error_code
+            if code == "budget_exhausted":
+                self._metric("multi_agent_budget_exhausted_total")
+            elif code in ("approval_pending", "approval_denied", "approval_gate_missing"):
+                self._metric("multi_agent_approval_holds_total", reason=code)
+            elif code == "clarification_requested":
+                self._metric("multi_agent_clarifications_total")
+            elif code == "unknown_outcome":
+                self._metric("multi_agent_unknown_outcomes_total")
 
     def _promote(
         self,
@@ -949,6 +980,7 @@ class SupervisorAgent:
             if outcome.final is not None:
                 return outcome.final
             if st.handoff_to is not None:
+                self._metric("multi_agent_handoffs_total")
                 capability = st.handoff_to  # the next attempt goes to the requested capability
                 st.handoff_to = None
             last_code = outcome.code or last_code
