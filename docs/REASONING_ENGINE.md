@@ -28,8 +28,13 @@ Ambiguous goals should still use the existing clarification path.
 Model-generated plans go through the existing `ModelPlanner` and `ModelRouter`.
 Where the selected provider advertises structured-output support, requests
 include a JSON schema; the response parser accepts only one complete document.
-`PlanVerifier` remains a separate mandatory gate before persistence and
-execution. A concise rationale may be retained, but hidden chain-of-thought is
+`ModelBackedPlanningStrategy` can return up to three structured candidate plans;
+`PlanningEngine` independently checks dependency, prerequisite, resource,
+parallelism, and deadline constraints, then `DecisionEngine` selects only from
+valid candidates. Revision requests include bounded completed outputs, failures,
+evaluation gaps, and new evidence. Fallback proposals identify the reason in
+their strategy rationale rather than silently presenting themselves as model
+plans. A concise rationale may be retained, but hidden chain-of-thought is
 neither requested nor stored. Sequential and DAG completion both evaluate
 caller-supplied acceptance checks against persisted step outputs; task success
 alone is not sufficient evidence of goal success.
