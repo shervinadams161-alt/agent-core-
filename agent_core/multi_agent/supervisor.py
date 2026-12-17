@@ -29,22 +29,25 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..errors import ConflictError, DelegationError, ValidationError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
+from .approval_gate import DelegationApprovalGate, GateDecision
 from .bus import AgentMessageBus
 from .contracts import (
     DEFAULT_OUTPUT_CONTRACT,
     AgentMessage,
     AgentProfile,
+    ClarificationRequested,
     DelegatedStep,
     DelegationPolicy,
     DelegationRecord,
     DelegationResult,
     DelegationState,
+    HandoffRequested,
     MessageType,
     PreExecutionError,
     TerminalDelegationError,
@@ -151,6 +154,8 @@ class CoordinationReport:
     #: Steps where a worker may have produced an external effect that was not confirmed.
     side_effect_steps: tuple[str, ...] = ()
     duration_seconds: float = 0.0
+    #: Steps parked awaiting an approval decision; the mission stays resumable.
+    waiting_steps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +202,7 @@ class _Attempt:
 class _StepState:
     """Coordinator-visible state of one step, shared with its worker thread."""
 
-    __slots__ = ("abandoned", "agent_id", "attempted", "attempts", "started")
+    __slots__ = ("abandoned", "agent_id", "attempted", "attempts", "handoff_to", "started")
 
     def __init__(self) -> None:
         self.started = threading.Event()
@@ -205,6 +210,8 @@ class _StepState:
         self.agent_id: str | None = None
         self.attempted: list[str] = []
         self.attempts = 0
+        #: Capability requested by a worker's HandoffRequested, consumed by the next attempt.
+        self.handoff_to: str | None = None
 
 
 @dataclass(slots=True)
@@ -340,6 +347,8 @@ class SupervisorAgent:
         coordination_id: str | None = None,
         resume_mission_id: str | None = None,
         spend_budget: CoordinationBudget | None = None,
+        approval_gate: DelegationApprovalGate | None = None,
+        clarification_answers: Mapping[str, str] | None = None,
     ) -> CoordinationReport:
         """Run a validated step graph with bounded parallelism, deadlines, and safe recovery.
 
@@ -365,9 +374,16 @@ class SupervisorAgent:
         preloaded: dict[str, DelegationResult] = {}
         started: set[str] = set()
         usage = _BudgetUsage(spend_budget or CoordinationBudget())
+        answers: dict[str, str] = {}
+        for sid, text in dict(clarification_answers or {}).items():
+            if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+                raise ValidationError(f"clarification answer for {sid!r} must be 1-2000 characters")
+            if sid not in {s.step_id for s in step_list}:
+                raise ValidationError(f"clarification answer targets unknown step {sid!r}")
+            answers[sid] = text
         if self._missions is not None:
             if resume_mission_id is not None:
-                mission, preloaded, started, restored = self._load_mission(
+                mission, preloaded, started, restored, restored_answers = self._load_mission(
                     resume_mission_id, step_list
                 )
                 usage = _BudgetUsage(
@@ -375,6 +391,7 @@ class SupervisorAgent:
                     delegations=restored.get("delegations", 0),
                     attempts=restored.get("attempts", 0),
                 )
+                answers = {**restored_answers, **answers}
             else:
                 mission = self._create_mission(coord_id, trace_id or coord_id, step_list)
             for step in step_list:
@@ -424,7 +441,7 @@ class SupervisorAgent:
             mission_box[0] = store.commit_progress(
                 current.mission_id,
                 expected_version=current.version,
-                state=self._mission_state(step_list, results, started, usage.snapshot()),
+                state=self._mission_state(step_list, results, started, usage.snapshot(), answers),
                 status=status,
             )
 
@@ -439,6 +456,7 @@ class SupervisorAgent:
         )
         try:
             while True:
+                progressed = False
                 self._promote(pending, ready, results, ctx)
                 if set(results) != committed_keys:
                     persist()
@@ -447,6 +465,19 @@ class SupervisorAgent:
                     break
                 while ready and len(running) < self._max_workers:
                     step = ready.popleft()
+                    if step.step_id in answers:
+                        step = replace(
+                            step,
+                            payload={**dict(step.payload), "clarification": answers[step.step_id]},
+                        )
+                    if step.requires_approval:
+                        held = self._approval_hold(step, ctx, states[step.step_id], approval_gate)
+                        if held is not None:
+                            results[step.step_id] = held
+                            progressed = True
+                            persist()
+                            committed_keys = set(results)
+                            continue
                     step_limit = step.deadline_seconds or self.limits.max_deadline_seconds
                     step_deadline = time.monotonic() + min(step_limit, max(0.0, ctx.remaining()))
                     # Intent is durable before any worker can cause an external effect.
@@ -455,6 +486,8 @@ class SupervisorAgent:
                     fut = pool.submit(self._run_step, ctx, step, states[step.step_id], executor)
                     running[fut] = (step, step_deadline)
                 if not running:
+                    if progressed:
+                        continue  # parked steps may have unblocked dependents to mark
                     break
                 next_wake = min(min(d for _, d in running.values()), ctx.deadline)
                 timeout = max(0.0, next_wake - time.monotonic())
@@ -466,6 +499,8 @@ class SupervisorAgent:
                 for fut in done:
                     step, _ = running.pop(fut)
                     results[step.step_id] = self._collect(fut, step, states[step.step_id], ctx)
+                    if results[step.step_id].state == DelegationState.WAITING:
+                        started.discard(step.step_id)
                     persist()
                     committed_keys = set(results)
                 now = time.monotonic()
@@ -487,6 +522,7 @@ class SupervisorAgent:
             results[step.step_id] = self._unfinished(step, states[step.step_id], ctx)
 
         ordered = {s.step_id: results[s.step_id] for s in step_list}
+        waiting = tuple(sid for sid, r in ordered.items() if r.state == DelegationState.WAITING)
         failed = tuple(sid for sid, r in ordered.items() if not r.succeeded)
         report = CoordinationReport(
             supervisor_id=self.supervisor_id,
@@ -502,6 +538,7 @@ class SupervisorAgent:
             ),
             side_effect_steps=tuple(sid for sid, r in ordered.items() if r.side_effects_possible),
             duration_seconds=round(time.monotonic() - started_at, 6),
+            waiting_steps=waiting,
         )
         self._emit(
             EventType.COORDINATION_COMPLETED,
@@ -518,7 +555,12 @@ class SupervisorAgent:
                 "duration_seconds": report.duration_seconds,
             },
         )
-        persist(status=MissionStatus.COMPLETED if report.succeeded else MissionStatus.FAILED)
+        # A parked mission stays ACTIVE so that resuming it later can proceed.
+        persist(
+            status=None
+            if waiting
+            else (MissionStatus.COMPLETED if report.succeeded else MissionStatus.FAILED)
+        )
         with self._recent_lock:
             self._recent.append(report)
         return report
@@ -530,12 +572,14 @@ class SupervisorAgent:
         results: Mapping[str, DelegationResult],
         started: set[str],
         usage: Mapping[str, int] | None = None,
+        answers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         return {
             "step_ids": [s.step_id for s in step_list],
             "results": {sid: result_to_dict(r) for sid, r in results.items()},
             "started": sorted(started),
             "usage": dict(usage or {"delegations": 0, "attempts": 0}),
+            "answers": dict(answers or {}),
         }
 
     def _create_mission(
@@ -556,7 +600,7 @@ class SupervisorAgent:
 
     def _load_mission(
         self, mission_id: str, step_list: Sequence[DelegatedStep]
-    ) -> tuple[Mission, dict[str, DelegationResult], set[str], dict[str, int]]:
+    ) -> tuple[Mission, dict[str, DelegationResult], set[str], dict[str, int], dict[str, str]]:
         store = self._missions
         assert store is not None
         mission = store.get(mission_id)
@@ -572,16 +616,61 @@ class SupervisorAgent:
             )
         checkpoint = store.latest_checkpoint(mission_id)  # verifies the checksum
         state = checkpoint.payload["state"] if checkpoint is not None else mission.state
+        # WAITING results are not final: the gate is re-checked on resume.
         preloaded = {
-            sid: result_from_dict(data) for sid, data in dict(state.get("results", {})).items()
+            sid: result_from_dict(data)
+            for sid, data in dict(state.get("results", {})).items()
+            if data.get("state") != DelegationState.WAITING.value
         }
         usage = {str(k): int(v) for k, v in dict(state.get("usage", {})).items()}
-        return mission, preloaded, set(state.get("started", [])), usage
+        answers = {str(k): str(v) for k, v in dict(state.get("answers", {})).items()}
+        return mission, preloaded, set(state.get("started", [])), usage, answers
 
     def recent_reports(self) -> tuple[CoordinationReport, ...]:
         """Bounded, in-process history of finished coordination runs (ids and outcomes)."""
         with self._recent_lock:
             return tuple(self._recent)
+
+    def _approval_hold(
+        self,
+        step: DelegatedStep,
+        ctx: _RunContext,
+        st: _StepState,
+        gate: DelegationApprovalGate | None,
+    ) -> DelegationResult | None:
+        """Return a held result if the step may not be dispatched now, else None."""
+        if gate is None:
+            return self._result(
+                step,
+                st,
+                ctx,
+                state=DelegationState.FAILED,
+                code="approval_gate_missing",
+                error="step requires approval but no approval gate is configured",
+                side_effects=False,
+            )
+        outcome = gate.check(step, mission_id=ctx.coordination_id)
+        if outcome.decision is GateDecision.ALLOW:
+            return None
+        if outcome.decision is GateDecision.PENDING:
+            return self._result(
+                step,
+                st,
+                ctx,
+                state=DelegationState.WAITING,
+                code="approval_pending",
+                error=outcome.reason,
+                side_effects=False,
+            )
+        return self._result(
+            step,
+            st,
+            ctx,
+            state=DelegationState.FAILED,
+            code="approval_denied",
+            error=outcome.reason,
+            side_effects=False,
+        )
 
     def _promote(
         self,
@@ -599,7 +688,21 @@ class SupervisorAgent:
                 pending.remove(step)
                 changed = True
                 failed_deps = [d for d in step.depends_on if not results[d].succeeded]
-                if failed_deps:
+                waiting_deps = [
+                    d for d in failed_deps if results[d].state == DelegationState.WAITING
+                ]
+                if waiting_deps:
+                    results[step.step_id] = DelegationResult(
+                        step_id=step.step_id,
+                        agent_id="none",
+                        succeeded=False,
+                        error=f"waiting on approval for: {waiting_deps}",
+                        error_code="dependency_waiting",
+                        state=DelegationState.WAITING,
+                        attempts=0,
+                        coordination_id=ctx.coordination_id,
+                    )
+                elif failed_deps:
                     results[step.step_id] = DelegationResult(
                         step_id=step.step_id,
                         agent_id="none",
@@ -761,6 +864,7 @@ class SupervisorAgent:
         excluded: set[str] = set()
         last_code = "no_candidate"
         last_error = f"No healthy agent found for capability {step.required_capability!r}"
+        capability = step.required_capability
         while st.attempts < self.limits.max_attempts_per_step:
             if ctx.cancelled():
                 return self._result(
@@ -783,19 +887,23 @@ class SupervisorAgent:
                     side_effects=False,
                 )
             candidates = self.registry.select(
-                capability=step.required_capability,
+                capability=capability,
                 tool=step.required_tool,
                 role=step.required_role,
                 exclude=sorted(excluded),
             )
             if not candidates:
+                code, message = last_code, last_error
+                if capability != step.required_capability:
+                    code = "no_candidate"
+                    message = f"No healthy agent found for handoff capability {capability!r}"
                 return self._result(
                     step,
                     st,
                     ctx,
                     state=DelegationState.FAILED,
-                    code=last_code,
-                    error=last_error,
+                    code=code,
+                    error=message,
                     side_effects=st.started.is_set(),
                 )
             agent_id = self.registry.reserve_any(
@@ -840,6 +948,9 @@ class SupervisorAgent:
             outcome = self._attempt(ctx, step, st, agent_id, excluded, executor)
             if outcome.final is not None:
                 return outcome.final
+            if st.handoff_to is not None:
+                capability = st.handoff_to  # the next attempt goes to the requested capability
+                st.handoff_to = None
             last_code = outcome.code or last_code
             last_error = outcome.error or last_error
         return self._result(
@@ -915,6 +1026,29 @@ class SupervisorAgent:
                 excluded.add(agent_id)
                 st.started.clear()
                 return _Attempt(code="worker_unavailable", error=str(exc))
+            except ClarificationRequested as exc:
+                # Parked before any side effect: no failover, answer comes on resume.
+                record.side_effects_possible = False
+                self._transition(record, DelegationState.WAITING, ctx, code="clarification")
+                st.started.clear()
+                return _Attempt(
+                    final=self._result(
+                        step,
+                        st,
+                        ctx,
+                        state=DelegationState.WAITING,
+                        code="clarification_requested",
+                        error=exc.question,
+                        side_effects=False,
+                    )
+                )
+            except HandoffRequested as exc:
+                record.side_effects_possible = False
+                self._transition(record, DelegationState.FAILED, ctx, code="handoff")
+                excluded.add(agent_id)
+                st.started.clear()
+                st.handoff_to = exc.capability
+                return _Attempt(code="handoff", error=exc.reason or f"handoff to {exc.capability}")
             except TerminalDelegationError as exc:
                 return self._terminal(record, step, st, ctx, agent_id, "worker_terminal", str(exc))
             except Exception as exc:

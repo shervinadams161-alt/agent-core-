@@ -361,6 +361,9 @@ class DelegatedStep:
     deadline_seconds: float | None = None
     #: Optional role filter; capability and tool grants are always enforced too.
     required_role: AgentRole | None = None
+    #: When True the supervisor dispatches this step only after an approval is granted.
+    #: Without an approval gate configured, the step is refused (fail closed).
+    requires_approval: bool = False
 
 
 class PreExecutionError(DelegationError):
@@ -368,6 +371,38 @@ class PreExecutionError(DelegationError):
 
     Failover after this error is safe because no external effect can have occurred.
     """
+
+
+class ClarificationRequested(Exception):
+    """Raised by a worker that needs an answer before it can continue.
+
+    Contract: raise only BEFORE any external side effect. The step parks as
+    WAITING; a later resume supplies the answer in the step payload under
+    ``clarification``. This is deliberately not a PreExecutionError subclass, so
+    failover never picks it up.
+    """
+
+    def __init__(self, question: str) -> None:
+        if not question or not question.strip() or len(question) > 1000:
+            raise ValueError("clarification question must be 1-1000 characters")
+        super().__init__(question)
+        self.question = question
+
+
+class HandoffRequested(Exception):
+    """Raised by a worker that cannot do the step and needs another capability.
+
+    Contract: raise only BEFORE any external side effect. The supervisor retries
+    the step with ``capability`` as the requirement, on a different agent, and the
+    retry counts against the attempt budget.
+    """
+
+    def __init__(self, capability: str, reason: str = "") -> None:
+        if not capability or not capability.strip():
+            raise ValueError("handoff capability must be non-empty")
+        super().__init__(capability)
+        self.capability = capability
+        self.reason = reason[:200]
 
 
 class TerminalDelegationError(DelegationError):
