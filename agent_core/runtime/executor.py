@@ -83,6 +83,7 @@ from ..tasks.plan import (
     resolve_arguments,
 )
 from ..tasks.service import TaskService
+from ..tasks.step_gates import evaluate_expectations
 from ..tasks.steps import StepService
 from ..tools.base import ToolContext, ToolResult
 from ..tools.intelligence import SqliteToolIdempotencyStore, ToolHealthMonitor, ToolIdempotencyStore
@@ -333,6 +334,7 @@ class SequentialRuntime(RuntimeSupport):
         if self._steps is None:  # pragma: no cover - always wired by the constructor
             raise NotFoundError("step service is not configured")
         self._steps.ensure_for_task(task, plan, trace_id=trace_id)
+        gates = {index: step.expect for index, step in enumerate(plan) if step.expect}
         deadline = self._deadline_for(task)
 
         executed: list[dict[str, Any]] = []
@@ -349,7 +351,9 @@ class SequentialRuntime(RuntimeSupport):
             if step is None:
                 break
             try:
-                outcome = self._run_step(task, step, executed, trace, deadline)
+                outcome = self._run_step(
+                    task, step, executed, trace, deadline, gates.get(step.position, ())
+                )
             except _StepChanged:
                 continue
             if outcome is not None:
@@ -411,6 +415,7 @@ class SequentialRuntime(RuntimeSupport):
         executed: list[dict[str, Any]],
         trace: TraceContext,
         deadline: datetime | None,
+        expect: tuple[dict[str, Any], ...] = (),
     ) -> ExecutionReport | None:
         """Run one step.  Returns a report when execution must stop, else ``None``."""
         trace_id = trace.trace_id
@@ -697,6 +702,36 @@ class SequentialRuntime(RuntimeSupport):
                 if isinstance(error.get("details"), dict)
                 else None,
             )
+
+        if expect:
+            # Programmatic gate: the step's output must satisfy the declared
+            # expectations before the checkpoint is written.  A violated gate
+            # is a deterministic failure (never retried automatically).
+            violation = evaluate_expectations(expect, result.output)
+            if violation is not None:
+                gate_error = violation.to_error()
+                try:
+                    steps.fail(
+                        running,
+                        error=gate_error,
+                        execution_id=execution.id,
+                        approval_id=approval_id,
+                        trace_id=trace_id,
+                    )
+                except ConflictError as exc:
+                    raise _StepChanged from exc
+                self._tasks.mark_tool_call(task.id, 1)
+                if approval_id is not None:
+                    self._approvals.consume(approval_id)
+                return self._finish_failure(
+                    task,
+                    executed,
+                    code=gate_error["code"],
+                    message=gate_error["message"],
+                    reason=f"step {index}: output failed its expectation gate",
+                    trace_id=trace_id,
+                    error_details=gate_error["details"],
+                )
 
         try:
             steps.succeed(

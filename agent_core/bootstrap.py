@@ -42,6 +42,7 @@ from .persistence.database import SqliteDatabase
 from .persistence.memory_store import SqliteMemoryStore
 from .persistence.migrations import apply_migrations
 from .persistence.repositories import SqliteUnitOfWork
+from .planning import PlanExecutor, PlanningService, PlanVerifier, SqlitePlanStore
 from .providers.anthropic import DEFAULT_ANTHROPIC_MODELS, AnthropicProvider
 from .providers.base import ModelCapabilities, ModelProvider, ModelSpec
 from .providers.config import (
@@ -129,6 +130,9 @@ class Container:
     supervisor: SupervisorAgent | None = None
     workflow_store: SqliteWorkflowStore | None = None
     workflow_engine: WorkflowEngine | None = None
+    plan_store: SqlitePlanStore | None = None
+    plan_executor: PlanExecutor | None = None
+    planning: PlanningService | None = None
     circuit_breaker: CircuitBreaker | None = None
     budget_ledger: BudgetLedger | None = None
     provider_performance: ProviderPerformanceTracker | None = None
@@ -413,6 +417,7 @@ def build_container(
     tool_idempotency = SqliteToolIdempotencyStore(db)
     tool_health = ToolHealthMonitor()
     workflow_store = SqliteWorkflowStore(db)
+    plan_store = SqlitePlanStore(db)
     emb_provider = (
         DeterministicHashEmbedding()
         if settings.embedding_provider == "deterministic_hash"
@@ -504,6 +509,30 @@ def build_container(
         # running task is not necessarily an orphan.
         recover_on_start=False,
     )
+    plan_executor = PlanExecutor(
+        store=plan_store,
+        tasks=tasks,
+        runtime=runtime,
+        agents=agents,
+        sessions=sessions,
+        approvals=approvals,
+        events=events,
+        verifier=PlanVerifier.from_registry(tool_registry),
+        clock=clock,
+        logger=log,
+    )
+    planning = PlanningService(
+        store=plan_store,
+        registry=tool_registry,
+        events=events,
+        router=model_router,
+        agents=agents,
+        executor=plan_executor,
+        clock=clock,
+        logger=log,
+        model_max_output_tokens=min(2048, max(1024, settings.model_max_output_tokens)),
+        model_timeout_seconds=settings.model_timeout_seconds,
+    )
     goal_manager = GoalManager()
     planning_engine = PlanningEngine(ReasoningConfig())
     plan_orchestrator = ThreadPoolPlanOrchestrator()
@@ -575,6 +604,9 @@ def build_container(
         supervisor=SupervisorAgent("supervisor", capability_registry, agent_bus, events=events),
         workflow_store=workflow_store,
         workflow_engine=WorkflowEngine(store=workflow_store, idempotency_store=tool_idempotency),
+        plan_store=plan_store,
+        plan_executor=plan_executor,
+        planning=planning,
         circuit_breaker=circuit_breaker,
         budget_ledger=budget_ledger,
         provider_performance=provider_performance,

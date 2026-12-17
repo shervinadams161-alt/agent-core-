@@ -423,6 +423,37 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX idx_provider_budget_state ON provider_budget_ledger(state)",
         ),
     ),
+    Migration(
+        version=8,
+        name="multi_step_plans",
+        sql=(
+            """
+            CREATE TABLE plans (
+                id TEXT PRIMARY KEY,
+                goal TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 1),
+                strategy TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                verification_json TEXT NOT NULL,
+                history_json TEXT NOT NULL,
+                owner_agent_id TEXT,
+                agent_id TEXT,
+                session_id TEXT,
+                task_id TEXT,
+                pending_approval_id TEXT,
+                error TEXT,
+                result TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX idx_plans_status ON plans(status)",
+            "CREATE INDEX idx_plans_owner ON plans(owner_agent_id)",
+            "CREATE INDEX idx_plans_agent ON plans(agent_id)",
+            "CREATE INDEX idx_plans_task ON plans(task_id)",
+        ),
+    ),
 )
 
 

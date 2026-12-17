@@ -300,6 +300,45 @@ class PlanningError(AgentCoreError):
     http_status = 422
 
 
+class PlanInvalidError(AgentCoreError):
+    """A proposed multi-step plan failed deterministic verification.
+
+    ``details`` carries every verification issue (``issues``), how many
+    generation attempts were made (``attempts``) and the per-attempt
+    ``transcript``; ``provider`` / ``model`` name the model that produced the
+    last candidate, when one was used.  The plan engine never executes or
+    persists an unverified plan: this error is the typed outcome of a
+    candidate that could not be repaired within its budget.
+    """
+
+    code = "plan_invalid"
+    http_status = 422
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        issues: tuple[Any, ...] = (),
+        attempts: int = 1,
+        transcript: tuple[dict[str, Any], ...] = (),
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> None:
+        serialized = [
+            issue.to_dict() if hasattr(issue, "to_dict") else dict(issue) for issue in issues
+        ]
+        details: dict[str, Any] = {
+            "issues": serialized,
+            "attempts": attempts,
+            "transcript": [dict(entry) for entry in transcript],
+        }
+        if provider is not None:
+            details["provider"] = provider
+        if model is not None:
+            details["model"] = model
+        super().__init__(message, details=details)
+
+
 class DelegationError(AgentCoreError):
     """Multi-agent delegation or coordination policy rejected the action."""
 

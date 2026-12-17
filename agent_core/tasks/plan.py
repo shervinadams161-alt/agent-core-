@@ -27,6 +27,21 @@ the plan is acyclic by construction and plan order is a valid execution order.
 Unknown top-level keys are rejected, the steps list is bounded, and every
 step requires a non-empty tool name with an object of arguments.  The plan is
 validated at task creation so a malformed task is never persisted.
+
+Programmatic gates (``expect``)
+-------------------------------
+A step may declare ``expect``: one condition object or a list of conditions
+evaluated deterministically against the step's own output **after** the tool
+succeeded and **before** the step is checkpointed as ``succeeded``::
+
+    {"id": "calc", "tool": "math.evaluate", "arguments": {"expression": "6*7"},
+     "expect": {"path": "result", "equals": 42}}
+
+Operators: ``equals``, ``exists``, ``contains``, ``in`` and the numeric bounds
+``gte`` / ``lte`` / ``gt`` / ``lt`` (see :mod:`agent_core.tasks.step_gates`).
+A violated gate fails the step and the task with
+``error.code = "expectation_failed"`` — a deterministic failure that is never
+retried automatically.
 """
 
 from __future__ import annotations
@@ -38,6 +53,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import AgentCoreError, ValidationError
+from .step_gates import parse_expectations
 
 MAX_STEPS = 20
 MAX_TITLE_LENGTH = 200
@@ -54,6 +70,7 @@ class StepPlan:
     arguments: dict[str, Any] = field(default_factory=dict)
     id: str | None = None
     depends_on: tuple[str, ...] = ()
+    expect: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"tool": self.tool, "arguments": self.arguments}
@@ -61,6 +78,8 @@ class StepPlan:
             payload["id"] = self.id
         if self.depends_on:
             payload["depends_on"] = list(self.depends_on)
+        if self.expect:
+            payload["expect"] = [dict(condition) for condition in self.expect]
         return payload
 
 
@@ -115,6 +134,11 @@ def _validate_reference_shapes(value: Any, *, path: str) -> None:
     elif isinstance(value, list):
         for index, item in enumerate(value):
             _validate_reference_shapes(item, path=f"{path}[{index}]")
+
+
+def validate_reference_shapes(value: Any, *, path: str) -> None:
+    """Public alias used by the planning engine's step parser."""
+    _validate_reference_shapes(value, path=path)
 
 
 def resolve_arguments(
@@ -188,7 +212,7 @@ def _parse_step(raw: Any, *, index: int, seen_ids: set[str]) -> StepPlan:
         raise ValidationError(
             f"steps[{index}] must be an object", details={"path": f"$.steps[{index}]"}
         )
-    allowed_keys = {"tool", "arguments", "id", "depends_on"}
+    allowed_keys = {"tool", "arguments", "id", "depends_on", "expect"}
     unknown = set(raw) - allowed_keys
     if unknown:
         raise ValidationError(
@@ -261,11 +285,13 @@ def _parse_step(raw: Any, *, index: int, seen_ids: set[str]) -> StepPlan:
         )
     if step_id is not None:
         seen_ids.add(step_id)
+    expect = parse_expectations(raw.get("expect"))
     return StepPlan(
         tool=tool,
         arguments=dict(arguments),
         id=step_id,
         depends_on=tuple(raw_depends),
+        expect=expect,
     )
 
 
@@ -419,5 +445,6 @@ __all__ = [
     "parse_model_task_input",
     "parse_task_input",
     "resolve_arguments",
+    "validate_reference_shapes",
     "validate_task_input",
 ]
