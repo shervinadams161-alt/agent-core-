@@ -554,6 +554,14 @@ MIGRATIONS: tuple[Migration, ...] = (
                 PRIMARY KEY (namespace, memory_id)
             )
             """,
+            # Namespace membership: only listed agents may publish to a namespace.
+            """
+            CREATE TABLE IF NOT EXISTS shared_memory_members (
+                namespace TEXT NOT NULL REFERENCES shared_memory_namespaces(namespace),
+                agent_id TEXT NOT NULL,
+                PRIMARY KEY (namespace, agent_id)
+            )
+            """,
             # Content-addressed artifacts: metadata only; bytes live in the
             # artifact store backend keyed by sha256.
             """
