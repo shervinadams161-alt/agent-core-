@@ -76,6 +76,52 @@ _PROBE_RECIPIENT = "__delegation_probe__"
 
 
 @dataclass(frozen=True, slots=True)
+class CoordinationBudget:
+    """Supervisor-level spend limits for one mission, counted in dispatches.
+
+    ``max_delegations`` counts steps dispatched to a worker for the first time;
+    ``max_attempts`` counts every worker attempt, including failover. Tokens and
+    cost are not budgeted here: worker executors return text and do not report
+    usage, so there is nothing trustworthy to meter.
+    """
+
+    max_delegations: int = 64
+    max_attempts: int = 128
+
+    def __post_init__(self) -> None:
+        if self.max_delegations < 1:
+            raise ValidationError("max_delegations must be >= 1")
+        if self.max_attempts < 1:
+            raise ValidationError("max_attempts must be >= 1")
+
+
+class _BudgetUsage:
+    """Thread-safe counters shared by the supervisor loop and worker threads."""
+
+    def __init__(self, budget: CoordinationBudget, delegations: int = 0, attempts: int = 0):
+        self._budget = budget
+        self._lock = threading.Lock()
+        self.delegations = delegations
+        self.attempts = attempts
+
+    def spend(self, *, first_attempt: bool) -> str | None:
+        """Reserve one attempt. Returns the exhausted dimension, or None if allowed."""
+        with self._lock:
+            if first_attempt and self.delegations >= self._budget.max_delegations:
+                return "max_delegations"
+            if self.attempts >= self._budget.max_attempts:
+                return "max_attempts"
+            if first_attempt:
+                self.delegations += 1
+            self.attempts += 1
+            return None
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {"delegations": self.delegations, "attempts": self.attempts}
+
+
+@dataclass(frozen=True, slots=True)
 class CoordinationLimits:
     """Operational bounds for one coordination run."""
 
@@ -168,6 +214,7 @@ class _RunContext:
     depth: int
     deadline: float
     cancel_event: threading.Event | None
+    usage: _BudgetUsage | None = None
 
     def cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
@@ -292,6 +339,7 @@ class SupervisorAgent:
         trace_id: str | None = None,
         coordination_id: str | None = None,
         resume_mission_id: str | None = None,
+        spend_budget: CoordinationBudget | None = None,
     ) -> CoordinationReport:
         """Run a validated step graph with bounded parallelism, deadlines, and safe recovery.
 
@@ -316,9 +364,17 @@ class SupervisorAgent:
         mission: Mission | None = None
         preloaded: dict[str, DelegationResult] = {}
         started: set[str] = set()
+        usage = _BudgetUsage(spend_budget or CoordinationBudget())
         if self._missions is not None:
             if resume_mission_id is not None:
-                mission, preloaded, started = self._load_mission(resume_mission_id, step_list)
+                mission, preloaded, started, restored = self._load_mission(
+                    resume_mission_id, step_list
+                )
+                usage = _BudgetUsage(
+                    spend_budget or CoordinationBudget(),
+                    delegations=restored.get("delegations", 0),
+                    attempts=restored.get("attempts", 0),
+                )
             else:
                 mission = self._create_mission(coord_id, trace_id or coord_id, step_list)
             for step in step_list:
@@ -335,6 +391,7 @@ class SupervisorAgent:
             depth=depth,
             deadline=time.monotonic() + budget,
             cancel_event=cancel_event,
+            usage=usage,
         )
         started_at = time.monotonic()
         team = self.plan_team(step_list)
@@ -367,7 +424,7 @@ class SupervisorAgent:
             mission_box[0] = store.commit_progress(
                 current.mission_id,
                 expected_version=current.version,
-                state=self._mission_state(step_list, results, started),
+                state=self._mission_state(step_list, results, started, usage.snapshot()),
                 status=status,
             )
 
@@ -472,11 +529,13 @@ class SupervisorAgent:
         step_list: Sequence[DelegatedStep],
         results: Mapping[str, DelegationResult],
         started: set[str],
+        usage: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
         return {
             "step_ids": [s.step_id for s in step_list],
             "results": {sid: result_to_dict(r) for sid, r in results.items()},
             "started": sorted(started),
+            "usage": dict(usage or {"delegations": 0, "attempts": 0}),
         }
 
     def _create_mission(
@@ -497,7 +556,7 @@ class SupervisorAgent:
 
     def _load_mission(
         self, mission_id: str, step_list: Sequence[DelegatedStep]
-    ) -> tuple[Mission, dict[str, DelegationResult], set[str]]:
+    ) -> tuple[Mission, dict[str, DelegationResult], set[str], dict[str, int]]:
         store = self._missions
         assert store is not None
         mission = store.get(mission_id)
@@ -516,7 +575,8 @@ class SupervisorAgent:
         preloaded = {
             sid: result_from_dict(data) for sid, data in dict(state.get("results", {})).items()
         }
-        return mission, preloaded, set(state.get("started", []))
+        usage = {str(k): int(v) for k, v in dict(state.get("usage", {})).items()}
+        return mission, preloaded, set(state.get("started", [])), usage
 
     def recent_reports(self) -> tuple[CoordinationReport, ...]:
         """Bounded, in-process history of finished coordination runs (ids and outcomes)."""
@@ -761,6 +821,19 @@ class SupervisorAgent:
                     error="no worker capacity became available",
                     side_effects=False,
                 )
+            if ctx.usage is not None:
+                exhausted = ctx.usage.spend(first_attempt=st.attempts == 0)
+                if exhausted is not None:
+                    self.registry.release(agent_id)
+                    return self._result(
+                        step,
+                        st,
+                        ctx,
+                        state=DelegationState.FAILED,
+                        code="budget_exhausted",
+                        error=f"coordination budget exhausted: {exhausted}",
+                        side_effects=st.started.is_set(),
+                    )
             st.attempts += 1
             st.agent_id = agent_id
             st.attempted.append(agent_id)

@@ -569,20 +569,6 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
             "CREATE INDEX IF NOT EXISTS ix_coordination_artifacts_mission "
             "ON coordination_artifacts(mission_id)",
-            # Budget reservations for supervisor-level delegation budgets, kept
-            # separate from provider_budget_ledger (which is per provider call).
-            """
-            CREATE TABLE IF NOT EXISTS coordination_budget_reservations (
-                reservation_id TEXT PRIMARY KEY,
-                mission_id TEXT NOT NULL,
-                dimension TEXT NOT NULL,
-                amount REAL NOT NULL CHECK (amount >= 0),
-                state TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """,
-            "CREATE INDEX IF NOT EXISTS ix_coordination_budget_mission "
-            "ON coordination_budget_reservations(mission_id)",
         ),
     ),
 )
