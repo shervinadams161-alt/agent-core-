@@ -456,7 +456,135 @@ class DelegationResult:
     #: Agents that were attempted, in order.
     attempted_agents: tuple[str, ...] = ()
     duration_seconds: float = 0.0
+    #: Structured conclusion when the worker returned one (``None`` for plain text).
+    report: SpecialistReport | None = None
 
 
 def replace_result(result: DelegationResult, **changes: Any) -> DelegationResult:
     return replace(result, **changes)
+
+
+# ------------------------------------------------------------ structured reports
+
+MAX_RATIONALE_CHARS = 500
+MAX_CONCLUSION_CHARS = 200
+MAX_EVIDENCE_ITEMS = 50
+MAX_SOURCES_PER_ITEM = 20
+
+
+class EvidenceKind(StrEnum):
+    """What kind of statement an evidence item is. Only FACT and INFERENCE can be
+    compared as evidence; ASSUMPTION and OPINION are reported separately."""
+
+    FACT = "fact"
+    INFERENCE = "inference"
+    ASSUMPTION = "assumption"
+    OPINION = "opinion"
+
+
+class Stance(StrEnum):
+    AGREE = "agree"
+    #: Specialist declines to give a conclusion (outside its expertise, no opinion).
+    ABSTAIN = "abstain"
+    #: Specialist cannot conclude from the evidence it has.
+    INSUFFICIENT = "insufficient"
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceItem:
+    """One statement a specialist relies on, with the sources that support it."""
+
+    claim_key: str
+    value: str
+    kind: EvidenceKind
+    #: Source references (URL, document id, tool call id). Empty means unsupported.
+    sources: tuple[str, ...] = ()
+    #: Specialist's own confidence in [0, 1].
+    confidence: float = 1.0
+    #: Age in days of the newest source; ``None`` when unknown.
+    age_days: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.claim_key.strip() or not self.value.strip():
+            raise ValidationError("evidence claim_key and value must be non-empty")
+        if len(self.claim_key) > 120 or len(self.value) > 500:
+            raise ValidationError("evidence claim_key or value is too long")
+        if not isinstance(self.kind, EvidenceKind):
+            object.__setattr__(self, "kind", EvidenceKind(self.kind))
+        if not (0.0 <= float(self.confidence) <= 1.0):
+            raise ValidationError("evidence confidence must be within [0, 1]")
+        if self.age_days is not None and (not float(self.age_days) >= 0.0):
+            raise ValidationError("evidence age_days must be >= 0 or None")
+        sources = tuple(dict.fromkeys(s.strip() for s in self.sources if s and s.strip()))
+        if len(sources) > MAX_SOURCES_PER_ITEM:
+            raise ValidationError("too many sources on one evidence item")
+        object.__setattr__(self, "sources", sources)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "claim_key": self.claim_key,
+            "value": self.value,
+            "kind": self.kind.value,
+            "sources": list(self.sources),
+            "confidence": self.confidence,
+            "age_days": self.age_days,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EvidenceItem:
+        return cls(
+            claim_key=str(data["claim_key"]),
+            value=str(data["value"]),
+            kind=EvidenceKind(str(data["kind"])),
+            sources=tuple(str(s) for s in data.get("sources", ())),
+            confidence=float(data.get("confidence", 1.0)),
+            age_days=None if data.get("age_days") is None else float(data["age_days"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SpecialistReport:
+    """A specialist's structured conclusion. Workers may return this instead of text."""
+
+    stance: Stance = Stance.AGREE
+    #: The option the specialist votes for. Required when stance is AGREE.
+    conclusion: str | None = None
+    evidence: tuple[EvidenceItem, ...] = ()
+    rationale: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.stance, Stance):
+            object.__setattr__(self, "stance", Stance(self.stance))
+        conclusion = self.conclusion.strip() if self.conclusion else None
+        if self.stance is Stance.AGREE and not conclusion:
+            raise ValidationError("an agreeing report needs a conclusion")
+        if self.stance is not Stance.AGREE:
+            conclusion = None  # abstention carries no vote
+        if conclusion is not None and len(conclusion) > MAX_CONCLUSION_CHARS:
+            raise ValidationError("conclusion is too long")
+        if len(self.evidence) > MAX_EVIDENCE_ITEMS:
+            raise ValidationError("too many evidence items in one report")
+        if len(self.rationale) > MAX_RATIONALE_CHARS:
+            raise ValidationError("rationale is too long")
+        object.__setattr__(self, "conclusion", conclusion)
+        object.__setattr__(self, "evidence", tuple(self.evidence))
+
+    def source_set(self) -> frozenset[str]:
+        return frozenset(s for item in self.evidence for s in item.sources)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stance": self.stance.value,
+            "conclusion": self.conclusion,
+            "evidence": [item.to_dict() for item in self.evidence],
+            "rationale": self.rationale,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SpecialistReport:
+        return cls(
+            stance=Stance(str(data.get("stance", "agree"))),
+            conclusion=data.get("conclusion"),
+            evidence=tuple(EvidenceItem.from_dict(e) for e in data.get("evidence", ())),
+            rationale=str(data.get("rationale", "")),
+        )

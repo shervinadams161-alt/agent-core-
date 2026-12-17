@@ -23,6 +23,7 @@ emits id-only events to the EventBus.  Payloads and outputs are never logged.
 from __future__ import annotations
 
 import concurrent.futures
+import math
 import sqlite3
 import threading
 import time
@@ -32,7 +33,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..errors import ConflictError, DelegationError, ValidationError
+from ..errors import ConflictError, DelegationError, NotFoundError, ValidationError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..observability.metrics import MetricsRegistry
@@ -51,8 +52,16 @@ from .contracts import (
     HandoffRequested,
     MessageType,
     PreExecutionError,
+    SpecialistReport,
     TerminalDelegationError,
     is_terminal_state,
+)
+from .decision import (
+    DecisionPolicy,
+    DecisionRecord,
+    SpecialistOutcome,
+    evaluate_decision,
+    research_questions,
 )
 from .durable import (
     Mission,
@@ -157,6 +166,10 @@ class CoordinationReport:
     duration_seconds: float = 0.0
     #: Steps parked awaiting an approval decision; the mission stays resumable.
     waiting_steps: tuple[str, ...] = ()
+    #: Evidence and consensus decision, when the coordination was run with a DecisionPolicy.
+    decision: DecisionRecord | None = None
+    #: Results of follow-up research rounds (kept apart from ``results``).
+    research_results: tuple[DelegationResult, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +256,20 @@ class _RunContext:
 
     def remaining(self) -> float:
         return self.deadline - time.monotonic()
+
+
+MAX_RESEARCH_QUESTIONS = 5
+
+
+def _split_output(raw: object) -> tuple[SpecialistReport | None, str]:
+    """A worker may return a SpecialistReport. The text form drives verification.
+
+    Non-string output becomes "" so ``_verify`` rejects it, as before.
+    """
+    if isinstance(raw, SpecialistReport):
+        text = raw.conclusion or raw.rationale or raw.stance.value
+        return raw, text
+    return None, raw if isinstance(raw, str) else ""
 
 
 def _unknown_outcome(step: DelegatedStep, coord_id: str) -> DelegationResult:
@@ -366,6 +393,9 @@ class SupervisorAgent:
         spend_budget: CoordinationBudget | None = None,
         approval_gate: DelegationApprovalGate | None = None,
         clarification_answers: Mapping[str, str] | None = None,
+        decision_policy: DecisionPolicy | None = None,
+        _parent_usage: _BudgetUsage | None = None,
+        _persist: bool = True,
     ) -> CoordinationReport:
         """Run a validated step graph with bounded parallelism, deadlines, and safe recovery.
 
@@ -390,7 +420,12 @@ class SupervisorAgent:
         mission: Mission | None = None
         preloaded: dict[str, DelegationResult] = {}
         started: set[str] = set()
-        usage = _BudgetUsage(spend_budget or CoordinationBudget())
+        # A research round shares its parent's budget tracker, so spend is not reset.
+        usage = (
+            _parent_usage
+            if _parent_usage is not None
+            else _BudgetUsage(spend_budget or CoordinationBudget())
+        )
         answers: dict[str, str] = {}
         for sid, text in dict(clarification_answers or {}).items():
             if not isinstance(text, str) or not text.strip() or len(text) > 2000:
@@ -398,7 +433,7 @@ class SupervisorAgent:
             if sid not in {s.step_id for s in step_list}:
                 raise ValidationError(f"clarification answer targets unknown step {sid!r}")
             answers[sid] = text
-        if self._missions is not None:
+        if self._missions is not None and _persist:
             if resume_mission_id is not None:
                 mission, preloaded, started, restored, restored_answers = self._load_mission(
                     resume_mission_id, step_list
@@ -419,6 +454,7 @@ class SupervisorAgent:
                 ):
                     preloaded[step.step_id] = _unknown_outcome(step, coord_id)
         mission_box: list[Mission | None] = [mission]
+        decision_box: list[dict[str, Any] | None] = [None]
         ctx = _RunContext(
             coordination_id=coord_id,
             trace_id=trace_id,
@@ -459,7 +495,14 @@ class SupervisorAgent:
             mission_box[0] = store.commit_progress(
                 current.mission_id,
                 expected_version=current.version,
-                state=self._mission_state(step_list, results, started, usage.snapshot(), answers),
+                state=self._mission_state(
+                    step_list,
+                    results,
+                    started,
+                    usage.snapshot(),
+                    answers,
+                    decision=decision_box[0],
+                ),
                 status=status,
             )
 
@@ -542,9 +585,34 @@ class SupervisorAgent:
         ordered = {s.step_id: results[s.step_id] for s in step_list}
         waiting = tuple(sid for sid, r in ordered.items() if r.state == DelegationState.WAITING)
         failed = tuple(sid for sid, r in ordered.items() if not r.succeeded)
+        decision: DecisionRecord | None = None
+        research_results: tuple[DelegationResult, ...] = ()
+        if decision_policy is not None and not waiting:
+            decision, research_results = self._decide(
+                coord_id=coord_id,
+                step_list=step_list,
+                results=ordered,
+                policy=decision_policy,
+                executor=executor,
+                trace_id=trace_id,
+                depth=depth,
+                deadline_seconds=deadline_seconds,
+                cancel_event=cancel_event,
+                usage=usage,
+                approval_gate=approval_gate,
+            )
+            decision_box[0] = decision.to_dict()
+        if decision is None:
+            succeeded = not failed
+        else:
+            # Partial results are explicit: failed specialists are recorded as missing
+            # and only block the run when the policy requires every specialist.
+            succeeded = decision.accepted and (
+                not failed or not decision_policy.require_all_specialists  # type: ignore[union-attr]
+            )
         report = CoordinationReport(
             supervisor_id=self.supervisor_id,
-            succeeded=not failed,
+            succeeded=succeeded,
             results=ordered,
             failed_steps=failed,
             coordination_id=coord_id,
@@ -557,6 +625,8 @@ class SupervisorAgent:
             side_effect_steps=tuple(sid for sid, r in ordered.items() if r.side_effects_possible),
             duration_seconds=round(time.monotonic() - started_at, 6),
             waiting_steps=waiting,
+            decision=decision,
+            research_results=research_results,
         )
         self._emit(
             EventType.COORDINATION_COMPLETED,
@@ -592,14 +662,18 @@ class SupervisorAgent:
         started: set[str],
         usage: Mapping[str, int] | None = None,
         answers: Mapping[str, str] | None = None,
+        decision: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return {
+        state: dict[str, Any] = {
             "step_ids": [s.step_id for s in step_list],
             "results": {sid: result_to_dict(r) for sid, r in results.items()},
             "started": sorted(started),
             "usage": dict(usage or {"delegations": 0, "attempts": 0}),
             "answers": dict(answers or {}),
         }
+        if decision is not None:
+            state["decision"] = dict(decision)
+        return state
 
     def _create_mission(
         self, coord_id: str, trace_id: str, step_list: Sequence[DelegatedStep]
@@ -714,6 +788,130 @@ class SupervisorAgent:
             ctx.approval_gate.release(st.approval_id)
         st.approval_committed = False
 
+    # ------------------------------------------------------------ decisions
+    def _expertise(self, agent_id: str) -> float:
+        """Expertise weight from the profile's ``metadata["expertise"]`` (default 1.0)."""
+        try:
+            profile = self.registry.get(agent_id)
+        except NotFoundError:
+            return 1.0
+        raw = profile.metadata.get("expertise", 1.0)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = float("nan")
+        if not (math.isfinite(value) and value > 0):
+            raise ValidationError(
+                "agent expertise must be a positive number",
+                details={"agent_id": agent_id},
+            )
+        return value
+
+    def _outcomes(
+        self, results: Mapping[str, DelegationResult], *, round_index: int
+    ) -> list[SpecialistOutcome]:
+        rows: list[SpecialistOutcome] = []
+        for step_id, result in results.items():
+            known = result.agent_id not in ("", "none")
+            # Unassigned failures must not collapse into one "none" agent.
+            agent = result.agent_id if known else f"unassigned:{step_id}"
+            if result.succeeded and result.report is not None:
+                rows.append(
+                    SpecialistOutcome(
+                        step_id=step_id,
+                        agent_id=agent,
+                        expertise=self._expertise(agent) if known else 1.0,
+                        report=result.report,
+                        round=round_index,
+                    )
+                )
+                continue
+            if result.succeeded:
+                reason = "no_report"  # plain-text output cannot be evaluated as evidence
+            else:
+                reason = result.error_code or (result.state.value if result.state else "failed")
+            rows.append(
+                SpecialistOutcome(
+                    step_id=step_id,
+                    agent_id=agent,
+                    expertise=self._expertise(agent) if known else 1.0,
+                    missing_reason=reason,
+                    round=round_index,
+                )
+            )
+        return rows
+
+    def _decide(
+        self,
+        *,
+        coord_id: str,
+        step_list: Sequence[DelegatedStep],
+        results: Mapping[str, DelegationResult],
+        policy: DecisionPolicy,
+        executor: WorkerExecutor,
+        trace_id: str | None,
+        depth: int,
+        deadline_seconds: float | None,
+        cancel_event: threading.Event | None,
+        usage: _BudgetUsage,
+        approval_gate: DelegationApprovalGate | None,
+    ) -> tuple[DecisionRecord, tuple[DelegationResult, ...]]:
+        """Evaluate evidence and consensus, running bounded research rounds if needed."""
+        started = time.monotonic()
+        outcomes = self._outcomes(results, round_index=0)
+        decision = evaluate_decision(outcomes, policy)
+        research: list[DelegationResult] = []
+        rounds = 0
+        while (
+            not decision.accepted
+            and policy.research_capability is not None
+            and rounds < policy.max_research_rounds
+        ):
+            questions = research_questions(decision)
+            if not questions:
+                break
+            rounds += 1
+            steps = [
+                DelegatedStep(
+                    step_id=f"research-r{rounds}-{index}",
+                    required_capability=policy.research_capability,
+                    payload={"question": question, "round": rounds},
+                    # Research is not checkpointed, so a restart re-runs it: it must be
+                    # safe to repeat.
+                    idempotent=True,
+                )
+                for index, question in enumerate(questions[:MAX_RESEARCH_QUESTIONS])
+            ]
+            sub = self.coordinate(
+                steps,
+                executor,
+                depth=depth,
+                deadline_seconds=deadline_seconds,
+                cancel_event=cancel_event,
+                trace_id=trace_id,
+                coordination_id=f"{coord_id}-research-{rounds}",
+                approval_gate=approval_gate,
+                _parent_usage=usage,
+                _persist=False,
+            )
+            research.extend(sub.results.values())
+            # Latest report per agent wins inside evaluate_decision (one vote per agent).
+            outcomes = outcomes + self._outcomes(sub.results, round_index=rounds)
+            decision = evaluate_decision(outcomes, policy, round_index=rounds)
+        if rounds and not decision.accepted:
+            # Keep the underlying verdict (no_quorum, needs_research, ...) so the reason
+            # stays visible; escalation is recorded alongside it.
+            note = f"unresolved after {rounds} research round(s); escalated"
+            decision = replace(
+                decision,
+                escalated=True,
+                reasons=(*decision.reasons, note),
+                trace=(*decision.trace, f"escalate: unresolved after {rounds} round(s)"),
+            )
+        if self._metrics is not None:
+            self._metrics.observe("multi_agent_consensus_seconds", time.monotonic() - started)
+        return decision, tuple(research)
+
     def _metric(self, name: str, amount: float = 1.0, **labels: str) -> None:
         if self._metrics is not None:
             self._metrics.increment(name, amount, **labels)
@@ -740,6 +938,14 @@ class SupervisorAgent:
                 self._metric("multi_agent_clarifications_total")
             elif code == "unknown_outcome":
                 self._metric("multi_agent_unknown_outcomes_total")
+        if report.decision is not None:
+            self._metric("multi_agent_decisions_total", verdict=report.decision.verdict.value)
+            if report.decision.conflicts:
+                self._metric(
+                    "multi_agent_evidence_conflicts_total", amount=len(report.decision.conflicts)
+                )
+            if report.decision.partial:
+                self._metric("multi_agent_partial_decisions_total")
 
     def _promote(
         self,
@@ -856,6 +1062,7 @@ class SupervisorAgent:
         output: str = "",
         verified: bool = False,
         duration: float = 0.0,
+        report: SpecialistReport | None = None,
     ) -> DelegationResult:
         succeeded = state == DelegationState.SUCCEEDED
         return DelegationResult(
@@ -872,6 +1079,7 @@ class SupervisorAgent:
             coordination_id=ctx.coordination_id,
             attempted_agents=tuple(st.attempted),
             duration_seconds=round(duration, 6),
+            report=report if succeeded else None,
         )
 
     # ------------------------------------------------------------ step execution
@@ -1110,8 +1318,9 @@ class SupervisorAgent:
             record.side_effects_possible = True
             st.started.set()
             t0 = time.monotonic()
+            report: SpecialistReport | None = None
             try:
-                output = executor(candidate, step.step_id, step.payload)
+                report, output = _split_output(executor(candidate, step.step_id, step.payload))
             except PreExecutionError as exc:
                 record.side_effects_possible = False
                 self._release_approval(ctx, step, st)
@@ -1209,6 +1418,7 @@ class SupervisorAgent:
                     output=output,
                     verified=True,
                     duration=latency,
+                    report=report,
                 )
             )
         finally:

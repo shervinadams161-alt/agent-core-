@@ -70,6 +70,9 @@ The library-level capabilities, all in `agent_core/multi_agent/`, are tested in:
 * `test_multi_agent_approval_gate.py`: approval gates against the real `ApprovalService`.
 * `test_multi_agent_clarification.py`: clarification answers and handoff.
 * `test_multi_agent_consensus.py`: evidence comparison and consensus.
+* `test_multi_agent_decision.py`: the pure decision layer (validation, correlation, thresholds, verdicts).
+* `test_multi_agent_decision_lifecycle.py`: the decision inside real `coordinate` runs, including research, budgets, and a spy proof that both systems are called.
+* `test_multi_agent_evidence_persistence.py`: structured reports through storage, and resume.
 * `test_multi_agent_metrics.py`: counters that agree with coordination reports.
 
 ## Tests

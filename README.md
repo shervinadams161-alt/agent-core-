@@ -328,6 +328,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/PLANNING_ENGINE.md`](docs/PLANNING_ENGINE.md) | multi-step planning engine: verified DAG plans, deterministic verifier, bounded repair, gates, API |
 | [`docs/MULTI_AGENT_ARCHITECTURE.md`](docs/MULTI_AGENT_ARCHITECTURE.md) | multi-agent coordination: lifecycle, selection, capacity, failure rules, verification, limits and known gaps |
 | [`docs/MULTI_AGENT_RUNTIME.md`](docs/MULTI_AGENT_RUNTIME.md) | how the supervisor is wired to AgentService, TaskService, SequentialRuntime, planning, and the API |
+| [`docs/MULTI_AGENT_DECISIONS.md`](docs/MULTI_AGENT_DECISIONS.md) | evidence validation, correlated voting, conflicts, research rounds, and verdicts for coordinated missions (library-level) |
 | [`docs/MULTI_AGENT_RESEARCH.md`](docs/MULTI_AGENT_RESEARCH.md) | research sources, selected and rejected patterns, and their implications for Agent Core |
 | [`docs/ADVANCED_ARCHITECTURE.md`](docs/ADVANCED_ARCHITECTURE.md) | integrated architecture map, reliability invariants, crash windows, and external-research traceability |
 
@@ -351,6 +352,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 - [Reasoning Engine](docs/REASONING_ENGINE.md)
 - [Memory Architecture](docs/MEMORY_ARCHITECTURE.md)
 - [Multi-Agent Architecture](docs/MULTI_AGENT_ARCHITECTURE.md)
+- [Multi-Agent Decisions](docs/MULTI_AGENT_DECISIONS.md)
 - [Orchestration Architecture](docs/ORCHESTRATION_ARCHITECTURE.md)
 - [Provider Runtime](docs/PROVIDER_RUNTIME.md)
 - [Security Review](docs/SECURITY_REVIEW.md)

@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from agent_core.errors import ConflictError, NotFoundError, ValidationError
-from agent_core.multi_agent.contracts import DelegationResult, DelegationState
+from agent_core.multi_agent.contracts import DelegationResult, DelegationState, SpecialistReport
 from agent_core.persistence.database import SqliteDatabase
 
 MAX_STATE_BYTES = 256 * 1024
@@ -372,6 +372,7 @@ def result_to_dict(result: DelegationResult) -> dict[str, Any]:
         "coordination_id": result.coordination_id,
         "attempted_agents": list(result.attempted_agents),
         "duration_seconds": result.duration_seconds,
+        "report": result.report.to_dict() if result.report is not None else None,
     }
 
 
@@ -391,6 +392,9 @@ def result_from_dict(data: dict[str, Any]) -> DelegationResult:
         coordination_id=data.get("coordination_id"),
         attempted_agents=tuple(data.get("attempted_agents", ())),
         duration_seconds=float(data.get("duration_seconds", 0.0)),
+        report=(
+            SpecialistReport.from_dict(data["report"]) if data.get("report") is not None else None
+        ),
     )
 
 

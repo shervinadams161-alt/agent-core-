@@ -294,8 +294,13 @@ result is `agreed`, `conflicting` (never resolved), or `insufficient`.
 `evaluate_consensus` tallies weighted votes. It needs a quorum of distinct voters, and a
 winner needs a strict supermajority of total weight (`threshold` > 0.5). The result is
 `decided`, `no_quorum`, or `no_consensus`. A tie is `no_consensus`. The result names the
-dissenters. Both functions are pure. They are not invoked by `coordinate` automatically,
-and no HTTP route exposes them.
+dissenters. Both functions are pure.
+
+`coordinate(..., decision_policy=DecisionPolicy(...))` runs them through
+`multi_agent/decision.py`: evidence validation, correlation of shared sources, conflict
+detection, a bounded research round, consensus, and a verdict that sets `succeeded`. The
+full lifecycle, rules, and limits are in [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md).
+Without a policy, `coordinate` behaves as before. No HTTP route passes a policy.
 
 ## Metrics
 
