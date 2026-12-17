@@ -72,6 +72,7 @@ an error and it stays queued for the next cycle. See [`TASKS.md`](TASKS.md).
 |---|---|---|
 | `AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT` | `500` | `1..100000`; cap on an agent's own (non-shared) active records; above it the lowest `importance × confidence × recency` records are evicted |
 | `AGENT_CORE_ARTIFACT_ROOT` | `var/artifacts` | Directory for the local artifact blob backend (content-addressed, sha256). Keep it outside version control (`var/` is git-ignored) |
+| `AGENT_CORE_MISSION_RESUME_MAX_AGE_SECONDS` | unset (no expiry) | Refuse to resume a mission whose newest checkpoint is older than this many seconds (`CheckpointExpiredError`). Range `(0, 31536000]`. Unset keeps resume unrestricted |
 | `AGENT_CORE_ARTIFACT_MAX_BYTES` | `262144` | `1..67108864`; per-artifact size cap. Larger outputs stay inline in the step result and no artifact is created |
 | `AGENT_CORE_MEMORY_MAX_TOKENS` | `1024` | `0..32000`; budget of the `<stored_memory>` section in model tasks (also capped at a quarter of the prompt budget); `0` disables injection |
 | `AGENT_CORE_MEMORY_RETRIEVAL_LIMIT` | `8` | `1..50`; records retrieved per model task |

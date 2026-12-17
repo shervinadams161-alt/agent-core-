@@ -537,7 +537,9 @@ def build_container(
         capability_registry,
         agent_bus,
         events=events,
-        mission_store=MissionStore(db),
+        mission_store=MissionStore(
+            db, resume_max_age_seconds=settings.mission_resume_max_age_seconds
+        ),
         metrics=metrics,
         artifacts=artifact_store,
     )

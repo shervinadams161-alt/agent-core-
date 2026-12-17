@@ -1261,6 +1261,37 @@ class BudgetLedger:
                 (self._now(), reservation_id),
             )
 
+    def quarantine_stale_reservations(self, *, older_than_seconds: float) -> int:
+        """Convert ``reserved`` rows left by a dead process to ``uncertain``.
+
+        A reservation with no settle or release may belong to a provider call that
+        completed. It therefore stays charged (``uncertain`` still counts against the
+        budget) and is never released automatically. Returns the number changed.
+        """
+        if older_than_seconds <= 0:
+            raise ValueError("older_than_seconds must be positive")
+        cutoff = datetime.now(UTC).timestamp() - older_than_seconds
+        now = self._now()
+        changed = 0
+        with self._database.transaction() as conn:
+            rows = conn.execute(
+                "SELECT reservation_id, created_at FROM provider_budget_ledger "
+                "WHERE state = 'reserved'"
+            ).fetchall()
+            for row in rows:
+                created = datetime.fromisoformat(str(row["created_at"]))
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=UTC)
+                if created.timestamp() > cutoff:
+                    continue
+                conn.execute(
+                    "UPDATE provider_budget_ledger SET state = 'uncertain', updated_at = ? "
+                    "WHERE reservation_id = ? AND state = 'reserved'",
+                    (now, row["reservation_id"]),
+                )
+                changed += 1
+        return changed
+
     def release(self, reservation_id: str) -> None:
         """Release a reservation whose call failed before any usage was incurred."""
         self._validate_id(reservation_id)

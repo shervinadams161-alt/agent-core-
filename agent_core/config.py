@@ -58,6 +58,8 @@ class Settings:
     # ---- Mission 3: artifact store (local backend only) ----
     artifact_root: str = "var/artifacts"
     artifact_max_bytes: int = 262144
+    # ---- Mission 4: resume window (unset = no expiry, the default) ----
+    mission_resume_max_age_seconds: float | None = None
     memory_max_tokens: int = 1024
     memory_retrieval_limit: int = 8
     session_ttl_seconds: int = 0
@@ -168,6 +170,9 @@ class Settings:
             memory_max_records_per_agent=_int("AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT", "500"),
             artifact_root=source.get("AGENT_CORE_ARTIFACT_ROOT", "var/artifacts"),
             artifact_max_bytes=_int("AGENT_CORE_ARTIFACT_MAX_BYTES", "262144"),
+            mission_resume_max_age_seconds=_optional_float(
+                "AGENT_CORE_MISSION_RESUME_MAX_AGE_SECONDS"
+            ),
             memory_max_tokens=_int("AGENT_CORE_MEMORY_MAX_TOKENS", "1024"),
             memory_retrieval_limit=_int("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT", "8"),
             session_ttl_seconds=_int("AGENT_CORE_SESSION_TTL_SECONDS", "0"),
@@ -293,6 +298,10 @@ class Settings:
             raise ConfigError("AGENT_CORE_ARTIFACT_MAX_BYTES must be 1..67108864")
         if not self.artifact_root.strip():
             raise ConfigError("AGENT_CORE_ARTIFACT_ROOT must be non-empty")
+        if self.mission_resume_max_age_seconds is not None and not (
+            0 < self.mission_resume_max_age_seconds <= 365 * 86400
+        ):
+            raise ConfigError("AGENT_CORE_MISSION_RESUME_MAX_AGE_SECONDS must be in (0, 31536000]")
         if not (1 <= self.memory_max_records_per_agent <= 100_000):
             raise ConfigError("AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT must be 1..100000")
         if not (0 <= self.memory_max_tokens <= 32000):

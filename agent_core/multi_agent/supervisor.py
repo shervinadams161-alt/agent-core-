@@ -46,7 +46,7 @@ from ..memory.permissions import MemoryActor
 from ..observability.metrics import MetricsRegistry
 from ..providers.intelligence import scope_key
 from .approval_gate import DelegationApprovalGate, GateDecision
-from .artifacts import ArtifactStore
+from .artifacts import ArtifactIntegrityError, ArtifactStore
 from .bus import AgentMessageBus
 from .contracts import (
     DEFAULT_OUTPUT_CONTRACT,
@@ -63,6 +63,7 @@ from .contracts import (
     PreExecutionError,
     SpecialistReport,
     TerminalDelegationError,
+    WorkerCrashedError,
     is_terminal_state,
 )
 from .decision import (
@@ -73,12 +74,15 @@ from .decision import (
     research_questions,
 )
 from .durable import (
+    CURRENT_SCHEMA_VERSION,
+    CheckpointIntegrityError,
     Mission,
     MissionStatus,
     MissionStore,
     result_from_dict,
     result_to_dict,
 )
+from .recovery import DEPENDENCY_UNCERTAIN, UNKNOWN_OUTCOME, idempotency_key
 from .registry import CapabilityRegistry
 
 WorkerExecutor = Callable[[AgentProfile, str, Mapping[str, Any]], str]
@@ -296,7 +300,7 @@ def _unknown_outcome(step: DelegatedStep, coord_id: str) -> DelegationResult:
         agent_id="none",
         succeeded=False,
         error="outcome unknown after restart; step was not re-executed",
-        error_code="unknown_outcome",
+        error_code=UNKNOWN_OUTCOME,
         state=DelegationState.FAILED,
         side_effects_possible=True,
         attempts=0,
@@ -532,6 +536,10 @@ class SupervisorAgent:
 
         states: dict[str, _StepState] = {s.step_id: _StepState() for s in step_list}
         results: dict[str, DelegationResult] = dict(preloaded)
+        assignments: dict[str, str] = {}
+        approval_ids: dict[str, str] = {}
+        artifact_refs: dict[str, list[str]] = {}
+        reconciliations: dict[str, str] = {}
         pending: list[DelegatedStep] = [s for s in step_list if s.step_id not in results]
         committed_keys: set[str] = set(results)
         store = self._missions
@@ -551,11 +559,16 @@ class SupervisorAgent:
                     usage.snapshot(),
                     answers,
                     decision=decision_box[0],
+                    assignments=assignments,
+                    approvals=approval_ids,
+                    artifact_refs=artifact_refs,
+                    reconciliations=reconciliations,
                 ),
                 status=status,
             )
 
         if resume_mission_id is not None:
+            self._missions_record(resume_mission_id, "resumed", {"restored_steps": len(results)})
             persist()  # record any synthesized unknown_outcome results immediately
             committed_keys = set(results)
         ready: deque[DelegatedStep] = deque()
@@ -695,10 +708,16 @@ class SupervisorAgent:
             },
         )
         # A parked mission stays ACTIVE so that resuming it later can proceed.
+        # An uncertain step is not a failure: an operator must reconcile it first.
+        uncertain = any(r.error_code == UNKNOWN_OUTCOME for r in report.results.values())
         persist(
             status=None
             if waiting
-            else (MissionStatus.COMPLETED if report.succeeded else MissionStatus.FAILED)
+            else (
+                MissionStatus.NEEDS_RECONCILIATION
+                if uncertain
+                else (MissionStatus.COMPLETED if report.succeeded else MissionStatus.FAILED)
+            )
         )
         self._record_metrics(report, resumed=resume_mission_id is not None)
         with self._recent_lock:
@@ -714,13 +733,34 @@ class SupervisorAgent:
         usage: Mapping[str, int] | None = None,
         answers: Mapping[str, str] | None = None,
         decision: Mapping[str, Any] | None = None,
+        *,
+        assignments: Mapping[str, str] | None = None,
+        approvals: Mapping[str, str] | None = None,
+        artifact_refs: Mapping[str, list[str]] | None = None,
+        reconciliations: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
+        """Build checkpoint schema v2. Every field a resume needs is recorded here."""
         state: dict[str, Any] = {
+            "schema_version": CURRENT_SCHEMA_VERSION,
             "step_ids": [s.step_id for s in step_list],
+            "graph": {
+                s.step_id: {
+                    "depends_on": sorted(s.depends_on),
+                    "idempotent": bool(s.idempotent),
+                    "requires_approval": bool(s.requires_approval),
+                    "required_capability": s.required_capability,
+                }
+                for s in step_list
+            },
             "results": {sid: result_to_dict(r) for sid, r in results.items()},
             "started": sorted(started),
             "usage": dict(usage or {"delegations": 0, "attempts": 0}),
             "answers": dict(answers or {}),
+            "assignments": dict(assignments or {}),
+            "approvals": dict(approvals or {}),
+            "handoffs": {},
+            "artifact_refs": {k: list(v) for k, v in dict(artifact_refs or {}).items()},
+            "recovery": {"reconciliations": dict(reconciliations or {})},
         }
         if decision is not None:
             state["decision"] = dict(decision)
@@ -742,6 +782,11 @@ class SupervisorAgent:
                 "a mission with this id already exists", details={"mission_id": coord_id}
             ) from exc
 
+    def _missions_record(self, mission_id: str, action: str, detail: dict[str, Any]) -> None:
+        store = self._missions
+        if store is not None:
+            store.record_recovery_event(mission_id, action=action, detail=detail)
+
     def _load_mission(
         self, mission_id: str, step_list: Sequence[DelegatedStep]
     ) -> tuple[Mission, dict[str, DelegationResult], set[str], dict[str, int], dict[str, str]]:
@@ -753,22 +798,75 @@ class SupervisorAgent:
                 "mission has already finished",
                 details={"mission_id": mission_id, "status": mission.status},
             )
+        if mission.status == MissionStatus.NEEDS_RECONCILIATION:
+            raise ConflictError(
+                "mission has an uncertain step; reconcile it before resuming",
+                details={"mission_id": mission_id, "status": mission.status},
+            )
         if mission.state.get("step_ids") != [s.step_id for s in step_list]:
             raise ValidationError(
                 "steps do not match the stored mission",
                 details={"mission_id": mission_id},
             )
-        checkpoint = store.latest_checkpoint(mission_id)  # verifies the checksum
+        checkpoint = store.latest_checkpoint(mission_id)  # verifies checksum and schema
+        if checkpoint is not None:
+            store.require_fresh(checkpoint)
         state = checkpoint.payload["state"] if checkpoint is not None else mission.state
+        if state.get("schema_version", 1) >= 2 and state.get("step_ids") != mission.state.get(
+            "step_ids"
+        ):
+            raise CheckpointIntegrityError(
+                "checkpoint step list differs from the mission record",
+                details={"mission_id": mission_id},
+            )
         # WAITING results are not final: the gate is re-checked on resume.
+        # WAITING results are not final, and neither are skips caused by an uncertain
+        # dependency: both are recomputed on resume.
         preloaded = {
             sid: result_from_dict(data)
             for sid, data in dict(state.get("results", {})).items()
             if data.get("state") != DelegationState.WAITING.value
+            and data.get("error_code") != DEPENDENCY_UNCERTAIN
         }
         usage = {str(k): int(v) for k, v in dict(state.get("usage", {})).items()}
         answers = {str(k): str(v) for k, v in dict(state.get("answers", {})).items()}
+        self._check_artifact_refs(mission_id, state)
         return mission, preloaded, set(state.get("started", [])), usage, answers
+
+    def _check_artifact_refs(self, mission_id: str, state: Mapping[str, Any]) -> None:
+        """Fail closed when a checkpointed artifact reference no longer resolves.
+
+        Each referenced artifact is verified (existence, and hash for its bytes). A
+        missing or corrupt artifact stops the resume and is recorded, so the operator
+        decides what to do instead of the mission continuing on broken lineage.
+        """
+        refs: dict[str, str] = {}
+        for sid, data in dict(state.get("results", {})).items():
+            for aid in data.get("artifact_ids", []) or []:
+                refs.setdefault(aid, sid)
+        if not refs:
+            return
+        if self._artifacts is None:
+            # References without a store to verify them against: fail closed.
+            raise ConflictError(
+                "checkpoint references artifacts but no artifact store is configured; "
+                "resume refused",
+                details={"mission_id": mission_id, "artifact_count": len(refs)},
+            )
+        for aid, sid in refs.items():
+            try:
+                self._artifacts.verify(aid, actor=MemoryActor.operator())
+            except (NotFoundError, ArtifactIntegrityError) as exc:
+                reason = "missing" if isinstance(exc, NotFoundError) else "integrity"
+                self._missions_record(
+                    mission_id,
+                    "artifact_reference_failed",
+                    {"artifact_id": aid, "step_id": sid, "reason": reason},
+                )
+                raise ConflictError(
+                    "a checkpointed artifact reference cannot be verified; resume refused",
+                    details={"mission_id": mission_id, "artifact_id": aid, "reason": reason},
+                ) from exc
 
     def recent_reports(self) -> tuple[CoordinationReport, ...]:
         """Bounded, in-process history of finished coordination runs (ids and outcomes)."""
@@ -1029,12 +1127,21 @@ class SupervisorAgent:
                         coordination_id=ctx.coordination_id,
                     )
                 elif failed_deps:
+                    # A skip caused by an uncertain outcome is not a final verdict: it is
+                    # recorded as dependency_uncertain so that a reconciled dependency
+                    # lets the step run on the next resume instead of staying skipped.
+                    uncertain_only = all(
+                        results[d].error_code in (UNKNOWN_OUTCOME, DEPENDENCY_UNCERTAIN)
+                        for d in failed_deps
+                    )
                     results[step.step_id] = DelegationResult(
                         step_id=step.step_id,
                         agent_id="none",
                         succeeded=False,
                         error=f"dependencies failed: {failed_deps}",
-                        error_code="dependency_failed",
+                        error_code=(
+                            DEPENDENCY_UNCERTAIN if uncertain_only else "dependency_failed"
+                        ),
                         state=DelegationState.FAILED,
                         attempts=0,
                         coordination_id=ctx.coordination_id,
@@ -1410,6 +1517,23 @@ class SupervisorAgent:
                 return _Attempt(code="handoff", error=exc.reason or f"handoff to {exc.capability}")
             except TerminalDelegationError as exc:
                 return self._terminal(record, step, st, ctx, agent_id, "worker_terminal", str(exc))
+            except WorkerCrashedError as exc:
+                # The worker died mid-step: its effects are unknown. Only an idempotent
+                # step may be tried elsewhere, under the same idempotency key.
+                if not step.idempotent:
+                    return self._terminal(
+                        record,
+                        step,
+                        st,
+                        ctx,
+                        agent_id,
+                        UNKNOWN_OUTCOME,
+                        str(exc) or "worker crashed",
+                    )
+                self._transition(record, DelegationState.FAILED, ctx, code="worker_crashed")
+                excluded.add(agent_id)
+                st.started.clear()
+                return _Attempt(code="worker_crashed", error=str(exc) or "worker crashed")
             except Exception as exc:
                 # Unclassified: the worker may have acted.  Never fail over.
                 return self._terminal(
@@ -1558,10 +1682,16 @@ class SupervisorAgent:
 
     def _executor_payload(self, step: DelegatedStep, ctx: _RunContext) -> Mapping[str, Any]:
         """The step payload, plus ``artifact_refs`` only when the step has inputs."""
+        extra: dict[str, Any] = {}
         refs = ctx.artifact_inputs.get(step.step_id, ())
-        if not refs:
+        if refs:
+            extra["artifact_refs"] = list(refs)
+        if step.idempotent:
+            # Same key on every attempt, failover and restart, so the worker can dedupe.
+            extra["idempotency_key"] = idempotency_key(ctx.coordination_id, step.step_id)
+        if not extra:
             return step.payload
-        return {**dict(step.payload), "artifact_refs": list(refs)}
+        return {**dict(step.payload), **extra}
 
     # ------------------------------------------------------------ artifacts
     def _input_artifacts(

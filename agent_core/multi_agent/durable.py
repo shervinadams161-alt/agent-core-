@@ -36,7 +36,17 @@ class StaleMissionVersion(ConflictError):
 
 
 class CheckpointIntegrityError(ConflictError):
-    """A stored checkpoint does not match its recorded checksum."""
+    """A stored checkpoint does not match its recorded checksum or its schema."""
+
+
+class CheckpointExpiredError(ConflictError):
+    """The newest checkpoint is older than the configured resume window."""
+
+
+#: Checkpoint schema versions this build reads. v1 predates the dependency graph,
+#: assignments, approvals and recovery fields; those fields are absent in v1.
+SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
+CURRENT_SCHEMA_VERSION = 2
 
 
 class MissionStatus:
@@ -44,8 +54,11 @@ class MissionStatus:
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    #: Not terminal. A step's outcome is uncertain and an operator must reconcile it
+    #: before the mission can continue.
+    NEEDS_RECONCILIATION = "needs_reconciliation"
 
-    ALL = frozenset({ACTIVE, COMPLETED, FAILED, CANCELLED})
+    ALL = frozenset({ACTIVE, COMPLETED, FAILED, CANCELLED, NEEDS_RECONCILIATION})
     TERMINAL = frozenset({COMPLETED, FAILED, CANCELLED})
 
 
@@ -78,6 +91,103 @@ def canonical_json(payload: Any) -> str:
 
 def checksum(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _parse_stamp(value: str) -> datetime:
+    """Parse a stored timestamp (``Z`` or ``+00:00``, with or without fractions)."""
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise CheckpointIntegrityError("stored timestamp is malformed") from exc
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment
+
+
+_DELEGATION_STATE_VALUES = frozenset(s.value for s in DelegationState)
+
+
+def validate_checkpoint_state(state: Any) -> None:
+    """Check the shape of a checkpoint's ``state`` before any resume trusts it.
+
+    Raises :class:`CheckpointIntegrityError`. Checks are structural: types, that every
+    reference points at a known step, and (for v2) that the recorded graph is present.
+    """
+
+    def bad(message: str) -> CheckpointIntegrityError:
+        return CheckpointIntegrityError(f"checkpoint state invalid: {message}")
+
+    if not isinstance(state, dict):
+        raise bad("state must be an object")
+    version = state.get("schema_version", 1)
+    if isinstance(version, bool) or version not in SUPPORTED_SCHEMA_VERSIONS:
+        raise bad(f"unsupported schema_version {version!r}")
+    step_ids = state.get("step_ids")
+    if (
+        not isinstance(step_ids, list)
+        or not all(isinstance(s, str) and s for s in step_ids)
+        or len(set(step_ids)) != len(step_ids)
+    ):
+        raise bad("step_ids must be a list of unique non-empty strings")
+    known = set(step_ids)
+
+    results = state.get("results", {})
+    if not isinstance(results, dict):
+        raise bad("results must be an object")
+    for sid, data in results.items():
+        if sid not in known:
+            raise bad(f"result for unknown step {sid!r}")
+        if not isinstance(data, dict) or data.get("step_id") != sid:
+            raise bad(f"result {sid!r} is malformed")
+        if not isinstance(data.get("succeeded"), bool):
+            raise bad(f"result {sid!r} has no boolean 'succeeded'")
+        if data.get("state") is not None and data.get("state") not in _DELEGATION_STATE_VALUES:
+            raise bad(f"result {sid!r} has an unknown state")
+        artifacts = data.get("artifact_ids", [])
+        if not isinstance(artifacts, list) or not all(isinstance(a, str) for a in artifacts):
+            raise bad(f"result {sid!r} has malformed artifact_ids")
+
+    started = state.get("started", [])
+    if (
+        not isinstance(started, list)
+        or not all(s in known for s in started)
+        or len(set(started)) != len(started)
+    ):
+        raise bad("started must list unique known steps")
+
+    usage = state.get("usage", {})
+    if not isinstance(usage, dict) or not all(
+        isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in usage.values()
+    ):
+        raise bad("usage must map names to non-negative integers")
+
+    answers = state.get("answers", {})
+    if not isinstance(answers, dict) or not all(
+        s in known and isinstance(a, str) for s, a in answers.items()
+    ):
+        raise bad("answers must map known steps to text")
+
+    if version >= 2:
+        graph = state.get("graph")
+        if not isinstance(graph, dict) or set(graph) != known:
+            raise bad("graph must describe exactly the recorded steps")
+        for sid, node in graph.items():
+            if not isinstance(node, dict):
+                raise bad(f"graph node {sid!r} is malformed")
+            deps = node.get("depends_on")
+            if not isinstance(deps, list) or not all(d in known for d in deps):
+                raise bad(f"graph node {sid!r} has unknown dependencies")
+            for flag in ("idempotent", "requires_approval"):
+                if not isinstance(node.get(flag), bool):
+                    raise bad(f"graph node {sid!r} has no boolean {flag!r}")
+            if not isinstance(node.get("required_capability"), str):
+                raise bad(f"graph node {sid!r} has no capability")
+        for name in ("assignments", "approvals", "handoffs", "artifact_refs"):
+            section = state.get(name, {})
+            if not isinstance(section, dict) or not set(section) <= known:
+                raise bad(f"{name} must map known steps")
+        if not isinstance(state.get("recovery", {}), dict):
+            raise bad("recovery must be an object")
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,10 +224,147 @@ class MissionStore:
         *,
         clock: Callable[[], str] = _now,
         id_factory: Callable[[], str] = lambda: uuid.uuid4().hex,
+        resume_max_age_seconds: float | None = None,
     ) -> None:
+        if resume_max_age_seconds is not None and resume_max_age_seconds <= 0:
+            raise ValidationError("resume_max_age_seconds must be positive")
         self._db = db
         self._clock = clock
         self._new_id = id_factory
+        self._resume_max_age = resume_max_age_seconds
+
+    def require_fresh(self, checkpoint: Checkpoint) -> None:
+        """Refuse to resume from a checkpoint older than the configured window.
+
+        Older state may describe a world that no longer exists (leases, approvals,
+        external systems), so an expired checkpoint is never trusted silently.
+        """
+        if self._resume_max_age is None:
+            return
+        age = _parse_stamp(self._clock()) - _parse_stamp(checkpoint.created_at)
+        if age.total_seconds() > self._resume_max_age:
+            raise CheckpointExpiredError(
+                "newest checkpoint is older than the resume window",
+                details={
+                    "checkpoint_id": checkpoint.checkpoint_id,
+                    "age_seconds": round(age.total_seconds(), 3),
+                    "max_age_seconds": self._resume_max_age,
+                },
+            )
+
+    # -- recovery history -------------------------------------------------
+    def record_recovery_event(
+        self,
+        mission_id: str,
+        *,
+        action: str,
+        detail: dict[str, Any],
+        actor: str = "supervisor",
+    ) -> None:
+        """Append one recovery event. Append-only; never rewritten."""
+        if not action.strip():
+            raise ValidationError("recovery action must be non-empty")
+        with self._db.transaction() as conn:
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq "
+                "FROM coordination_recovery_events WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO coordination_recovery_events (event_id, mission_id, seq, action, "
+                "detail_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"rev_{self._new_id()}",
+                    mission_id,
+                    int(seq_row["next_seq"]),
+                    action,
+                    canonical_json(detail),
+                    actor,
+                    self._clock(),
+                ),
+            )
+
+    def reconcile_step(
+        self,
+        mission_id: str,
+        step_id: str,
+        *,
+        resolution: str,
+        output: str = "",
+        actor: str,
+    ) -> Mission:
+        """Resolve one ``unknown_outcome`` step on a mission that needs reconciliation.
+
+        Compare-and-swap on the mission version. Once no uncertain step remains the
+        mission returns to ``active`` so that it can be resumed. Every reconciliation
+        is appended to the recovery history with its actor.
+        """
+        # Imported here: recovery imports this module.
+        from .recovery import Resolution, apply_reconciliation
+
+        if not actor.strip():
+            raise ValidationError("reconciliation requires an actor")
+        try:
+            chosen = Resolution(resolution)
+        except ValueError as exc:
+            raise ValidationError(
+                "resolution must be succeeded, failed or rerun",
+                details={"resolution": resolution},
+            ) from exc
+        mission = self.get(mission_id)
+        if mission.status != MissionStatus.NEEDS_RECONCILIATION:
+            raise ConflictError(
+                "mission does not need reconciliation",
+                details={"mission_id": mission_id, "status": mission.status},
+            )
+        state = mission.state
+        idempotent = bool(state.get("graph", {}).get(step_id, {}).get("idempotent", False))
+        new_state = apply_reconciliation(
+            state,
+            step_id,
+            resolution=chosen,
+            idempotent=idempotent,
+            coordination_id=mission_id,
+            output=output,
+        )
+        still_uncertain = any(
+            data.get("error_code") == "unknown_outcome"
+            for data in dict(new_state.get("results", {})).values()
+        )
+        status = MissionStatus.NEEDS_RECONCILIATION if still_uncertain else MissionStatus.ACTIVE
+        # State, its checkpoint and the audit event share one transaction. The resume
+        # reads the latest checkpoint, so a reconciliation must be checkpointed too.
+        with self._db.transaction():
+            updated = self.commit_progress(
+                mission_id,
+                expected_version=mission.version,
+                state=new_state,
+                status=status,
+            )
+            self.record_recovery_event(
+                mission_id,
+                action="reconciled",
+                detail={"step_id": step_id, "resolution": chosen.value},
+                actor=actor,
+            )
+        return updated
+
+    def recovery_history(self, mission_id: str) -> list[dict[str, Any]]:
+        rows = self._db.query_all(
+            "SELECT seq, action, detail_json, actor, created_at FROM coordination_recovery_events "
+            "WHERE mission_id = ? ORDER BY seq",
+            (mission_id,),
+        )
+        return [
+            {
+                "seq": int(r["seq"]),
+                "action": r["action"],
+                "detail": json.loads(r["detail_json"]),
+                "actor": r["actor"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
 
     # -- missions ---------------------------------------------------------
     def create(
@@ -328,6 +575,9 @@ class MissionStore:
                 checkpoints += conn.execute(
                     "DELETE FROM coordination_checkpoints WHERE mission_id = ?", (mission_id,)
                 ).rowcount
+                conn.execute(
+                    "DELETE FROM coordination_recovery_events WHERE mission_id = ?", (mission_id,)
+                )
                 missions += conn.execute(
                     "DELETE FROM coordination_missions WHERE mission_id = ?", (mission_id,)
                 ).rowcount
@@ -358,12 +608,33 @@ class MissionStore:
                 "checkpoint checksum mismatch",
                 details={"checkpoint_id": row["checkpoint_id"]},
             )
+        try:
+            payload = json.loads(encoded)
+        except json.JSONDecodeError as exc:
+            raise CheckpointIntegrityError(
+                "checkpoint is not valid JSON",
+                details={"checkpoint_id": row["checkpoint_id"]},
+            ) from exc
+        if not isinstance(payload, dict):
+            raise CheckpointIntegrityError(
+                "checkpoint payload must be an object",
+                details={"checkpoint_id": row["checkpoint_id"]},
+            )
+        state = payload.get("state")
+        # Generic mission state (no schema_version) is stored as-is; supervisor
+        # checkpoints declare a schema version and are validated structurally.
+        if isinstance(state, dict) and "schema_version" in state:
+            try:
+                validate_checkpoint_state(state)
+            except CheckpointIntegrityError as exc:
+                exc.details["checkpoint_id"] = row["checkpoint_id"]
+                raise
         return Checkpoint(
             checkpoint_id=row["checkpoint_id"],
             mission_id=row["mission_id"],
             seq=int(row["seq"]),
             mission_version=int(row["mission_version"]),
-            payload=json.loads(encoded),
+            payload=payload,
             payload_sha256=row["payload_sha256"],
             created_at=row["created_at"],
         )

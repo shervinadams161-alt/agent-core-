@@ -271,31 +271,49 @@ Dependents of a parked step are parked too, and they are not treated as failed.
 
 When a `MissionStore` is configured (the bootstrap configures one with the container
 database), every coordination is a durable mission whose id is the coordination id.
+The full contract is in [`RECOVERY.md`](RECOVERY.md); operator steps are in
+[`RECOVERY_OPERATIONS.md`](RECOVERY_OPERATIONS.md).
 
 * **Atomic progress.** Each state change and its checkpoint are written in one
   transaction (`commit_progress`). A crash cannot leave a state without its checkpoint.
 * **Intent before effect.** A step is committed as *started* before it is dispatched.
 * **Compare-and-swap.** Updates present the version they read. A stale writer is refused
   with `StaleMissionVersion` (409). A terminal mission cannot change status.
-* **Integrity.** Each checkpoint stores a sha256 of its payload. A mismatch raises
-  `CheckpointIntegrityError` and refuses the resume.
+* **Versioned, validated checkpoints.** Checkpoints carry `schema_version` (current 2;
+  1 is still read). Each stores a sha256 of its payload. Every read checks the checksum,
+  the JSON, and, for v2, the structure: known steps, the dependency graph, and typed
+  results. Any failure raises `CheckpointIntegrityError` and refuses the resume.
+* **Freshness.** With `resume_max_age_seconds` set, a checkpoint older than the window
+  raises `CheckpointExpiredError`.
+* **Artifact references.** On resume every checkpointed artifact reference is verified.
+  A missing or corrupt artifact refuses the resume and is recorded in the recovery
+  history. A checkpoint with references and no artifact store is refused too.
 * **Resume** (`coordinate(..., resume_mission_id=...)`) restores finished results, so they
-  are not re-run. A started but unfinished **non-idempotent** step is recorded as
-  `unknown_outcome` with `side_effects_possible=True` and is **not** re-executed. A
-  started but unfinished **idempotent** step may run again. Parked (`WAITING`) steps are
-  re-checked. A finished mission cannot be resumed (409), and a different step graph is
-  refused (400).
-* **Outcome.** A mission is `completed` or `failed` when it finishes, and it stays
-  `active` while steps are parked.
+  are not re-run. A started but unfinished **idempotent** step is re-run under a stable
+  idempotency key (`idem_…`, one per mission and step). A started but unfinished
+  **non-idempotent** step is recorded as `unknown_outcome` and is **not** re-executed.
+* **Uncertain outcomes.** A mission that has an `unknown_outcome` step ends as
+  `needs_reconciliation`, which is not terminal. It cannot be resumed until an operator
+  reconciles the step (`succeeded`, `failed`, or `rerun` for idempotent steps only).
+* **Worker crash.** `WorkerCrashedError` is classified apart from `worker_error`. An
+  idempotent step may fail over under the same key. A non-idempotent step becomes
+  `unknown_outcome`.
+* **Recovery history.** Resumes, artifact-reference failures, and reconciliations are
+  appended to `coordination_recovery_events` and are never rewritten.
+* **Outcome.** A mission is `completed` or `failed` when it finishes, `needs_reconciliation`
+  when an outcome is uncertain, and stays `active` while steps are parked.
 
 Missions and checkpoints are kept until `MissionStore.prune(updated_before=...)` removes
 them. Only terminal missions are eligible, and a batch is bounded by `limit`. Pruning runs
 only when called. No scheduler calls it yet, so growth is still unbounded in a deployment
 that does not call it.
 
-Limits: the resume path is exercised by tests that construct the crash state explicitly.
-Process-kill testing against a real worker is not done. A checkpoint records what
-happened and does not make an external side effect safe by itself.
+Testing is split and labelled. **Process-level** tests in
+`tests/integration/test_mission_recovery_process.py` run a real child process that calls
+`os._exit` inside a worker step, then a second process resumes from the same SQLite file.
+**Simulated** unit tests in `tests/unit/test_mission_recovery_contracts.py` check validation,
+planning, and reconciliation rules in process. A checkpoint records what happened. It does
+not make an external side effect safe by itself.
 
 ## Evidence and consensus (library-level)
 

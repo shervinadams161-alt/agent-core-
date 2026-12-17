@@ -27,6 +27,7 @@ from .contracts import (
     SpecialistReport,
     Stance,
     TerminalDelegationError,
+    WorkerCrashedError,
     is_terminal_state,
 )
 from .decision import (
@@ -90,6 +91,7 @@ __all__ = [
     "TeamPlan",
     "TerminalDelegationError",
     "Verdict",
+    "WorkerCrashedError",
     "evaluate_decision",
     "is_terminal_state",
 ]

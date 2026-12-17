@@ -722,6 +722,25 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX ix_artifact_lineage_parent ON artifact_lineage(parent_id)",
         ),
     ),
+    Migration(
+        version=14,
+        name="mission_recovery_history",
+        # Append-only record of resumes, reconciliations and failed recovery attempts.
+        sql=(
+            """
+            CREATE TABLE coordination_recovery_events (
+                event_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL REFERENCES coordination_missions(mission_id),
+                seq INTEGER NOT NULL CHECK (seq >= 1),
+                action TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (mission_id, seq)
+            )
+            """,
+        ),
+    ),
 )
 
 

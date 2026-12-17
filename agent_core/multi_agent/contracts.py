@@ -366,6 +366,16 @@ class DelegatedStep:
     requires_approval: bool = False
 
 
+class WorkerCrashedError(Exception):
+    """The worker process or task died while it was running (signal, exit, lost connection).
+
+    Contract: the supervisor cannot know whether the step's external effects happened.
+    The step is failed over only when it is idempotent and the idempotency key is
+    forwarded to the new worker; otherwise it is recorded as ``worker_crashed`` with
+    ``side_effects_possible`` set, and recovery reconciles it instead of re-running it.
+    """
+
+
 class PreExecutionError(DelegationError):
     """The worker is unavailable or refused before doing any work.
 

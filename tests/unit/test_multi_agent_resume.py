@@ -134,9 +134,11 @@ def test_resume_does_not_rerun_finished_steps_and_marks_unknown_outcome(db):
     assert report.results["a"].succeeded is True
     assert report.results["b"].error_code == "unknown_outcome"
     assert report.results["b"].side_effects_possible is True
-    assert report.results["c"].error_code == "dependency_failed"
+    # c was skipped only because b's outcome is uncertain: not a final failure (Mission 4).
+    assert report.results["c"].error_code == "dependency_uncertain"
     assert report.succeeded is False
-    assert store.get("m-crash").status == MissionStatus.FAILED
+    # Mission 4: an uncertain step is not a failure. It awaits operator reconciliation.
+    assert store.get("m-crash").status == MissionStatus.NEEDS_RECONCILIATION
 
 
 def test_resume_reruns_started_idempotent_step(db):
