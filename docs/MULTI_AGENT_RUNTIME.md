@@ -52,9 +52,25 @@ A step that waits for approval is not counted as a failure.
 * `POST /v1/supervisor/coordinate` runs a step graph through `coordinate_runtime`. The
   response includes `coordination_id`, per-step `state`, `error_code`, and
   `side_effects_possible`. Status is `200` when all steps succeed and `409` otherwise.
+* Step objects are validated strictly. Any field the API does not define, such as
+  `requires_approval`, is rejected with `400` and never silently ignored.
+* Each coordination is a durable mission, and its response includes `waiting_steps`.
 * `GET /v1/supervisor/roster` returns the registry snapshot.
 
 Request and response schemas are in [`API.md`](API.md#multi-agent-coordination).
+
+## Durable and advanced coordination
+
+The library-level capabilities, all in `agent_core/multi_agent/`, are tested in:
+
+* `test_multi_agent_durable.py`: compare-and-swap, checkpoints, and integrity.
+* `test_multi_agent_resume.py`: resume, crash-state recovery, and refusal rules.
+* `test_multi_agent_budget.py`: supervisor delegation budgets and persisted spend.
+* `test_multi_agent_artifacts_memory.py`: artifact store and shared-memory hub.
+* `test_multi_agent_approval_gate.py`: approval gates against the real `ApprovalService`.
+* `test_multi_agent_clarification.py`: clarification answers and handoff.
+* `test_multi_agent_consensus.py`: evidence comparison and consensus.
+* `test_multi_agent_metrics.py`: counters that agree with coordination reports.
 
 ## Tests
 

@@ -1104,7 +1104,11 @@ Body:
   Cycles and unknown dependencies are rejected with `400` before any worker runs.
 * `deadline_seconds` — run-level limit (0 < x ≤ 3600; default 300). Steps still
   pending when it expires are reported as `expired`/`cancelled`.
-* Unknown or wrongly-typed fields fail with `400 validation_error`.
+* Unknown fields (for example `requires_approval`, which is only available to library
+  callers) and wrongly-typed fields fail with `400 validation_error`. Unknown fields are
+  rejected, never ignored, so a flag cannot look enforced when it is not.
+* Each coordination is a durable mission. Its id is the `coordination_id` in the
+  response. Missions are not pruned yet.
 
 Response: `200` when every step succeeded, `409` otherwise. Both carry:
 
@@ -1117,6 +1121,7 @@ Response: `200` when every step succeeded, `409` otherwise. Both carry:
   "cancelled_steps": [],
   "expired_steps": [],
   "side_effect_steps": [],
+  "waiting_steps": [],
   "duration_seconds": 0.01,
   "results": {
     "leak": {

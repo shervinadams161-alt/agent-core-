@@ -4,9 +4,11 @@
 multi-agent subsystem, and what Agent Core should adopt from them.
 
 **Method and limits.** Sources were read through the fetch and search tools. Primary
-pages were fetched in full where available (Anthropic's multi-agent research post, the
-OpenAI Agents SDK orchestration page, LangGraph subgraph docs). The other sources were
-read as search-result excerpts. Open-source implementations were **not** inspected
+pages were fetched, but not all of them in full. Anthropic's multi-agent research post
+(S1) was read as **chunk 0 of 4** only, and the LangGraph subgraph page (S3) as **chunk 0
+of 67** only. Claims drawn from those two pages rest on the first chunk. The OpenAI
+Agents SDK page (S2) was fetched. The remaining sources were read as search-result
+excerpts, not as full pages. Open-source implementations were **not** inspected
 line by line in this pass, so comparisons to frameworks rest on their documentation.
 No benchmark was run.
 
@@ -14,9 +16,9 @@ No benchmark was run.
 
 | # | Source | URL | How read |
 | --- | --- | --- | --- |
-| S1 | Anthropic, "How we built our multi-agent research system" (2025-06-13) | https://www.anthropic.com/research/multi-agent-research-system | fetched |
+| S1 | Anthropic, "How we built our multi-agent research system" (2025-06-13) | https://www.anthropic.com/research/multi-agent-research-system | fetched, chunk 0 of 4 only |
 | S2 | OpenAI Agents SDK, "Agent orchestration" | https://openai.github.io/openai-agents-python/multi_agent/ | fetched |
-| S3 | LangChain, LangGraph "Subgraphs" | https://docs.langchain.com/oss/python/langgraph/use-subgraphs | fetched (first chunk) |
+| S3 | LangChain, LangGraph "Subgraphs" | https://docs.langchain.com/oss/python/langgraph/use-subgraphs | fetched, chunk 0 of 67 only |
 | S4 | Anthropic, "Building effective agents" | https://www.anthropic.com/research/building-effective-agents | search excerpt |
 | S5 | Google Cloud, "Choose a design pattern for your agentic AI system" | https://docs.cloud.google.com/architecture/choose-design-pattern-agentic-ai-system | search excerpt |
 | S6 | Google Cloud, "Multi-agent AI system in Google Cloud" | https://docs.cloud.google.com/architecture/multiagent-ai-system | search excerpt |
@@ -145,3 +147,32 @@ No benchmark was run.
   drawn from the sources and from the repository's own tests.
 * Framework behaviour is described from the documentation as read on the research
   date. Framework versions may have changed since.
+
+## Durable-state, approval, and consensus findings (second pass)
+
+These findings informed the durable-intelligence upgrade. Each is marked with how its
+source was read. Excerpt-only findings are design inputs, not verified claims about the
+full documents.
+
+1. **Record intent before a side effect, and record the outcome after it.** S8 (excerpt)
+   and S7 (excerpt) both describe writing an intent record before an external effect and
+   using an idempotency key. The supervisor now commits a *started* marker before each
+   dispatch. On resume, a started but unfinished **non-idempotent** step is recorded as
+   `unknown_outcome` and is not re-executed. An idempotent step may be re-run.
+2. **A checkpoint alone does not make a side effect safe.** S8 and S9 (excerpts) state
+   this. The checkpoint here is a record of what happened. It is not a guarantee that
+   nothing happened.
+3. **Checkpoint with integrity.** S9 (excerpt) recommends storing a key with the
+   checkpoint. Checkpoints here carry a sha256 of their payload, and a mismatch refuses
+   the resume.
+4. **Approval as a gate in front of dispatch, not inside the worker.** The existing
+   ApprovalService is reused. Gated steps are parked as WAITING before dispatch, and
+   dispatch is refused without a gate (fail closed). This follows the code-orchestrated
+   pattern in S2 (fetched), in which the orchestrator decides control flow.
+5. **Evaluator loops need explicit exit criteria.** S5 (excerpt) describes a loop with an
+   exit condition. Consensus here has no loop. It returns `no_quorum` or `no_consensus`
+   rather than guessing, and a winner needs a strict supermajority.
+
+Not adopted: an external workflow engine (for example Temporal or a LangGraph
+runtime). The durable state uses the existing SQLite store, so no new framework
+dependency is added.

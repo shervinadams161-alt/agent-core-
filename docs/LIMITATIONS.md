@@ -129,9 +129,14 @@ close in a later phase.
   capable agents through their own session and canonical task, with a depth
   limit, deadlines, output contracts, and failover only where it cannot repeat
   an external effect; `AgentMessageBus` is route-authorized, idempotent, and
-  audited. See [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md) for
-  what is and is not implemented. Agents do not share
-  private state or plan jointly.
+  audited. Missions are durable: each coordination is checkpointed and can
+  be resumed in library code. A non-idempotent step that was in flight across a
+  restart is recorded as `unknown_outcome` and is not re-run. Supervisor budgets
+  cap dispatches and attempts. Approval gates, clarification and handoff, shared
+  memory, artifacts, consensus, and metrics are library-level; over HTTP, gates,
+  resume, clarification, and handoff are not available. See
+  [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md) for what is and is
+  not implemented. Agents do not share private state or plan jointly.
 - **Autonomous planning loops** — a model task calls the model **once**. Tool
   results are recorded in the transcript for a *subsequent* task in the same
   session, but are **not** fed back to the model within the same task. The

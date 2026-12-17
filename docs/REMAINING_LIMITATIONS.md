@@ -8,12 +8,16 @@
 6. **Multi-agent: not implemented** (see [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md)):
    - independent reviewer agents and model-assisted quality judgement;
    - model-assisted agent selection and per-step model routing;
-   - conflict resolution between specialists, evidence comparison, and consensus;
-   - token and cost budgets enforced at the supervisor (planning runs have `PlanBudget`);
-   - persistent coordination state: runs and delegation records are in memory (`recent_reports()` is bounded, and events are persisted through the EventBus);
-   - checkpoint-and-resume of an in-flight coordination run (planning-level step runs are persisted);
-   - peer-to-peer clarification and handoff round-trips (message types exist, no flow);
-   - a memory and artifact-reference store for delegated context;
-   - metrics counters and histograms for delegation success, latency, and saturation;
-   - approval gates inside a coordination run (approvals apply to the canonical tasks they create).
-7. **Multi-agent: limits of the guarantees**: a worker thread cannot be killed, so an expired step may complete in the background (reported as unknown outcome); the bus is default-permissive unless `default_deny=True`, which the container does not set; the in-process capacity model covers one process only.
+   - automatic conflict resolution between workers (conflicts are reported by `compare_evidence`, never resolved; consensus is a pure function that no coordination calls);
+   - token and cost budgets enforced at the supervisor (planning runs have `PlanBudget`; the supervisor budget counts dispatches and attempts only);
+   - peer-to-peer messaging beyond the request and reply pattern (clarification and handoff are worker-signalled, not peer chat);
+   - automatic attachment of artifacts or shared-memory entries to worker payloads.
+7. **Multi-agent: implemented, but limited to the library API unless stated**:
+   - durable missions with checkpoints and resume, supervisor budgets, approval gates, clarification and handoff, shared memory, artifacts, consensus, and metrics are implemented and tested;
+   - over HTTP, coordinations are durable, budgeted, and metered, and step fields are validated strictly. Gates, resume, clarification answers, handoff, shared memory, and artifacts are **not** exposed over HTTP;
+   - a worker that raises a clarification or handoff signal must do so before any external side effect. The supervisor cannot verify this;
+   - the resume path is tested with explicitly constructed crash states. No test kills a real worker process mid-step;
+   - missions and checkpoints are never pruned, and there is no retention policy. Each HTTP coordination adds a mission row;
+   - `MemoryService.get` lets any agent read a `SHARED` record by id. Namespace membership is enforced by the hub, not the memory service;
+   - approval gates reserve an approval for a single dispatch and consume it on dispatch. An approval consumed before a later failure is not refunded.
+8. **Multi-agent: limits of the guarantees**: a worker thread cannot be killed, so an expired step may complete in the background (reported as unknown outcome); the bus is default-permissive unless `default_deny=True`, which the container does not set; the in-process capacity model covers one process only; the artifact store is local-filesystem only and is not shared across nodes.

@@ -84,7 +84,11 @@ crash recovery), an operator-triggered multi-agent supervisor
 health cooldowns, route-authorized idempotent message bus, dependency-ordered
 delegated steps with output contracts, deadlines, and failover only before a
 worker starts or for idempotent steps; `POST /v1/supervisor/coordinate`,
-`GET /v1/supervisor/roster`; see `docs/MULTI_AGENT_ARCHITECTURE.md`),
+`GET /v1/supervisor/roster`; durable missions with checkpoints and resume in the
+library, supervisor dispatch and attempt budgets, approval gates for delegated
+steps, clarification and handoff round-trips, namespaced shared memory and
+content-addressed artifacts, evidence comparison and weighted consensus, and
+coordination metrics; see `docs/MULTI_AGENT_ARCHITECTURE.md`),
 scoped HMAC-SHA256 per-agent tokens with an explicit route→scope policy
 (`POST /v1/tokens`), hybrid memory retrieval (BM25 plus a local
 feature-hashing embedding), and a persistent provider budget ledger.
@@ -196,7 +200,8 @@ agent_core/
                    reasoning-orchestration bridge
   workflow/        DAG workflow spec, persisted workflow engine (cooperative timeout/cancel,
                    crash recovery), task-backed dispatch
-  multi_agent/     capability registry (capacity, health), route-authorized idempotent message bus, supervisor
+  multi_agent/     capability registry (capacity, health), route-authorized idempotent message bus,
+                   supervisor, durable missions, approval gates, shared memory, artifacts, consensus
   lifecycle/       explicit state machines for agents, sessions, tasks
   bootstrap.py     composition root (dependency injection)
   config.py        typed env configuration with safe defaults and validation

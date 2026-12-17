@@ -28,7 +28,12 @@ supervisor or rewrites the objective.
 | `contracts.py` | Roles, message types, `DelegationState` and its transition table, `DelegationRecord`, `AgentMessage` (with schema, size, and nested-secret validation), `OutputContract`, `DelegatedStep`, `DelegationPolicy`, `PreExecutionError`, `TerminalDelegationError`. |
 | `registry.py` | `CapabilityRegistry`: discovery, deterministic `select()` with explainable reasons, atomic capacity reservation (`reserve_any`/`release`), health with cooldown and half-open recovery, service sync that merges instead of overwriting, and a non-sensitive `snapshot()`. |
 | `bus.py` | `AgentMessageBus`: route authorization (optionally default-deny), reply identity and correlation checks, idempotent delivery keyed by `message_id`, bounded history, per-message `DeliveryStatus`, id-only events. |
-| `supervisor.py` | `SupervisorAgent`: graph validation, `plan_team`, `coordinate` (dependency-aware scheduler with deadlines and cancellation), `coordinate_runtime` (canonical runtime path), bounded recent-report history. |
+| `supervisor.py` | `SupervisorAgent`: graph validation, `plan_team`, `coordinate` (dependency-aware scheduler with deadlines, cancellation, budgets, approval holds, clarification and handoff, durable checkpoints, and resume), `coordinate_runtime` (canonical runtime path), bounded recent-report history. |
+| `durable.py` | `MissionStore`: one versioned row per mission with compare-and-swap updates, append-only checkpoints with sha256 integrity, and result (de)serialisation. Tables from migration 11. |
+| `approval_gate.py` | `DelegationApprovalGate`: maps a gated step onto the existing `ApprovalService` (single-use, expiring, atomically decided). |
+| `artifacts.py` | `ArtifactStore`: content-addressed text artifacts on the local filesystem, digest-verified on read. |
+| `shared_memory.py` | `SharedMemoryHub`: namespaces with member lists, layered over `MemoryService` `SHARED` records, with writer attribution. |
+| `consensus.py` | `compare_evidence` and `evaluate_consensus`: pure, deterministic evidence comparison and weighted voting. |
 
 ## Coordination lifecycle
 
@@ -164,21 +169,42 @@ dependent step by the supervisor. The planning layer's argument resolution
 unchanged here.
 
 The supervisor never reads an agent's private memory. Cross-agent message payloads
-must not contain memory-scoped keys (see the secret scan above). Artifact
-references and summaries are the intended transfer form. Only the summary path is
-implemented, and it is the caller's responsibility.
+must not contain memory-scoped keys (see the secret scan above).
 
-*Not implemented:* scoped memory retrieval for delegated steps and an artifact
-reference store.
+**Shared memory (library-level).** `SharedMemoryHub` provides namespaces. A namespace
+has an owner and a member list. Only members may publish or read through the hub.
+Records are stored as `MemoryService` `SHARED` records, and the real publisher is kept
+in `written_by`. Writes go through `MemoryService` and keep its versioning, conflict
+policy, TTL, and retention. Two limits are documented on purpose:
+
+* `MemoryService` lets any agent read a `SHARED` record by id. Namespace membership is
+  enforced by the hub API only, so calling `MemoryService.get` directly bypasses it.
+* A key collision is resolved per writing agent, because `MemoryService` keys records by
+  `(agent, scope, key)`. Two agents using the same key do not supersede each other.
+
+**Artifacts (library-level).** `ArtifactStore` stores text artifacts (`text/plain`,
+`text/markdown`, `application/json`) up to 256 KB. Bytes are kept under their sha256,
+and metadata is kept in `coordination_artifacts`. Reads re-hash the bytes, and a
+mismatch raises `ArtifactIntegrityError`. Artifacts are a transfer form for evidence.
+The supervisor does not attach them to worker payloads automatically.
+
+Neither the shared-memory hub nor the artifact store is exposed over HTTP.
 
 ## Budgets and cost
 
 * Run budget: `deadline_seconds` (default 300 s, max 3600 s).
 * Step budget: `max_steps`, `max_attempts_per_step`, `max_workers`.
-* Token and cost budgets for supervisor delegation are *not implemented* at this
-  layer. Token and cost enforcement applies to planning runs through `PlanBudget`
-  (see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md)), and to model calls through the
-  existing `BudgetLedger`.
+* **Supervisor delegation budget** (`CoordinationBudget`, enforced on every coordination,
+  with defaults of 64 first dispatches and 128 attempts). `max_delegations` counts steps
+  dispatched to a worker for the first time. `max_attempts` counts every worker attempt,
+  including failover and handoff. A refusal is recorded as `budget_exhausted` and happens
+  before any executor is called. The reserved capacity slot is released. The counters are
+  stored in the mission state, so a resumed mission keeps its spend.
+* Token and cost budgets for supervisor delegation are *not implemented*. Worker
+  executors return text and do not report usage, so there is nothing trustworthy to
+  meter at this layer. Token and cost enforcement applies to planning runs through
+  `PlanBudget` (see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md)), and to model calls
+  through the existing `BudgetLedger`.
 * Model routing per delegated step is *not implemented*.
 
 ## Human-in-the-loop
@@ -186,8 +212,100 @@ reference store.
 Delegated tasks run through `SequentialRuntime`, so tool approvals apply as they do
 elsewhere. On the planning path, a step that waits for approval reports
 `waiting_approval` and is not counted as a failure. The supervisor never bypasses an
-approval gate. A dedicated approval step inside a coordination run is *not
-implemented*.
+approval gate.
+
+**Approval gates for delegated steps (library-level).** A `DelegatedStep` with
+`requires_approval=True` is checked before dispatch by a `DelegationApprovalGate`, which
+is built on the existing `ApprovalService` and bound to a real task and session:
+
+* No approval yet: an approval is requested, and the step is parked as `WAITING`
+  (`approval_pending`). Nothing is dispatched. The mission stays `ACTIVE`, and its
+  dependents are parked as `dependency_waiting`.
+* Approved: the approval is consumed (single use), and the step is dispatched.
+* Rejected, expired, cancelled, or already consumed: the step fails (`approval_denied`).
+* No gate configured: the step fails closed (`approval_gate_missing`).
+
+Resuming a parked mission re-checks the gate. The approval is recorded through the same
+`decide` path as tool approvals, with the actor and decision reason kept.
+
+**HTTP does not accept `requires_approval`.** The API rejects unknown step fields with
+400, so a client cannot set this flag and have it silently ignored.
+
+## Clarification and handoff
+
+Both signals are raised by a worker **before any external side effect**. They are
+separate exception types, not `PreExecutionError` subclasses, so failover never catches
+them.
+
+* `ClarificationRequested(question)`: the step parks as `WAITING`
+  (`clarification_requested`). The question is kept in the result's `error` field. A
+  later resume supplies `clarification_answers={step_id: text}`. The answer is stored in
+  the mission state and placed in the step payload under `clarification` when the step
+  is dispatched again. Answers are limited to 2000 characters.
+* `HandoffRequested(capability, reason)`: the current agent is excluded, and the next
+  attempt goes to an agent with the requested capability. The retry counts against the
+  attempt budget. If no agent has that capability, the step fails with `no_candidate`.
+
+Dependents of a parked step are parked too, and they are not treated as failed.
+
+## Durable missions, checkpoints, and resume
+
+When a `MissionStore` is configured (the bootstrap configures one with the container
+database), every coordination is a durable mission whose id is the coordination id.
+
+* **Atomic progress.** Each state change and its checkpoint are written in one
+  transaction (`commit_progress`). A crash cannot leave a state without its checkpoint.
+* **Intent before effect.** A step is committed as *started* before it is dispatched.
+* **Compare-and-swap.** Updates present the version they read. A stale writer is refused
+  with `StaleMissionVersion` (409). A terminal mission cannot change status.
+* **Integrity.** Each checkpoint stores a sha256 of its payload. A mismatch raises
+  `CheckpointIntegrityError` and refuses the resume.
+* **Resume** (`coordinate(..., resume_mission_id=...)`) restores finished results, so they
+  are not re-run. A started but unfinished **non-idempotent** step is recorded as
+  `unknown_outcome` with `side_effects_possible=True` and is **not** re-executed. A
+  started but unfinished **idempotent** step may run again. Parked (`WAITING`) steps are
+  re-checked. A finished mission cannot be resumed (409), and a different step graph is
+  refused (400).
+* **Outcome.** A mission is `completed` or `failed` when it finishes, and it stays
+  `active` while steps are parked.
+
+Missions and checkpoints are not pruned. Every HTTP coordination creates a mission row,
+and there is no retention policy yet (see `REMAINING_LIMITATIONS.md`).
+
+Limits: the resume path is exercised by tests that construct the crash state explicitly.
+Process-kill testing against a real worker is not done. A checkpoint records what
+happened and does not make an external side effect safe by itself.
+
+## Evidence and consensus (library-level)
+
+`compare_evidence` groups claims by key. Claims from the same source count once. The
+result is `agreed`, `conflicting` (never resolved), or `insufficient`.
+
+`evaluate_consensus` tallies weighted votes. It needs a quorum of distinct voters, and a
+winner needs a strict supermajority of total weight (`threshold` > 0.5). The result is
+`decided`, `no_quorum`, or `no_consensus`. A tie is `no_consensus`. The result names the
+dissenters. Both functions are pure. They are not invoked by `coordinate` automatically,
+and no HTTP route exposes them.
+
+## Metrics
+
+With a `MetricsRegistry` configured, the supervisor records these counters and one
+histogram, all with bounded labels:
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `multi_agent_coordinations_total` | `outcome` | Coordinations that finished, succeeded or failed |
+| `multi_agent_delegations_total` | `state` | Step results by lifecycle state |
+| `multi_agent_budget_exhausted_total` | | Refusals by the supervisor budget |
+| `multi_agent_approval_holds_total` | `reason` | Gated steps held or refused |
+| `multi_agent_clarifications_total` | | Steps parked for clarification |
+| `multi_agent_handoffs_total` | | Handoff requests honoured |
+| `multi_agent_resumes_total` | | Coordinations started by resume |
+| `multi_agent_unknown_outcomes_total` | | Non-idempotent steps recorded as unknown after restart |
+| `multi_agent_coordination_seconds` | | Duration histogram |
+
+They use the existing `MetricsRegistry`, and they appear in `GET /v1/metrics` and
+`GET /v1/metrics/prometheus`.
 
 ## Observability
 
@@ -257,7 +375,9 @@ settings in this change.
 ## Known gaps
 
 See [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md) for the full list. The
-main ones: no independent reviewer agents, no model-assisted selection, no
-persistent coordination state, no token budget at the supervisor, no conflict
-resolution between workers, and no checkpoint-and-resume of an in-flight
-coordination run.
+main ones: no independent reviewer agents, no model-assisted selection, no token or
+cost budget at the supervisor, no automatic conflict resolution between workers
+(conflicts are reported by `compare_evidence`, not resolved), and the new capabilities
+(approval gates, clarification and handoff, resume, shared memory, artifacts, and
+consensus) are library-level. Over HTTP, a coordination is durable and budgeted, but a
+client cannot resume, gate, answer, or hand off a step.
