@@ -304,18 +304,24 @@ close in a later phase.
   arithmetic). A step may declare deterministic `expect` gates over its own
   output (see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md)); a violated gate fails
   the task deterministically with `expectation_failed` and is never retried.
-- Multi-step plans (`agent_core/planning/`, migration v8): at most 20 steps,
-  20 dependencies per step, 20 gate conditions per step, 2 revisions
-  (`MAX_PLAN_REVISIONS`) and 2 repair attempts (`MAX_REPAIR_ATTEMPTS`); steps
-  run in declaration order (no parallel step execution); planning is
-  synchronous per request; a failed gate does not replan automatically.
+- Multi-step plans (`agent_core/planning/`, migrations v8–v10): at most 20
+  steps, 20 dependencies per step, 20 gate conditions per step, 2 revisions
+  (`MAX_PLAN_REVISIONS`) and 2 repair attempts (`MAX_REPAIR_ATTEMPTS`) by
+  default; concurrency, replanning iterations, attempts, token/cost and
+  wall-clock bounds are configurable.  `sequential` plans run in declaration
+  order through one canonical task; `dag` plans execute topologically in
+  bounded parallel batches.  Planning and execution are synchronous per
+  request — there is no background planner queue.  Automatic replanning is
+  DAG-only and opt-in; a failed gate on a sequential plan requires an explicit
+  `revise`.
 - Model-task input: `prompt` (<= 32000 chars), optional `provider`, `model`,
   `max_output_tokens` (1..32000); unknown keys ignored.
 - Schema migrations are append-only (v1 Phase 1, v2 Phase 2, v3 Phase 3
   Increment 1, v4 Phase 3 Increment 2, v5 Phase 3 Increment 3, v6
   `deep_integration_persistence` for `tool_idempotency`, `workflows` and
   `goals`, v7 `persistent_provider_budget_ledger`, v8 `multi_step_plans` for
-  `plans`); no down-migrations. Tasks
+  `plans`, v9 `advanced_planning_state` for DAG/budget/step state, v10
+  `plan_delegation_authority`); no down-migrations. Tasks
   created before v3 are backfilled with one attempt and `normal` priority;
   sessions created before v4 never expire; approvals created before v5
   backfill to risk `high`.

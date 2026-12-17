@@ -73,3 +73,75 @@ def test_supervisor_delegates_verifies_and_fails_over_to_backup() -> None:
     assert report.results["s1"].verified is True
     assert report.results["s1"].attempts == 2
     assert reg.get("a_primary").health == AgentHealth.DEGRADED
+
+
+def test_terminal_worker_failure_does_not_execute_backup_twice() -> None:
+    from agent_core.multi_agent import TerminalDelegationError
+
+    reg = CapabilityRegistry()
+    for agent_id in ("a_primary", "b_backup"):
+        reg.register(
+            AgentProfile(
+                agent_id=agent_id,
+                role=AgentRole.EXECUTOR,
+                capabilities=frozenset({"math", "math.evaluate"}),
+            )
+        )
+    sup = SupervisorAgent("supervisor", reg, AgentMessageBus())
+    calls: list[str] = []
+
+    def executor(agent: AgentProfile, step_id: str, payload) -> str:
+        calls.append(agent.agent_id)
+        raise TerminalDelegationError("worker already executed the tool")
+
+    report = sup.coordinate(
+        [
+            DelegatedStep(
+                step_id="s1",
+                required_capability="math",
+                required_tool="math.evaluate",
+            )
+        ],
+        executor,
+    )
+    assert report.succeeded is False
+    assert calls == ["a_primary"]  # no fail-over after an external side effect
+    assert report.results["s1"].agent_id == "a_primary"
+    assert report.results["s1"].attempts == 1
+
+
+def test_required_tool_filters_capability_candidates() -> None:
+    reg = CapabilityRegistry()
+    reg.register(
+        AgentProfile(
+            agent_id="a_cap_only",
+            role=AgentRole.EXECUTOR,
+            capabilities=frozenset({"math"}),
+        )
+    )
+    reg.register(
+        AgentProfile(
+            agent_id="b_tool",
+            role=AgentRole.EXECUTOR,
+            capabilities=frozenset({"math", "math.evaluate"}),
+        )
+    )
+    sup = SupervisorAgent("supervisor", reg, AgentMessageBus())
+    calls: list[str] = []
+
+    def executor(agent: AgentProfile, step_id: str, payload) -> str:
+        calls.append(agent.agent_id)
+        return "ok"
+
+    report = sup.coordinate(
+        [
+            DelegatedStep(
+                step_id="s1",
+                required_capability="math",
+                required_tool="math.evaluate",
+            )
+        ],
+        executor,
+    )
+    assert report.succeeded is True
+    assert calls == ["b_tool"]

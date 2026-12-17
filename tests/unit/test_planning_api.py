@@ -300,6 +300,63 @@ class TestPlanApi:
         )
         assert status == 200 and body["plan"]["status"] == "ready"
 
+    def test_dag_graph_steps_execute_and_recover_endpoints(self, server: ApiServer) -> None:
+        agent_id, session_id = _agent_and_session(server, ["echo"], name="dag-api")
+        status, created = _req(
+            server,
+            "POST",
+            "/v1/plans",
+            {
+                "goal": "dag api",
+                "strategy": "deterministic",
+                "steps": [
+                    {
+                        "id": "child",
+                        "tool": "echo",
+                        "arguments": {"message": {"$from": "parent", "path": "message"}},
+                        "depends_on": ["parent"],
+                    },
+                    {
+                        "id": "parent",
+                        "tool": "echo",
+                        "arguments": {"message": "parent-output"},
+                    },
+                ],
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "execution_mode": "dag",
+                "max_concurrent": 2,
+            },
+            AUTH,
+        )
+        assert status == 201
+        plan_id = created["plan"]["id"]
+        status, graph = _req(server, "GET", f"/v1/plans/{plan_id}/graph", headers=AUTH)
+        assert status == 200
+        assert graph["graph"]["topological_order"] == ["parent", "child"]
+        assert graph["graph"]["critical_path"]["path"] == ["parent", "child"]
+        status, steps = _req(server, "GET", f"/v1/plans/{plan_id}/steps", headers=AUTH)
+        assert status == 200 and steps["steps"] == [] and steps["count"] == 0
+
+        status, executed = _req(server, "POST", f"/v1/plans/{plan_id}/execute", {}, AUTH)
+        assert status == 200
+        assert executed["plan"]["status"] == "completed"
+        assert executed["task_id"].startswith("tsk_plan_")
+        assert executed["task_status"] == "succeeded"
+        assert executed["completed"] is True
+        assert executed["plan"]["result"]["evaluation"]["passed"] is True
+        status, steps = _req(server, "GET", f"/v1/plans/{plan_id}/steps", headers=AUTH)
+        assert status == 200
+        by_id = {step["step_id"]: step for step in steps["steps"]}
+        assert set(by_id) == {"parent", "child"}
+        assert all(step["status"] == "succeeded" for step in by_id.values())
+        assert by_id["child"]["output"] == {"message": "parent-output"}
+
+        status, recovered = _req(server, "POST", f"/v1/plans/{plan_id}/recover", {}, AUTH)
+        assert status == 200
+        assert recovered["recovered_tasks"] == 0
+        assert recovered["plan"]["status"] == "completed"
+
     def test_cancel_propagates_to_linked_task(self, server: ApiServer) -> None:
         agent_id, session_id = _agent_and_session(
             server, ["mock.publish_report"], name="cancel-task-api"
@@ -370,6 +427,10 @@ class TestPlanScopes:
             ("POST", "/v1/plans", "reasoning:write"),
             ("POST", "/v1/plans/{plan_id}/execute", "reasoning:write"),
             ("POST", "/v1/plans/{plan_id}/revise", "reasoning:write"),
+            ("GET", "/v1/plans/{plan_id}/graph", "reasoning:read"),
+            ("GET", "/v1/plans/{plan_id}/steps", "reasoning:read"),
+            ("POST", "/v1/plans/{plan_id}/replan", "reasoning:write"),
+            ("POST", "/v1/plans/{plan_id}/recover", "reasoning:write"),
             ("POST", "/v1/plans/{plan_id}/cancel", "reasoning:write"),
         ):
             assert policy.required_scope(method, template) == scope
@@ -476,14 +537,21 @@ class TestPlanOwnerScoping:
             self._headers(token),
         )
         assert status == 403
-        status, _ = _req(
-            server,
-            "POST",
-            f"/v1/plans/{theirs['plan']['id']}/cancel",
-            {},
-            self._headers(token),
-        )
-        assert status == 403
+        for method, suffix in (
+            ("POST", "cancel"),
+            ("POST", "replan"),
+            ("POST", "recover"),
+            ("GET", "graph"),
+            ("GET", "steps"),
+        ):
+            status, _ = _req(
+                server,
+                method,
+                f"/v1/plans/{theirs['plan']['id']}/{suffix}",
+                {} if method == "POST" else None,
+                self._headers(token),
+            )
+            assert status == 403, suffix
         # Events for a foreign plan aggregate are refused by the same branch.
         status, _ = _req(
             server,

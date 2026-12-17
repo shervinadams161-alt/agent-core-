@@ -37,7 +37,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import (
@@ -54,6 +54,7 @@ from ..providers.base import (
 )
 from ..providers.router import ModelRouter
 from ..tools.registry import ToolRegistry
+from .budget import BudgetUsage, usage_from_model_usage
 from .spec import (
     MAX_PLAN_STEPS,
     MAX_REPAIR_ATTEMPTS,
@@ -83,6 +84,9 @@ class PlanProposal:
     model: str | None = None
     repair_attempts: int = 0
     transcript: tuple[dict[str, Any], ...] = ()
+    #: Model usage spent producing (and repairing) this proposal.  It is
+    #: included in the plan-scoped budget when the plan is persisted.
+    usage: BudgetUsage = field(default_factory=BudgetUsage)
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +187,7 @@ def _model_instructions(
     tools: Sequence[dict[str, Any]],
     prior_issues: Sequence[VerificationIssue],
     prior_steps: Sequence[PlanStep] | None,
+    delegation_context: str | None = None,
 ) -> str:
     lines = [
         "You are a planning engine. Produce a single JSON object describing an "
@@ -200,6 +205,10 @@ def _model_instructions(
         "- expect: optional deterministic post-condition over the step output: "
         '{"path": "result", "equals": 42} or a list of such conditions. '
         "Operators: equals, exists, contains, in, gte, lte, gt, lt.",
+        "- optional capability OR agent_id: delegate this step to a matching "
+        "worker agent (never both). Use it when the primary agent is not "
+        "granted the tool; the target must have the required capability and "
+        "tool grant.",
         "- rationale: one or two sentences explaining the decomposition.",
         "",
         "Available tools (name: description / input schema):",
@@ -209,6 +218,9 @@ def _model_instructions(
             f"- {tool['name']}: {tool.get('description', '')} "
             f"schema={json.dumps(tool.get('input_schema', {}), sort_keys=True)}"
         )
+    if delegation_context:
+        lines.append("")
+        lines.append(delegation_context)
     lines.append("")
     lines.append(f"Goal:\n{goal}")
     if prior_issues and prior_steps is not None:
@@ -286,6 +298,7 @@ class ModelPlanner:
         prior_steps: Sequence[PlanStep] | None = None,
         request_id: str = "plan",
         metadata: dict[str, Any] | None = None,
+        delegation_context: str | None = None,
     ) -> str:
         """Build the user message text for one planning call."""
         return _model_instructions(
@@ -293,6 +306,7 @@ class ModelPlanner:
             tools=self.tool_catalogue(agent_allowed=agent_allowed),
             prior_issues=prior_issues,
             prior_steps=prior_steps,
+            delegation_context=delegation_context,
         )
 
     def generate(
@@ -304,6 +318,7 @@ class ModelPlanner:
         prior_steps: Sequence[PlanStep] | None = None,
         request_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        delegation_context: str | None = None,
     ) -> tuple[tuple[PlanStep, ...], str, dict[str, Any]]:
         """Call the router once; return ``(steps, rationale, provenance)``."""
         from ..ids import model_request_id
@@ -314,6 +329,7 @@ class ModelPlanner:
             prior_issues=prior_issues,
             prior_steps=prior_steps,
             request_id=request_id or "plan",
+            delegation_context=delegation_context,
         )
         request = ModelRequest(
             request_id=request_id or model_request_id(),
@@ -351,6 +367,7 @@ class ModelPlanner:
             rationale_text = (
                 f"model-generated plan ({routed.decision.provider}/{routed.decision.model})"
             )
+        usage = usage_from_model_usage(routed.response.usage)
         provenance = {
             "provider": routed.decision.provider,
             "model": routed.decision.model,
@@ -358,6 +375,7 @@ class ModelPlanner:
             "explanation": routed.decision.explanation,
             "attempts": routed.attempts,
             "retries": routed.retries,
+            "usage": usage.to_dict(),
         }
         return steps, rationale_text, provenance
 
@@ -373,6 +391,7 @@ def plan_with_repair(
     agent: Any | None = None,
     max_repair_attempts: int = MAX_REPAIR_ATTEMPTS,
     strategy: str = "model",
+    verify_steps: Any | None = None,
 ) -> PlanProposal:
     """Generate → verify → repair, bounded, feeding exact issues back.
 
@@ -389,6 +408,7 @@ def plan_with_repair(
     attempts = max(0, max_repair_attempts) + 1
     last_report: VerificationReport | None = None
     last_meta: dict[str, Any] = {}
+    total_usage = BudgetUsage()
     for attempt in range(attempts):
         try:
             steps, rationale, meta = generator(issues, previous_steps)
@@ -410,7 +430,15 @@ def plan_with_repair(
             continue
         previous_steps = steps
         last_meta = meta
-        report = verifier.verify(steps, agent=agent)
+        raw_usage = meta.get("usage")
+        if isinstance(raw_usage, dict):
+            total_usage = BudgetUsage(
+                tokens=total_usage.tokens + max(0, int(raw_usage.get("tokens") or 0)),
+                cost_usd=total_usage.cost_usd + max(0.0, float(raw_usage.get("cost_usd") or 0.0)),
+            )
+        report = (
+            verify_steps(steps) if verify_steps is not None else verifier.verify(steps, agent=agent)
+        )
         last_report = report
         transcript.append(
             {
@@ -429,6 +457,7 @@ def plan_with_repair(
                 model=meta.get("model"),
                 repair_attempts=attempt,
                 transcript=tuple(transcript),
+                usage=total_usage,
             )
         issues = list(report.issues)
     last_issues = tuple(issues) or (

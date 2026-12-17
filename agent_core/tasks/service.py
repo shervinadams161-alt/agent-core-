@@ -831,7 +831,12 @@ class TaskService:
         """Operator action: retry a scheduled retry immediately."""
         return self.release_retry(task_id, force=True, actor=actor, trace_id=trace_id)
 
-    def recover_interrupted_tasks(self, *, trace_id: str | None = None) -> list[Task]:
+    def recover_interrupted_tasks(
+        self,
+        *,
+        trace_id: str | None = None,
+        task_ids: Sequence[str] | None = None,
+    ) -> list[Task]:
         """Recover tasks left RUNNING by a terminated executor.
 
         Only safe to call when no other executor is running against the same
@@ -839,9 +844,17 @@ class TaskService:
         orphan.  The open attempt is closed as ``interrupted``, unfinished
         steps return to ``pending`` (succeeded checkpoints are kept) and the
         task is either scheduled for retry or failed, depending on its policy.
+
+        ``task_ids`` scopes recovery to one aggregate (for example a plan).
+        Without it the operation is the original process-wide recovery used
+        at startup; with it, unrelated in-flight work is left alone.
         """
         recovered: list[Task] = []
-        for task in self._uow.tasks.list(status=TaskStatus.RUNNING):
+        selected = set(task_ids) if task_ids is not None else None
+        running = self._uow.tasks.list(status=TaskStatus.RUNNING)
+        if selected is not None:
+            running = [task for task in running if task.id in selected]
+        for task in running:
             now = self._clock.now()
             error = {
                 "code": "interrupted",
@@ -888,7 +901,8 @@ class TaskService:
                 )
             )
             recovered.append(updated)
-        self.recover_orphaned_agents(trace_id=trace_id)
+        if selected is None:
+            self.recover_orphaned_agents(trace_id=trace_id)
         return recovered
 
     def recover_orphaned_agents(self, *, trace_id: str | None = None) -> list[str]:

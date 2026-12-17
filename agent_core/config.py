@@ -77,6 +77,14 @@ class Settings:
     budget_max_tokens: int = 100_000
     budget_max_cost_usd: float = 10.0
     budget_fail_on_unknown_pricing: bool = False
+    # ---- Advanced multi-step planning ----
+    planning_max_concurrent_tasks: int = 4
+    planning_max_decomposition_depth: int = 3
+    planning_max_replanning_iterations: int = 2
+    planning_max_step_attempts: int = 1
+    planning_max_plan_tokens: int = 0
+    planning_max_plan_cost_usd: float | None = None
+    planning_max_plan_seconds: float | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -98,6 +106,15 @@ class Settings:
         def _float(name: str, default: str) -> float:
             try:
                 return float(source.get(name, default))
+            except ValueError as exc:
+                raise ConfigError(f"{name} must be a number", details={"field": name}) from exc
+
+        def _optional_float(name: str) -> float | None:
+            raw = source.get(name)
+            if raw is None or not raw.strip():
+                return None
+            try:
+                return float(raw)
             except ValueError as exc:
                 raise ConfigError(f"{name} must be a number", details={"field": name}) from exc
 
@@ -163,6 +180,17 @@ class Settings:
                 default=False,
                 name="AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING",
             ),
+            planning_max_concurrent_tasks=_int("AGENT_CORE_PLANNING_MAX_CONCURRENT_TASKS", "4"),
+            planning_max_decomposition_depth=_int(
+                "AGENT_CORE_PLANNING_MAX_DECOMPOSITION_DEPTH", "3"
+            ),
+            planning_max_replanning_iterations=_int(
+                "AGENT_CORE_PLANNING_MAX_REPLANNING_ITERATIONS", "2"
+            ),
+            planning_max_step_attempts=_int("AGENT_CORE_PLANNING_MAX_STEP_ATTEMPTS", "1"),
+            planning_max_plan_tokens=_int("AGENT_CORE_PLANNING_MAX_PLAN_TOKENS", "0"),
+            planning_max_plan_cost_usd=_optional_float("AGENT_CORE_PLANNING_MAX_PLAN_COST_USD"),
+            planning_max_plan_seconds=_optional_float("AGENT_CORE_PLANNING_MAX_PLAN_SECONDS"),
         )
         settings.validate()
         return settings
@@ -327,6 +355,38 @@ class Settings:
             )
         if not isinstance(self.budget_fail_on_unknown_pricing, bool):
             raise ConfigError("AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING must be a boolean")
+        if not (1 <= self.planning_max_concurrent_tasks <= 32):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_CONCURRENT_TASKS must be 1..32")
+        if not (1 <= self.planning_max_decomposition_depth <= 8):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_DECOMPOSITION_DEPTH must be 1..8")
+        if not (0 <= self.planning_max_replanning_iterations <= 10):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_REPLANNING_ITERATIONS must be 0..10")
+        if not (1 <= self.planning_max_step_attempts <= 5):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_STEP_ATTEMPTS must be 1..5")
+        if (
+            isinstance(self.planning_max_plan_tokens, bool)
+            or not isinstance(self.planning_max_plan_tokens, int)
+            or not (0 <= self.planning_max_plan_tokens <= 1_000_000_000)
+        ):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_PLAN_TOKENS must be 0..1000000000")
+        if self.planning_max_plan_cost_usd is not None and (
+            isinstance(self.planning_max_plan_cost_usd, bool)
+            or not isinstance(self.planning_max_plan_cost_usd, int | float)
+            or not math.isfinite(self.planning_max_plan_cost_usd)
+            or not (0 <= float(self.planning_max_plan_cost_usd) <= 1_000_000)
+        ):
+            raise ConfigError(
+                "AGENT_CORE_PLANNING_MAX_PLAN_COST_USD must be a finite number in 0..1000000"
+            )
+        if self.planning_max_plan_seconds is not None and (
+            isinstance(self.planning_max_plan_seconds, bool)
+            or not isinstance(self.planning_max_plan_seconds, int | float)
+            or not math.isfinite(self.planning_max_plan_seconds)
+            or not (0 < float(self.planning_max_plan_seconds) <= 7 * 24 * 3600)
+        ):
+            raise ConfigError(
+                "AGENT_CORE_PLANNING_MAX_PLAN_SECONDS must be a number in (0, 604800]"
+            )
         self.validate_profile()
 
     def to_public_dict(self, *, include_paths: bool = True) -> dict[str, object]:
@@ -384,6 +444,15 @@ class Settings:
                 "max_tokens": self.budget_max_tokens,
                 "max_cost_usd": self.budget_max_cost_usd,
                 "fail_on_unknown_pricing": self.budget_fail_on_unknown_pricing,
+            },
+            "planning": {
+                "max_concurrent_tasks": self.planning_max_concurrent_tasks,
+                "max_decomposition_depth": self.planning_max_decomposition_depth,
+                "max_replanning_iterations": self.planning_max_replanning_iterations,
+                "max_step_attempts": self.planning_max_step_attempts,
+                "max_plan_tokens": self.planning_max_plan_tokens,
+                "max_plan_cost_usd": self.planning_max_plan_cost_usd,
+                "max_plan_seconds": self.planning_max_plan_seconds,
             },
             "extensions": {
                 "allowlist": list(self.extension_allowlist),

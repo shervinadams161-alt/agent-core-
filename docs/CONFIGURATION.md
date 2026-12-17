@@ -280,6 +280,25 @@ rely on environment-based configuration for credentials.
 | `AGENT_CORE_HYBRID_MEMORY_ENABLED` | `true` | Enable hybrid BM25 + embedding retrieval in model context building. With provider `none`, retrieval is BM25-only. |
 | `AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT` | `0.35` | Finite weight in `[0.0, 1.0]` for embedding similarity in hybrid scoring. |
 
+
+## Advanced multi-step planning
+
+`agent_core/planning/` uses these bounded limits for DAG execution, capability
+based delegation and automatic replanning.  The plan-level token/cost/time
+limits are optional; `0`/unset means that only the global provider budget
+ledger applies.  A plan can also override its token/cost/time budget at
+creation time.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `AGENT_CORE_PLANNING_MAX_CONCURRENT_TASKS` | `4` | Upper bound for a plan's DAG batch size (`1..32`). |
+| `AGENT_CORE_PLANNING_MAX_DECOMPOSITION_DEPTH` | `3` | Maximum accepted `goal_spec.decomposition_depth` (`1..8`). |
+| `AGENT_CORE_PLANNING_MAX_REPLANNING_ITERATIONS` | `2` | Maximum automatic/manual replanning iterations per plan (`0..10`). |
+| `AGENT_CORE_PLANNING_MAX_STEP_ATTEMPTS` | `1` | Task attempts for each materialized plan step (`1..5`). |
+| `AGENT_CORE_PLANNING_MAX_PLAN_TOKENS` | `0` | Default plan-scoped token ceiling (`0..1000000000`; `0` = no plan ceiling). |
+| `AGENT_CORE_PLANNING_MAX_PLAN_COST_USD` | unset | Default plan-scoped USD ceiling (`0..1000000`). |
+| `AGENT_CORE_PLANNING_MAX_PLAN_SECONDS` | unset | Default plan wall-clock deadline in seconds (`0 < value <= 604800`). |
+
 ## Provider budget ledger (`Settings`, migration v7)
 
 The router reserves budget before each provider call and commits it afterwards

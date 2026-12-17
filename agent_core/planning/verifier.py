@@ -175,6 +175,9 @@ class PlanVerifier:
         steps: Sequence[PlanStep],
         *,
         agent: Agent | None = None,
+        agent_by_step: Mapping[str, Agent] | None = None,
+        skip_agent_check: frozenset[str] = frozenset(),
+        allow_forward_dependencies: bool = False,
     ) -> VerificationReport:
         issues: list[VerificationIssue] = []
         if not steps:
@@ -231,7 +234,7 @@ class PlanVerifier:
                     )
                 else:
                     dep_index = ids.index(dep)
-                    if dep_index > index:
+                    if not allow_forward_dependencies and dep_index > index:
                         issues.append(
                             VerificationIssue(
                                 code="dependency_order",
@@ -280,12 +283,17 @@ class PlanVerifier:
                         tool=step.tool,
                     )
                 )
-            if agent is not None and step.tool not in agent.allowed_tools:
+            target_agent = (agent_by_step or {}).get(step.id, agent)
+            if (
+                target_agent is not None
+                and step.id not in skip_agent_check
+                and step.tool not in target_agent.allowed_tools
+            ):
                 issues.append(
                     VerificationIssue(
                         code="tool_not_granted",
                         message=(
-                            f"step {step.id}: agent {agent.id} is not granted tool "
+                            f"step {step.id}: agent {target_agent.id} is not granted tool "
                             f"{step.tool!r}; ask an operator to grant it"
                         ),
                         step_id=step.id,
@@ -299,9 +307,21 @@ class PlanVerifier:
         return VerificationReport(ok=not issues, issues=tuple(issues))
 
     def __call__(
-        self, steps: Sequence[PlanStep], *, agent: Agent | None = None
+        self,
+        steps: Sequence[PlanStep],
+        *,
+        agent: Agent | None = None,
+        agent_by_step: Mapping[str, Agent] | None = None,
+        skip_agent_check: frozenset[str] = frozenset(),
+        allow_forward_dependencies: bool = False,
     ) -> VerificationReport:
-        return self.verify(steps, agent=agent)
+        return self.verify(
+            steps,
+            agent=agent,
+            agent_by_step=agent_by_step,
+            skip_agent_check=skip_agent_check,
+            allow_forward_dependencies=allow_forward_dependencies,
+        )
 
 
 __all__ = ["PlanVerifier"]

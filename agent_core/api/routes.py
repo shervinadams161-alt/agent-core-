@@ -94,6 +94,15 @@ _PLAN_CREATE_KEYS = frozenset(
         "session_id",
         "provider",
         "model",
+        "execution_mode",
+        "max_concurrent",
+        "auto_replan",
+        "max_plan_tokens",
+        "max_plan_cost_usd",
+        "max_plan_seconds",
+        "goal_spec",
+        "success_criteria",
+        "require_clarification",
     }
 )
 _PLAN_REVISE_KEYS = frozenset({"feedback", "steps", "strategy", "rationale", "provider", "model"})
@@ -1711,6 +1720,26 @@ def build_router(container: Container) -> Router:
                 "agent_id and session_id must be supplied together",
                 details={"fields": ["agent_id", "session_id"]},
             )
+        execution_mode = _body_str(body, "execution_mode", default="sequential") or "sequential"
+        if execution_mode not in {"sequential", "dag"}:
+            raise ValidationError(
+                f"unknown execution_mode: {execution_mode}",
+                details={"field": "execution_mode", "allowed": ["dag", "sequential"]},
+            )
+        auto_replan = body.get("auto_replan", False)
+        if not isinstance(auto_replan, bool):
+            raise ValidationError("auto_replan must be a boolean", details={"field": "auto_replan"})
+        require_clarification = body.get("require_clarification", False)
+        if not isinstance(require_clarification, bool):
+            raise ValidationError(
+                "require_clarification must be a boolean",
+                details={"field": "require_clarification"},
+            )
+        criteria = body.get("success_criteria")
+        if criteria is not None and not isinstance(criteria, list):
+            raise ValidationError(
+                "success_criteria must be an array", details={"field": "success_criteria"}
+            )
         plan = planning.create_plan(
             goal,
             steps=steps,
@@ -1722,6 +1751,16 @@ def build_router(container: Container) -> Router:
             provider=_body_str(body, "provider"),
             model=_body_str(body, "model"),
             trace_id=_trace_id(request),
+            execution_mode=execution_mode,
+            max_concurrent=_body_int(body, "max_concurrent"),
+            auto_replan=auto_replan,
+            max_plan_tokens=_body_int(body, "max_plan_tokens"),
+            max_plan_cost_usd=_body_number(body, "max_plan_cost_usd"),
+            max_plan_seconds=_body_number(body, "max_plan_seconds"),
+            goal_spec=_body_dict(body, "goal_spec") or None,
+            success_criteria_checks=criteria,
+            allow_delegation=request.agent_identity is None,
+            require_clarification=require_clarification,
         )
         return json_response({"plan": plan.to_dict()}, status=201)
 
@@ -1761,7 +1800,11 @@ def build_router(container: Container) -> Router:
         )
         payload: dict[str, Any] = {
             "plan": updated.to_dict(),
-            "task_id": updated.task_id,
+            "task_id": (
+                updated.task_id
+                if updated.task_id is not None
+                else (report.task.id if report is not None else None)
+            ),
             "task_status": report.task.status.value if report is not None else None,
             "completed": bool(report.completed) if report is not None else False,
             "pending_approval_id": (
@@ -1789,8 +1832,71 @@ def build_router(container: Container) -> Router:
             provider=_body_str(body, "provider"),
             model=_body_str(body, "model"),
             trace_id=_trace_id(request),
+            allow_delegation=request.agent_identity is None,
         )
         return json_response({"plan": updated.to_dict()})
+
+    def plan_graph(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        plan = _owned_plan(request, request.params["plan_id"])
+        analysis = planning.plan_graph(plan.id)
+        return json_response({"plan_id": plan.id, "revision": plan.revision, "graph": analysis})
+
+    def plan_steps(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        plan = _owned_plan(request, request.params["plan_id"])
+        revision = _query_int(request, "revision")
+        runs = planning.step_runs(plan.id, revision=revision)
+        return json_response(
+            {
+                "plan_id": plan.id,
+                "revision": plan.revision if revision is None else revision,
+                "steps": runs,
+                "count": len(runs),
+            }
+        )
+
+    def replan_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = request.json()
+        unknown = sorted(set(body) - {"feedback", "force"})
+        if unknown:
+            raise ValidationError(
+                f"request body has unknown keys: {unknown}", details={"unknown": unknown}
+            )
+        force = body.get("force", True)
+        if not isinstance(force, bool):
+            raise ValidationError("force must be a boolean", details={"field": "force"})
+        plan = _owned_plan(request, request.params["plan_id"])
+        updated = planning.replan_plan(
+            plan.id,
+            feedback=_body_str(body, "feedback"),
+            trace_id=_trace_id(request),
+            allow_when_disabled=force,
+        )
+        return json_response({"plan": updated.to_dict()})
+
+    def recover_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        plan = _owned_plan(request, request.params["plan_id"])
+        updated, report, recovered = planning.recover_plan(
+            plan.id,
+            trace_id=_trace_id(request),
+            actor=_request_actor(request),
+        )
+        return json_response(
+            {
+                "plan": updated.to_dict(),
+                "recovered_tasks": recovered,
+                "task_id": (
+                    updated.task_id
+                    if updated.task_id is not None
+                    else (report.task.id if report is not None else None)
+                ),
+                "task_status": report.task.status.value if report is not None else None,
+                "completed": bool(report.completed) if report is not None else False,
+            }
+        )
 
     def cancel_plan(request: Request) -> Response:
         planning = _require_service(container.planning, "planning")
@@ -1975,6 +2081,10 @@ def build_router(container: Container) -> Router:
     router.add("POST", "/v1/plans/{plan_id}/execute", execute_plan)
     router.add("POST", "/v1/plans/{plan_id}/revise", revise_plan)
     router.add("POST", "/v1/plans/{plan_id}/cancel", cancel_plan)
+    router.add("GET", "/v1/plans/{plan_id}/graph", plan_graph)
+    router.add("GET", "/v1/plans/{plan_id}/steps", plan_steps)
+    router.add("POST", "/v1/plans/{plan_id}/replan", replan_plan)
+    router.add("POST", "/v1/plans/{plan_id}/recover", recover_plan)
     router.add("GET", "/v1/workflows", list_workflows)
     router.add("POST", "/v1/workflows/{workflow_id}/cancel", cancel_workflow)
     router.add("POST", "/v1/supervisor/coordinate", supervisor_coordinate)

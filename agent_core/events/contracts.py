@@ -83,6 +83,12 @@ class EventType:
     PLAN_CANCELLED = "plan.cancelled"
     PLAN_WAITING_APPROVAL = "plan.waiting_approval"
     PLAN_RETRY_SCHEDULED = "plan.retry_scheduled"
+    PLAN_STEP_STARTED = "plan.step_started"
+    PLAN_STEP_COMPLETED = "plan.step_completed"
+    PLAN_STEP_FAILED = "plan.step_failed"
+    PLAN_STEP_BLOCKED = "plan.step_blocked"
+    PLAN_EVALUATED = "plan.evaluated"
+    PLAN_REPLANNED = "plan.replanned"
 
 
 #: The agent lifecycle, as a stream of named phases.  ``created`` is the
@@ -195,6 +201,12 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.PLAN_CANCELLED,
         EventType.PLAN_WAITING_APPROVAL,
         EventType.PLAN_RETRY_SCHEDULED,
+        EventType.PLAN_STEP_STARTED,
+        EventType.PLAN_STEP_COMPLETED,
+        EventType.PLAN_STEP_FAILED,
+        EventType.PLAN_STEP_BLOCKED,
+        EventType.PLAN_EVALUATED,
+        EventType.PLAN_REPLANNED,
     ),
 }
 

@@ -42,7 +42,14 @@ from .persistence.database import SqliteDatabase
 from .persistence.memory_store import SqliteMemoryStore
 from .persistence.migrations import apply_migrations
 from .persistence.repositories import SqliteUnitOfWork
-from .planning import PlanExecutor, PlanningService, PlanVerifier, SqlitePlanStore
+from .planning import (
+    DagPlanExecutor,
+    PlanExecutor,
+    PlanningLimits,
+    PlanningService,
+    PlanVerifier,
+    SqlitePlanStore,
+)
 from .providers.anthropic import DEFAULT_ANTHROPIC_MODELS, AnthropicProvider
 from .providers.base import ModelCapabilities, ModelProvider, ModelSpec
 from .providers.config import (
@@ -509,6 +516,19 @@ def build_container(
         # running task is not necessarily an orphan.
         recover_on_start=False,
     )
+    capability_registry = CapabilityRegistry()
+    agent_bus = AgentMessageBus(events=events)
+    supervisor = SupervisorAgent("supervisor", capability_registry, agent_bus, events=events)
+    planning_limits = PlanningLimits(
+        max_steps=20,
+        max_decomposition_depth=settings.planning_max_decomposition_depth,
+        max_concurrent_tasks=settings.planning_max_concurrent_tasks,
+        max_replanning_iterations=settings.planning_max_replanning_iterations,
+        max_step_attempts=settings.planning_max_step_attempts,
+        max_plan_tokens=settings.planning_max_plan_tokens,
+        max_plan_cost_usd=settings.planning_max_plan_cost_usd,
+        max_plan_seconds=settings.planning_max_plan_seconds,
+    )
     plan_executor = PlanExecutor(
         store=plan_store,
         tasks=tasks,
@@ -520,7 +540,27 @@ def build_container(
         verifier=PlanVerifier.from_registry(tool_registry),
         clock=clock,
         logger=log,
+        registry=tool_registry,
     )
+    dag_executor = DagPlanExecutor(
+        store=plan_store,
+        tasks=tasks,
+        runtime=runtime,
+        agents=agents,
+        sessions=sessions,
+        approvals=approvals,
+        events=events,
+        verifier=PlanVerifier.from_registry(tool_registry),
+        resolver=plan_executor._resolve_agent,
+        limits=planning_limits,
+        supervisor=supervisor,
+        model_invocations=uow.model_invocations,
+        budget_ledger=budget_ledger,
+        clock=clock,
+        logger=log,
+        registry=tool_registry,
+    )
+    plan_executor.set_dag_executor(dag_executor)
     planning = PlanningService(
         store=plan_store,
         registry=tool_registry,
@@ -532,12 +572,13 @@ def build_container(
         logger=log,
         model_max_output_tokens=min(2048, max(1024, settings.model_max_output_tokens)),
         model_timeout_seconds=settings.model_timeout_seconds,
+        limits=planning_limits,
+        budget_ledger=budget_ledger,
+        model_invocations=uow.model_invocations,
     )
     goal_manager = GoalManager()
     planning_engine = PlanningEngine(ReasoningConfig())
     plan_orchestrator = ThreadPoolPlanOrchestrator()
-    capability_registry = CapabilityRegistry()
-    agent_bus = AgentMessageBus(events=events)
     return Container(
         settings=settings,
         db=db,
@@ -601,7 +642,7 @@ def build_container(
         memory_consolidator=memory_consolidator,
         capability_registry=capability_registry,
         agent_bus=agent_bus,
-        supervisor=SupervisorAgent("supervisor", capability_registry, agent_bus, events=events),
+        supervisor=supervisor,
         workflow_store=workflow_store,
         workflow_engine=WorkflowEngine(store=workflow_store, idempotency_store=tool_idempotency),
         plan_store=plan_store,

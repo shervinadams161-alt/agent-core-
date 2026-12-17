@@ -527,7 +527,7 @@ class TestPlanStoreAndMigration:
             conn.commit()
             conn.close()
             assert current_schema_version(db) == 7
-            assert apply_migrations(db) == 8
+            assert apply_migrations(db) == 10
             tables = {
                 r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")
             }
@@ -541,7 +541,11 @@ class TestPlanStoreAndMigration:
                 "idx_plans_agent",
                 "idx_plans_task",
             } <= indexes
-            assert apply_migrations(db) == 8  # idempotent
+            tables = {
+                r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            assert "plan_steps" in tables
+            assert apply_migrations(db) == 10  # idempotent
         finally:
             db.close()
 
@@ -892,6 +896,12 @@ class TestPlanningEvents:
             EventType.PLAN_CANCELLED,
             EventType.PLAN_WAITING_APPROVAL,
             EventType.PLAN_RETRY_SCHEDULED,
+            EventType.PLAN_STEP_STARTED,
+            EventType.PLAN_STEP_COMPLETED,
+            EventType.PLAN_STEP_FAILED,
+            EventType.PLAN_STEP_BLOCKED,
+            EventType.PLAN_EVALUATED,
+            EventType.PLAN_REPLANNED,
         }
         for category, types in AUDIT_CATEGORIES.items():
             if category != "planning":

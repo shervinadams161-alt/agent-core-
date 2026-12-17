@@ -61,6 +61,10 @@ class AuthorizationPolicy:
         ("POST", "/v1/plans/{plan_id}/execute"): "reasoning:write",
         ("POST", "/v1/plans/{plan_id}/revise"): "reasoning:write",
         ("POST", "/v1/plans/{plan_id}/cancel"): "reasoning:write",
+        ("GET", "/v1/plans/{plan_id}/graph"): "reasoning:read",
+        ("GET", "/v1/plans/{plan_id}/steps"): "reasoning:read",
+        ("POST", "/v1/plans/{plan_id}/replan"): "reasoning:write",
+        ("POST", "/v1/plans/{plan_id}/recover"): "reasoning:write",
         # Workflows
         ("GET", "/v1/workflows"): "workflow:read",
         ("POST", "/v1/workflows"): "workflow:run",

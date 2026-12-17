@@ -318,6 +318,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/TECHNICAL_RESEARCH.md`](docs/TECHNICAL_RESEARCH.md) | technical research behind the remediation decisions |
 | [`docs/REMEDIATION_PLAN.md`](docs/REMEDIATION_PLAN.md) | remediation plan, executed changes and verification |
 | [`docs/PLANNING_ENGINE.md`](docs/PLANNING_ENGINE.md) | multi-step planning engine: verified DAG plans, deterministic verifier, bounded repair, gates, API |
+| [`docs/ADVANCED_ARCHITECTURE.md`](docs/ADVANCED_ARCHITECTURE.md) | integrated architecture map, reliability invariants, crash windows, and external-research traceability |
 
 ## Constraints honored
 

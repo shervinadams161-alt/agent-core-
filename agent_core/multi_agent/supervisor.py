@@ -23,11 +23,24 @@ WorkerExecutor = Callable[[AgentProfile, str, Mapping[str, Any]], str]
 ResultVerifier = Callable[[str, str], bool]
 
 
+class TerminalDelegationError(DelegationError):
+    """The selected worker reached a terminal outcome; do not fail over.
+
+    Once a worker has started a task (and potentially caused external effects)
+    the supervisor must not repeat it on another agent.  The executor keeps
+    the captured outcome and the DAG scheduler surfaces that failure.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class DelegatedStep:
     step_id: str
     required_capability: str
     payload: Mapping[str, Any] = field(default_factory=dict)
+    #: Optional tool grant a worker must hold in addition to the capability.
+    #: The capability registry models both as capabilities, so filtering here
+    #: prevents a supervisor from choosing an agent that will fail preflight.
+    required_tool: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +90,12 @@ class SupervisorAgent:
 
         def _run_step(step: DelegatedStep) -> DelegationResult:
             candidates = self.registry.discover(required_capability=step.required_capability)
+            if step.required_tool:
+                candidates = [
+                    candidate
+                    for candidate in candidates
+                    if step.required_tool in candidate.capabilities
+                ]
             if not candidates:
                 return DelegationResult(
                     step_id=step.step_id,
@@ -86,7 +105,11 @@ class SupervisorAgent:
                     attempts=0,
                 )
             last_error = "delegation failed"
+            attempts = 0
+            attempted_agent_id = candidates[0].agent_id
             for attempt_idx, candidate in enumerate(candidates, start=1):
+                attempts = attempt_idx
+                attempted_agent_id = candidate.agent_id
                 try:
                     self.policy.validate_delegation(candidate, depth=depth)
                     req_msg = AgentMessage(
@@ -123,12 +146,14 @@ class SupervisorAgent:
                 except Exception as exc:
                     last_error = str(exc) or type(exc).__name__
                     self.registry.record_failure(candidate.agent_id)
+                    if isinstance(exc, TerminalDelegationError):
+                        break
             return DelegationResult(
                 step_id=step.step_id,
-                agent_id=candidates[-1].agent_id,
+                agent_id=attempted_agent_id,
                 succeeded=False,
                 error=last_error,
-                attempts=len(candidates),
+                attempts=attempts,
             )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=self._max_workers) as pool:

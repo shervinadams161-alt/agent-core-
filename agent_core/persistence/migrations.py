@@ -454,6 +454,55 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX idx_plans_task ON plans(task_id)",
         ),
     ),
+    Migration(
+        version=9,
+        name="advanced_planning_state",
+        sql=(
+            # Plan-level execution/replanning/evaluation state.  Existing rows
+            # keep deterministic defaults and remain backward compatible.
+            "ALTER TABLE plans ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'sequential'",
+            "ALTER TABLE plans ADD COLUMN max_concurrent INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE plans ADD COLUMN replanning_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE plans ADD COLUMN evaluation_json TEXT",
+            "ALTER TABLE plans ADD COLUMN budget_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE plans ADD COLUMN deadline_at TEXT",
+            "ALTER TABLE plans ADD COLUMN goal_spec_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE plans ADD COLUMN auto_replan INTEGER NOT NULL DEFAULT 0",
+            """
+            CREATE TABLE plan_steps (
+                plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                step_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                task_id TEXT,
+                agent_id TEXT,
+                approval_id TEXT,
+                output_json TEXT,
+                error_json TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT,
+                ended_at TEXT,
+                preserved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (plan_id, revision, step_id)
+            )
+            """,
+            "CREATE INDEX idx_plan_steps_plan_revision ON plan_steps(plan_id, revision)",
+            "CREATE INDEX idx_plan_steps_status ON plan_steps(status)",
+            "CREATE INDEX idx_plan_steps_task ON plan_steps(task_id)",
+            "CREATE INDEX idx_plans_replanning ON plans(replanning_count)",
+        ),
+    ),
+    Migration(
+        version=10,
+        name="plan_delegation_authority",
+        sql=(
+            # Authority is a first-class plan attribute, not advisory goal
+            # metadata: automatic replanning must not widen it.
+            "ALTER TABLE plans ADD COLUMN delegation_allowed INTEGER NOT NULL DEFAULT 1",
+        ),
+    ),
 )
 
 

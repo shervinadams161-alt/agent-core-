@@ -396,7 +396,7 @@ levels existed backfill to the conservative level).
 | `providers/` | `ModelProvider` protocol, request/response models, `MockProvider`, `AnthropicProvider`, `GeminiProvider` (Google AI Studio; both stdlib HTTP + SSE), `ProviderRegistry` with health, `ModelRouter` (deterministic selection, capabilities, explicit fallback, bounded retries), retry policy, HTTP transport abstraction | Contain agent/task business rules; decide permissions |
 | `context/` | Phase 1 structural `ExecutionContext` + Phase 2 `ModelContextBuilder` (token budget, truncation strategies, secret redaction) | Persist state; call providers |
 | `tasks/proposals.py` | Persist model tool-call proposals, ordered per task, CAS status transitions, cancellation | Execute proposals |
-| `planning/` | Multi-step planning engine: verified DAG plans (`spec.py`, deterministic `verifier.py`), deterministic/model planners with bounded repair (`planner.py`), SQLite plan store (`store.py`, migration v8), task compilation and execution (`execution.py`), `PlanningService` (`service.py`); see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) | Execute tools directly; bypass the permission/approval gate |
+| `planning/` | Multi-step planning engine: verified plans (`spec.py`, deterministic `verifier.py`), deterministic/model planners with bounded repair (`planner.py`), `PlanGraph` over the reasoning `DependencyGraph` (`graph.py`), SQLite plan/step store (`store.py`, migrations v8–v10), sequential task compilation (`execution.py`), bounded DAG scheduling (`dag_executor.py`), success-preserving atomic replanning (`replanning.py`), goal/evaluation contracts and plan budgets; see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) and [`ADVANCED_ARCHITECTURE.md`](ADVANCED_ARCHITECTURE.md) | Execute tools directly; bypass the permission/approval gate; maintain a second task runtime |
 | `observability/` | Structured JSON logger, centralized redaction (`redaction.py`), request identity (`context.py`), `Tracer` with trace ids and timed spans, in-process metrics + Prometheus exposition (`metrics.py`), persisted statistics (`statistics.py`), rate limiter (`ratelimit.py`), diagnostics (`diagnostics.py`) | Ship to external collectors; hold domain state |
 | `api/` | Versioned `/v1` HTTP surface, request id, rate limit, auth, body-size limit, paging (`pagination.py`), declarative route table + OpenAPI (`openapi.py`), JSON error mapping, CLI | Contain domain logic |
 | `lifecycle/` | Immutable transition tables + `StateMachine.require` | Mutate entities |
@@ -609,7 +609,9 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   agent's task can wait for another agent's task to succeed; an agent runs at
   most `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` tasks at once and different
   agents run concurrently in the worker. Delegation, agent-to-agent messaging
-  and shared planning are still not implemented.
+  and shared planning are still not implemented.  The planning control plane
+itself now supports verified DAG scheduling and bounded replanning; it is not
+an unbounded autonomous loop.
 
 
 ## Deep Integration & Architecture Repair (Phase 2)

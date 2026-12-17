@@ -26,13 +26,26 @@ No new environment variables: the limits are constants in
 
 from __future__ import annotations
 
-from agent_core.planning.execution import PlanExecutor
+from agent_core.planning.budget import (
+    BudgetUsage,
+    PlanBudget,
+    budget_from_record,
+    usage_from_invocations,
+    usage_from_model_usage,
+)
+from agent_core.planning.dag_executor import DagPlanExecutor, step_task_id
+from agent_core.planning.evaluation import EvaluationCheck, PlanEvaluation, evaluate_plan
+from agent_core.planning.execution import PlanExecutor, plan_task_id
+from agent_core.planning.goal import GoalSpec, understand_goal
+from agent_core.planning.graph import CriticalPath, PlanGraph, analyze_steps
+from agent_core.planning.limits import PlanningLimits
 from agent_core.planning.planner import (
     DeterministicPlanner,
     ModelPlanner,
     PlanProposal,
     plan_with_repair,
 )
+from agent_core.planning.replanning import PlanReplanner, ReplanGenerator
 from agent_core.planning.service import (
     STRATEGY_AUTO,
     STRATEGY_DETERMINISTIC,
@@ -67,19 +80,38 @@ __all__ = [
     "STRATEGY_MODEL",
     "TERMINAL_PLAN_STATUSES",
     "VALID_STRATEGIES",
+    "BudgetUsage",
+    "CriticalPath",
+    "DagPlanExecutor",
     "DeterministicPlanner",
+    "EvaluationCheck",
+    "GoalSpec",
     "ModelPlanner",
+    "PlanBudget",
+    "PlanEvaluation",
     "PlanExecutor",
+    "PlanGraph",
     "PlanProposal",
     "PlanRecord",
+    "PlanReplanner",
     "PlanRevisionSummary",
     "PlanStatus",
     "PlanStep",
     "PlanVerifier",
+    "PlanningLimits",
     "PlanningService",
+    "ReplanGenerator",
     "SqlitePlanStore",
     "VerificationIssue",
     "VerificationReport",
+    "analyze_steps",
+    "budget_from_record",
+    "evaluate_plan",
     "parse_plan_steps",
+    "plan_task_id",
     "plan_with_repair",
+    "step_task_id",
+    "understand_goal",
+    "usage_from_invocations",
+    "usage_from_model_usage",
 ]

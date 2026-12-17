@@ -38,32 +38,51 @@ grant revoked after the plan was created stops the plan before anything runs.
 | `agent_core/planning/spec.py` | Contracts: `PlanStep`, `PlanRecord`, `PlanStatus`, `PlanRevisionSummary`, `VerificationIssue`, `VerificationReport`, step-array parsing (`parse_plan_steps`), limits (`MAX_PLAN_STEPS = 20`, `MAX_PLAN_REVISIONS = 2`, `MAX_REPAIR_ATTEMPTS = 2`) |
 | `agent_core/planning/verifier.py` | Deterministic `PlanVerifier` (no I/O, no clock, no randomness) |
 | `agent_core/planning/planner.py` | `DeterministicPlanner`, `ModelPlanner`, and the bounded `plan_with_repair` loop |
-| `agent_core/planning/store.py` | `SqlitePlanStore`: whole-plan JSON documents in the `plans` table (migration v8), optimistic on `(id, revision)` |
-| `agent_core/planning/execution.py` | `PlanExecutor`: compile → task → enqueue → runtime; mirror the task outcome into the plan; cancel the linked task |
-| `agent_core/planning/service.py` | `PlanningService`: `propose`, `create_plan`, `get_plan`, `list_plans`, `revise_plan`, `execute_plan`, `cancel_plan` |
+| `agent_core/planning/store.py` | `SqlitePlanStore`: whole-plan JSON documents in `plans` and per-step rows in `plan_steps` (migrations v8–v10), optimistic on `(id, revision, updated_at)` |
+| `agent_core/planning/execution.py` | `PlanExecutor`: the sequential task-materialization path; delegates DAG plans to `DagPlanExecutor` |
+| `agent_core/planning/dag_executor.py` | `DagPlanExecutor`: priority/resource-aware parallel batches, durable step state, failure propagation, resume, delegation and bounded auto-replanning |
+| `agent_core/planning/graph.py` | `PlanGraph`: adapter over the existing reasoning `DependencyGraph` for topological order, resource batches, critical path and failure blast radius |
+| `agent_core/planning/replanning.py` | `PlanReplanner`: partial re-planning of the failed subgraph while preserving successful and independent work |
+| `agent_core/planning/goal.py` | Structured goal understanding, constraints, success criteria and clarification questions |
+| `agent_core/planning/budget.py` | Plan-scoped token/cost/deadline guard backed by the global `BudgetLedger` |
+| `agent_core/planning/evaluation.py` | Deterministic evaluation of persisted outcomes against success criteria |
+| `agent_core/planning/service.py` | `PlanningService`: `propose`, `create_plan`, `get_plan`, `list_plans`, `revise_plan`, `execute_plan`, `replan_plan`, `recover_plan`, `cancel_plan` |
 | `agent_core/tasks/step_gates.py` | The `expect` gate language (shared by the plan verifier, the task parser and the runtime) |
 | `agent_core/tasks/plan.py` | Canonical step contract extended with optional `expect` gates |
 
-There are **no new environment variables**: the limits are constants in
-`agent_core/planning/spec.py`.
+Planning limits are configurable through the planning environment variables
+documented in [`CONFIGURATION.md`](CONFIGURATION.md).
 
 ## Plan contract
 
-A plan step is the canonical task step plus nothing new:
+A plan step is the canonical task step plus optional scheduling/delegation
+metadata:
 
 ```json
 {"id": "draft", "tool": "echo", "arguments": {"message": "..."},
- "depends_on": [], "expect": {"path": "message", "exists": true}}
+ "depends_on": [], "expect": {"path": "message", "exists": true},
+ "priority": 50, "estimated_seconds": 1.0, "resources": {"network": 1},
+ "capability": "research", "agent_id": null}
 ```
+
+`capability` (resolved through the existing `SupervisorAgent`) and `agent_id`
+(a specific worker) are mutually exclusive.  Delegated steps are still
+verified against the selected worker's live tool grants, and an agent-token
+plan cannot widen its authority by delegating to another agent.
 
 * `id` — `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, unique inside the plan.
 * `tool` — a registered tool; must be enabled, granted to the bound agent (when
   one is bound) and the arguments must satisfy the tool's declared input
   schema.
-* `depends_on` — ids of **earlier** steps.  The runtime executes steps in
-  declaration order, so the verifier rejects any dependency declared later
-  (`dependency_order`) with the exact offending step id; the repair loop
-  reorders the steps.
+* `depends_on` — ids of steps that must succeed first.  In `sequential` mode
+  they must be declared earlier because the canonical runtime executes in
+  declaration order (`dependency_order`); in `dag` mode forward references are
+  accepted and `PlanGraph` computes the actual topological execution order.
+* `priority` — higher values are selected first among ready steps.
+* `estimated_seconds` / `resources` — used by the DAG critical-path analysis
+  and resource-aware batch packing.  Resource capacity defaults to the
+  largest per-step demand, so every step is individually schedulable while
+  conflicting steps are serialized.
 * `arguments` — a `$from` reference leaf (`{"$from": "step", "path": "a.b"}`)
   may stand wherever a value is allowed; it must name a step declared in
   `depends_on`.  During verification a reference leaf is replaced by a
@@ -132,20 +151,25 @@ Model calls go through the same `ModelRouter` as every other model request
 (deterministic selection, capability requirements, bounded retries, fallback
 policy); the planner's response is a proposal, never a tool invocation.
 
-## Persistence (migration v8)
+## Persistence (migrations v8–v10)
 
 `plans` (migration v8, `multi_step_plans`) stores one row per plan: `id`,
 `goal`, `status`, `revision`, `strategy`, the current `steps_json`, the
 `verification_json`, the `history_json` (one `PlanRevisionSummary` per
 revision), the ownership/binding columns (`owner_agent_id`, `agent_id`,
 `session_id`), the execution linkage (`task_id`, `pending_approval_id`,
-`error`, `result`) and timestamps.  `SqlitePlanStore.save` is a
-compare-and-set on `(id, revision)`, so a revision write and an executor
-status write cannot overwrite each other.
+`error`, `result`) and timestamps.  Migration v9 adds the execution mode, concurrency, replanning counters,
+evaluation, plan budget, deadline, structured goal and `plan_steps` state.
+Migration v10 records `delegation_allowed`, preserving the creator's authority
+boundary across automatic replanning.  `SqlitePlanStore.save` is a
+compare-and-set on `(id, revision, updated_at)`, so a revision write and an
+executor status write cannot overwrite each other.
 
 ## Execution
 
-`PlanExecutor.execute`:
+`PlanExecutor.execute` uses the original sequential path for
+`execution_mode = "sequential"`; DAG plans are handled by `DagPlanExecutor`.
+The sequential path:
 
 1. refuses a terminal plan (`409`) or a plan whose task is currently `running`
    (`409`);
@@ -171,6 +195,36 @@ approval decision (the pending approval is reported while undecided); a
 approvals, proposals and not-started steps are cancelled by the canonical task
 service) and then marks the plan `cancelled`.
 
+### DAG execution (`execution_mode = "dag"`)
+
+The DAG scheduler never invokes tools itself.  Every step is materialized as a
+one-step canonical task and executed by `SequentialRuntime`, so permissions,
+approvals, idempotency, retries, timeouts, checkpoints and audit behavior stay
+identical to any other task.  Around that canonical path it adds:
+
+* priority- and resource-aware batches bounded by `max_concurrent` and the
+  configured planning concurrency limit;
+* durable `plan_steps` rows, resume after approval/retry/restart, and
+  per-step checkpoints;
+* failure propagation to descendants while independent branches continue;
+* capability-based delegation through `SupervisorAgent`, with explicit worker
+  tool-grant checks and no failover after a worker has executed a step (which
+  avoids duplicate external effects);
+* plan-scoped token/cost/deadline admission backed by the global
+  `BudgetLedger`;
+* automatic replanning of the failed subgraph when `auto_replan = true`,
+  bounded by `AGENT_CORE_PLANNING_MAX_REPLANNING_ITERATIONS` and
+  `MAX_PLAN_REVISIONS`.
+
+A step failure does not immediately stop healthy independent work: the
+scheduler first runs remaining ready branches, then replans when no runnable
+independent work remains.  A replan carries forward successful steps and
+unaffected pending steps; descendants of the failed step are part of the
+replacement set.  The result is re-verified against live registry/grant state
+before execution continues.  If no valid replacement can be produced, the
+original revision remains authoritative and the plan fails with its persisted
+error rather than silently continuing.
+
 ## Revision
 
 `revise_plan` replaces the step list with a new revision (`plan.revision + 1`)
@@ -185,9 +239,45 @@ and returns the plan to `ready` with `task_id = null`:
   verification and repair loop applies, and the history entry records the
   feedback, strategy, provider/model and repair count.
 
+## Dynamic replanning and recovery
+
+`replan_plan` is the explicit operator/API form of the same partial-replan
+operation used automatically during DAG execution.  With `force = true` it
+may also replan a plan that did not opt into `auto_replan`; it still respects
+the replanning/revision bounds.  A replan never modifies a successful step and
+never drops an unaffected pending branch.
+
+`recover_plan` reconciles `plan_steps` rows left `RUNNING` by a terminated
+executor with canonical task state, then resumes safe work.  A task that is
+already running or whose outcome is uncertain is not executed twice.
+Recovery is scoped to the plan's deterministic task ids, so it never claims
+running tasks that belong to another plan or session.
+
+### Deterministic task identity and atomic revisions
+
+Both execution paths derive canonical task identity from immutable plan
+coordinates instead of persisting a random id only after creation:
+
+* sequential: `tsk_plan_<sha256(plan_id, revision, "plan-task")[:32]>`;
+* DAG step: `tsk_plan_<sha256(plan_id, revision, step_id)[:32]>`.
+
+`TaskService.create` accepts that id, returns the existing row for the same
+request and rejects reuse for a different request.  If a process dies after
+task creation but before the plan/step linkage write, the next execute or
+recover call rediscovers the same task and adopts its state rather than
+repeating the work.  A `RUNNING` task is left for explicit recovery instead of
+being executed by a second owner.
+
+A dynamic replan writes the new plan revision and all preserved/pending
+`plan_steps` rows in one SQLite transaction (`save_with_step_runs`).  A crash
+cannot therefore expose a new revision whose successful sibling checkpoints
+were lost.  Plan budget rows also persist `revision_base_usage`, so
+reconstructing current usage from canonical model-invocation records is
+idempotent across a crash.
+
 ## API
 
-Six bearer routes, scoped `reasoning:read` for `GET` and `reasoning:write`
+Ten bearer routes, scoped `reasoning:read` for `GET` and `reasoning:write`
 for `POST` (see [`API.md`](API.md) for the full contract):
 
 | Method | Path |
@@ -197,6 +287,10 @@ for `POST` (see [`API.md`](API.md) for the full contract):
 | `GET` | `/v1/plans/{plan_id}` |
 | `POST` | `/v1/plans/{plan_id}/execute` |
 | `POST` | `/v1/plans/{plan_id}/revise` |
+| `GET` | `/v1/plans/{plan_id}/graph` |
+| `GET` | `/v1/plans/{plan_id}/steps` |
+| `POST` | `/v1/plans/{plan_id}/replan` |
+| `POST` | `/v1/plans/{plan_id}/recover` |
 | `POST` | `/v1/plans/{plan_id}/cancel` |
 
 With an agent token every plan is owner-scoped: listing returns only the
@@ -216,6 +310,12 @@ against the plan owner, and the `planning` audit category
 | `plan.failed` | the plan's task failed or timed out |
 | `plan.waiting_approval` | execution parked on a pending approval |
 | `plan.retry_scheduled` | a transient failure scheduled a retry |
+| `plan.step_started` | a DAG step started |
+| `plan.step_completed` | a DAG step succeeded |
+| `plan.step_failed` | a DAG step failed |
+| `plan.step_blocked` | a DAG step was blocked by a failed dependency |
+| `plan.evaluated` | deterministic success-criteria evaluation finished |
+| `plan.replanned` | a bounded replan produced a new revision |
 | `plan.cancelled` | the plan was cancelled |
 
 The `planning` audit category groups exactly these event types; it is the
@@ -226,9 +326,11 @@ ninth audit category (`AUDIT_CATEGORIES`).
 * plans are bounded to 20 steps, 20 dependencies per step, 20 gate conditions
   per step, 2 revisions and 2 repair attempts;
 * planning is synchronous per request — there is no background planner queue;
-* gate failure is terminal for the plan execution (no automatic replan): the
-  operator or caller decides whether to `revise` and `execute` again;
-* there is no parallel step execution — steps run in declaration order, with
-  independent branches allowed to interleave only in that order;
+* `sequential` execution has no automatic replan; `dag` execution replans only
+  when the plan opted in (or the operator calls `replan`);
+* automatic replanning is bounded and deterministic verification remains
+  authoritative; a replacement can never modify a preserved successful step;
+* parallel execution is available only through `execution_mode = "dag"`;
+  resource constraints serialize conflicting steps even inside a batch;
 * a plan's step list is immutable once persisted; every change is a new
   revision.

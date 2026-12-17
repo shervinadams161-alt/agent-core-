@@ -912,8 +912,21 @@ indistinguishable from a missing one (`404`).
  "strategy": "auto | deterministic | model",
  "rationale": "optional rationale for explicit steps",
  "agent_id": "agt_…", "session_id": "ses_…",
- "provider": "optional model provider hint", "model": "optional model hint"}
+ "provider": "optional model provider hint", "model": "optional model hint",
+ "execution_mode": "sequential | dag", "max_concurrent": 4,
+ "auto_replan": false,
+ "max_plan_tokens": 0, "max_plan_cost_usd": null, "max_plan_seconds": null,
+ "goal_spec": {"constraints": ["…"], "success_criteria": ["…"]},
+ "success_criteria": [{"type": "all_steps"}],
+ "require_clarification": false}
 ```
+
+`execution_mode = "dag"` enables dependency scheduling.  Steps may also carry
+`capability` (a worker capability) or `agent_id` (a specific worker) for
+supervisor-mediated delegation, plus scheduling hints `priority`,
+`estimated_seconds` and `resources`.  An agent token cannot delegate to a
+different agent; operator-created plans persist that authority boundary and
+automatic replanning cannot broaden it.
 
 * `strategy` — `deterministic` (explicit `steps`, or the goal split on explicit
   separators into a linear chain of `echo` steps), `model` (a model-generated
@@ -922,12 +935,14 @@ indistinguishable from a missing one (`404`).
   when the model cannot be used at all).  Supplying `steps` always means
   `deterministic`.
 * A step contract is the canonical one (`id`, `tool`, `arguments`,
-  `depends_on`, `expect`) with two plan-level rules the verifier enforces:
-  every `depends_on` entry must name an **earlier** step (the runtime executes
-  in declaration order), and the tool must be registered, enabled, granted to
-  the bound agent (when `agent_id` is given) and the arguments must match the
-  tool's input schema.  A `$from` reference leaf is tolerated wherever a value
-  is allowed.
+  `depends_on`, `expect`) plus plan-level verification: dependencies must
+  name existing steps and form an acyclic graph, and the tool must be
+  registered, enabled, granted to the bound agent (when `agent_id` is given)
+  and the arguments must match the tool's input schema.  In `sequential` mode
+  dependencies must also point to **earlier** steps because the canonical
+  runtime executes in declaration order; `dag` mode accepts forward references
+  and executes topologically.  A `$from` reference leaf is tolerated wherever
+  a value is allowed.
 * An unrepairable candidate is **never** persisted or executed: the response
   is `422` with `error.code = "plan_invalid"` and `details` carrying `issues[]`
   (one `{code, message, step_id?, path?, tool?}` per verification failure),
@@ -951,13 +966,20 @@ indistinguishable from a missing one (`404`).
               "task_id": null, "outcome": null, "created_at": "…Z"}],
  "owner_agent_id": "agt_…", "agent_id": "agt_…", "session_id": "ses_…",
  "task_id": null, "pending_approval_id": null, "error": null, "result": null,
+ "execution_mode": "dag", "max_concurrent": 4, "auto_replan": false,
+ "delegation_allowed": true, "replanning_count": 0,
+ "budget": {"max_tokens": 0, "max_cost_usd": null,
+            "usage": {"tokens": 0, "cost_usd": 0},
+            "revision_base_usage": {"tokens": 0, "cost_usd": 0}},
+ "deadline_at": null, "goal_spec": {...}, "evaluation": null,
  "created_at": "…Z", "updated_at": "…Z"}
 ```
 
 Status values: `ready`, `executing`, `waiting_approval`, `retry_scheduled`,
-`completed`, `failed`, `cancelled`.  The last four are terminal except that a
-`failed` or `cancelled` plan may be **revised** (a new revision returns it to
-`ready` with a fresh task); a `completed` plan cannot be revised.
+`completed`, `failed`, `cancelled`.  `completed`, `failed` and `cancelled` are
+terminal; a `failed` or `cancelled` plan may be **revised** (a new revision
+returns it to `ready` with a fresh deterministic task id), while a `completed`
+plan cannot be revised.
 
 ### `GET /v1/plans?status=…&agent_id=…&limit=…&offset=…` · `GET /v1/plans/{plan_id}`
 
@@ -984,10 +1006,14 @@ concurrent execution → `409`.
 "completed": bool, "pending_approval_id": "apr_…" | null,
 "tool_executions": [...]}`
 
-The plan mirrors the task outcome: `completed` (with `result = {steps_executed,
-outputs}`), `failed` (with `error`, e.g. `expectation_failed` for a violated
-`expect` gate), `waiting_approval` (with `pending_approval_id`),
-`retry_scheduled`, or `cancelled` when a concurrent cancel won.
+For sequential plans the plan mirrors its canonical task: `completed` (with
+`result = {steps_executed, outputs}`), `failed` (with `error`, e.g.
+`expectation_failed` for a violated `expect` gate), `waiting_approval` (with
+`pending_approval_id`), `retry_scheduled`, or `cancelled` when a concurrent
+cancel won.  For DAG plans the response's `task_status` refers to a
+representative step task; per-step outcomes are available from
+`GET /v1/plans/{plan_id}/steps`, and the plan result contains the deterministic
+`evaluation`.
 
 ### `POST /v1/plans/{plan_id}/revise`
 
@@ -1002,6 +1028,42 @@ the revision budget is `MAX_PLAN_REVISIONS = 2` revisions after the first
 
 → `200 {"plan": {...}}` (the new revision, history carrying `feedback` and the
 producing strategy/provider/model/repair count).
+
+### `GET /v1/plans/{plan_id}/graph`
+
+Returns the validated scheduling view for the current revision:
+`200 {"plan_id", "revision", "graph": {...}}`.  `graph` contains
+`topological_order`, resource-aware `batches`, the currently `parallelizable`
+step ids, and `critical_path` (`path`, `makespan`, `earliest_start`,
+`earliest_finish`, `slack`).  Invalid graphs return `valid: false` with
+`missing_dependencies` or `cycles` rather than a partial schedule.
+
+### `GET /v1/plans/{plan_id}/steps?revision=…`
+
+Returns durable per-step execution state for the selected revision (the
+current revision when omitted): `200 {"plan_id", "revision", "steps": [...],
+"count"}`.  Each row includes `status` (`pending`, `running`, `succeeded`,
+`failed`, `blocked`, `skipped`, `cancelled`, `waiting_approval`,
+`retry_scheduled`), task/agent/approval linkage, checkpointed `output`,
+structured `error`, `attempts`, timestamps and `preserved`.
+
+### `POST /v1/plans/{plan_id}/replan`
+
+Body `{"feedback"?: "<= 10000 chars", "force"?: bool}`.  Explicitly invokes the
+same bounded replanner used by automatic recovery.  Only the failed/blocked
+subgraph and its descendants are replaced; successful steps and independent
+pending branches are carried into the new revision.  The revision and
+replanning bounds are enforced (`409` with `details.code = "revision_limit"`).
+Default `force = true` permits an operator-initiated replan when
+`auto_replan` is false; the plan's persisted delegation authority is still
+respected.
+
+### `POST /v1/plans/{plan_id}/recover`
+
+Reconciles plan step rows with canonical task state after a process restart
+and resumes interrupted execution where safe.  → `200 {"plan": {...},
+"recovered_tasks": int, "task_id": "…"|null, "task_status": "…"|null,
+"completed": bool}`.
 
 ### `POST /v1/plans/{plan_id}/cancel`
 
@@ -1023,6 +1085,10 @@ terminal plan → `409`.  → `200 {"plan": {...}}`.
 | `GET` | `/v1/plans/{plan_id}` | Bearer | Read a plan with revisions and verification report |
 | `POST` | `/v1/plans/{plan_id}/execute` | Bearer | Materialize and run a plan through the task runtime |
 | `POST` | `/v1/plans/{plan_id}/revise` | Bearer | Replace a plan's steps with a new revision (bounded) |
+| `GET` | `/v1/plans/{plan_id}/graph` | Bearer | Inspect DAG order, batches, and critical path |
+| `GET` | `/v1/plans/{plan_id}/steps` | Bearer | Read durable per-step execution state |
+| `POST` | `/v1/plans/{plan_id}/replan` | Bearer | Replan the failed subgraph within bounded revisions |
+| `POST` | `/v1/plans/{plan_id}/recover` | Bearer | Recover interrupted plan tasks after a restart |
 | `POST` | `/v1/plans/{plan_id}/cancel` | Bearer | Cancel an active plan and its task |
 | `POST` | `/v1/workflows` | Bearer | Execute a tool-step workflow via `TaskService` |
 | `GET` | `/v1/workflows` | Bearer | List persisted workflows (paginated) |

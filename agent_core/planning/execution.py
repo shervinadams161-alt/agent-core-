@@ -24,6 +24,7 @@ approval decision), exactly like ``POST /v1/tasks/{id}/execute``.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from typing import Any
 
@@ -31,6 +32,7 @@ from ..agents.service import AgentService
 from ..clock import Clock, SystemClock
 from ..errors import (
     AgentCoreError,
+    ConfigurationError,
     ConflictError,
     NotFoundError,
     PlanInvalidError,
@@ -79,6 +81,18 @@ _OUTCOME_BY_STATUS: dict[PlanStatus, str] = {
 }
 
 
+def plan_task_id(plan: PlanRecord) -> str:
+    """Deterministic canonical task id for one sequential plan revision.
+
+    A plan revision is materialized as one task.  Deriving its id closes the
+    crash window between ``TaskService.create`` and persisting ``task_id`` on
+    the plan: the next execute call rediscovers the same task instead of
+    repeating the plan's external effects.
+    """
+    digest = hashlib.sha256(f"{plan.id}:{plan.revision}:plan-task".encode()).hexdigest()[:32]
+    return f"tsk_plan_{digest}"
+
+
 def _plan_title(plan: PlanRecord) -> str:
     excerpt = " ".join(plan.goal.split())
     if len(excerpt) > 120:
@@ -103,6 +117,8 @@ class PlanExecutor:
         verifier: PlanVerifier,
         clock: Clock | None = None,
         logger: JsonLogger | None = None,
+        dag_executor: Any | None = None,
+        registry: Any | None = None,
     ) -> None:
         self._store = store
         self._tasks = tasks
@@ -112,8 +128,24 @@ class PlanExecutor:
         self._approvals = approvals
         self._events = events
         self._verifier = verifier
+        self._registry = registry
         self._clock = clock or SystemClock()
         self._log = logger or get_logger("agent_core.planning")
+        self._dag = dag_executor
+
+    def set_dag_executor(self, dag_executor: Any) -> None:
+        self._dag = dag_executor
+
+    def _current_verifier(self) -> PlanVerifier:
+        """Verify against the live registry, not a construction-time snapshot."""
+        if self._registry is not None:
+            return PlanVerifier.from_registry(self._registry)
+        return self._verifier
+
+    @property
+    def tasks(self) -> TaskService:
+        """Canonical task service (used by plan-level cancellation/recovery)."""
+        return self._tasks
 
     # -- helpers ---------------------------------------------------------------
 
@@ -267,8 +299,20 @@ class PlanExecutor:
         session_id: str | None = None,
         trace_id: str | None = None,
         actor: str = "operator",
+        replan_callback: Any | None = None,
     ) -> tuple[PlanRecord, ExecutionReport | None]:
         """Run (or resume) ``plan``; returns the synced plan and the runtime report."""
+        if plan.execution_mode == "dag":
+            if self._dag is None:
+                raise ConfigurationError("DAG plan executor is not configured")
+            return self._dag.execute(
+                plan,
+                agent_id=agent_id,
+                session_id=session_id,
+                trace_id=trace_id,
+                actor=actor,
+                replan_callback=replan_callback,
+            )
         if plan.status in TERMINAL_PLAN_STATUSES:
             raise ConflictError(
                 f"plan {plan.id} is already terminal ({plan.status.value}); "
@@ -283,10 +327,23 @@ class PlanExecutor:
                     details={"plan_id": plan.id, "task_id": task.id},
                 )
         agent, session = self._resolve_agent(plan, agent_id, session_id)
+        delegated = [
+            step.id
+            for step in plan.steps
+            if step.capability is not None or step.agent_id is not None
+        ]
+        if delegated:
+            # Sequential execution is one canonical task owned by the bound
+            # agent; silently dropping delegation metadata would execute the
+            # wrong authority boundary.
+            raise ValidationError(
+                "step delegation requires execution_mode='dag'",
+                details={"step_ids": delegated, "execution_mode": plan.execution_mode},
+            )
         # Re-verify against the live registry and the agent's current grants:
         # a tool disabled or a grant revoked after creation stops the plan
         # before anything executes.
-        report: VerificationReport = self._verifier.verify(plan.steps, agent=agent)
+        report: VerificationReport = self._current_verifier().verify(plan.steps, agent=agent)
         if not report.ok:
             raise PlanInvalidError(
                 "the plan no longer passes verification against the current registry and grants",
@@ -305,21 +362,70 @@ class PlanExecutor:
         now = self._clock.now()
         materialized = False
         if plan.task_id is None:
-            task_input = {"steps": [step.to_dict() for step in plan.steps]}
-            task = self._tasks.create(
-                agent_id=agent.id,
-                session_id=session.id,
-                title=_plan_title(plan),
-                input=task_input,
-                metadata={
-                    "plan_id": plan.id,
-                    "plan_revision": plan.revision,
-                    "goal": plan.goal[:2000],
-                },
-                trace_id=trace_id,
-            )
-            materialized = True
-            task = self._tasks.enqueue(task.id, trace_id=trace_id)
+            # Scheduling/delegation metadata is plan-layer state; the
+            # canonical task contract accepts only the step itself.
+            task_input = {"steps": [step.to_task_dict() for step in plan.steps]}
+            task_id = plan_task_id(plan)
+            existing: Task | None
+            try:
+                existing = self._tasks.get(task_id)
+            except NotFoundError:
+                existing = None
+            if existing is None:
+                task = self._tasks.create(
+                    agent_id=agent.id,
+                    session_id=session.id,
+                    title=_plan_title(plan),
+                    input=task_input,
+                    metadata={
+                        "plan_id": plan.id,
+                        "plan_revision": plan.revision,
+                        "goal": plan.goal[:2000],
+                    },
+                    trace_id=trace_id,
+                    task_id=task_id,
+                )
+                materialized = True
+            else:
+                task = existing
+                metadata = task.metadata if isinstance(task.metadata, dict) else {}
+                if (
+                    task.agent_id != agent.id
+                    or task.session_id != session.id
+                    or metadata.get("plan_id") != plan.id
+                    or metadata.get("plan_revision") != plan.revision
+                ):
+                    raise ConflictError(
+                        "deterministic plan task id is already owned by another task",
+                        details={"task_id": task.id, "plan_id": plan.id},
+                    )
+            if task.status in (
+                TaskStatus.SUCCEEDED,
+                TaskStatus.FAILED,
+                TaskStatus.TIMED_OUT,
+                TaskStatus.CANCELLED,
+            ):
+                # The previous process created (and possibly finished) the
+                # task but died before linking it to the plan.
+                synced = self._sync_from_task(plan, task)
+                if not self._store.save(
+                    synced,
+                    expected_revision=plan.revision,
+                    expected_updated_at=plan.updated_at,
+                ):
+                    raise ConflictError(
+                        f"plan {plan.id} changed concurrently", details={"plan_id": plan.id}
+                    )
+                event_type = _STATUS_EVENTS.get(synced.status)
+                if event_type is not None:
+                    self._emit(event_type, synced, trace_id=trace_id)
+                return synced, ExecutionReport(
+                    task=task,
+                    completed=task.status is TaskStatus.SUCCEEDED,
+                    pending_approval_id=synced.pending_approval_id,
+                )
+            if task.status is TaskStatus.CREATED:
+                task = self._tasks.enqueue(task.id, trace_id=trace_id)
             updated = replace(
                 plan,
                 status=PlanStatus.EXECUTING,
@@ -344,6 +450,14 @@ class PlanExecutor:
             self._emit(EventType.PLAN_STARTED, plan, trace_id=trace_id)
         else:
             task = self._tasks.get(plan.task_id)
+
+        if task.status is TaskStatus.RUNNING:
+            # A task created just before a crash may still be owned by the
+            # terminated process.  Recovery is explicit; never execute it twice.
+            raise ConflictError(
+                "plan task is already running; call recover if it is an orphan",
+                details={"plan_id": plan.id, "task_id": task.id},
+            )
 
         # A scheduled retry is honored by an explicit execute call: release it
         # (forcing past any remaining backoff) so the runtime can claim it.
@@ -393,4 +507,4 @@ class PlanExecutor:
         return synced, report_obj
 
 
-__all__ = ["PlanExecutor"]
+__all__ = ["PlanExecutor", "plan_task_id"]
