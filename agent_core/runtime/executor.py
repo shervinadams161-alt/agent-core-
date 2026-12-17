@@ -48,6 +48,8 @@ Execution semantics
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 from dataclasses import replace
 from datetime import datetime
@@ -81,6 +83,7 @@ from ..tasks.plan import (
     resolve_arguments,
 )
 from ..tasks.service import TaskService
+from ..tasks.step_gates import evaluate_expectations
 from ..tasks.steps import StepService
 from ..tools.base import ToolContext, ToolResult
 from ..tools.intelligence import SqliteToolIdempotencyStore, ToolHealthMonitor, ToolIdempotencyStore
@@ -331,6 +334,7 @@ class SequentialRuntime(RuntimeSupport):
         if self._steps is None:  # pragma: no cover - always wired by the constructor
             raise NotFoundError("step service is not configured")
         self._steps.ensure_for_task(task, plan, trace_id=trace_id)
+        gates = {index: step.expect for index, step in enumerate(plan) if step.expect}
         deadline = self._deadline_for(task)
 
         executed: list[dict[str, Any]] = []
@@ -347,7 +351,9 @@ class SequentialRuntime(RuntimeSupport):
             if step is None:
                 break
             try:
-                outcome = self._run_step(task, step, executed, trace, deadline)
+                outcome = self._run_step(
+                    task, step, executed, trace, deadline, gates.get(step.position, ())
+                )
             except _StepChanged:
                 continue
             if outcome is not None:
@@ -383,6 +389,25 @@ class SequentialRuntime(RuntimeSupport):
             trace_id=trace_id,
         )
 
+    @staticmethod
+    def _idempotency_key(
+        agent_id: str, task_id: str, step: TaskStep, arguments: dict[str, Any]
+    ) -> str:
+        """Stable idempotency scope for one tool step invocation.
+
+        The key binds the *resolved* arguments, not only the step position, so
+        a cached result is reused only when the exact same invocation is
+        repeated (same agent, task, step and tool with identical arguments).
+        Arguments that cannot be JSON-encoded fall back to their ``repr``, so
+        the key is always deterministic for equal inputs.
+        """
+        try:
+            canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            canonical = repr(arguments)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        return f"{agent_id}:{task_id}:{step.position}:{step.tool}:{digest}"
+
     def _run_step(
         self,
         task: Task,
@@ -390,6 +415,7 @@ class SequentialRuntime(RuntimeSupport):
         executed: list[dict[str, Any]],
         trace: TraceContext,
         deadline: datetime | None,
+        expect: tuple[dict[str, Any], ...] = (),
     ) -> ExecutionReport | None:
         """Run one step.  Returns a report when execution must stop, else ``None``."""
         trace_id = trace.trace_id
@@ -571,7 +597,7 @@ class SequentialRuntime(RuntimeSupport):
                 trace_id=trace_id,
             )
 
-        idem_key = f"{agent.id}:{task.id}:{index}:{step.tool}"
+        idem_key = self._idempotency_key(agent.id, task.id, step, arguments)
         idem_hit = False
         cached_result: Any = None
         if self._tool_idempotency is not None:
@@ -583,7 +609,7 @@ class SequentialRuntime(RuntimeSupport):
                 output=cached_result.get("output"),
                 error=cached_result.get("error"),
             )
-            duration_ms = 0
+            duration_ms = 0.0
         else:
             with trace.span("tool.execute", tool=step.tool, step=index):
                 result, duration_ms = self._registry.execute(
@@ -593,7 +619,9 @@ class SequentialRuntime(RuntimeSupport):
                     timeout_seconds=min(timeouts) if timeouts else None,
                 )
             if self._tool_health is not None:
-                self._tool_health.record(step.tool, succeeded=result.ok, latency_ms=float(duration_ms))
+                self._tool_health.record(
+                    step.tool, succeeded=result.ok, latency_ms=float(duration_ms)
+                )
             if result.ok and self._tool_idempotency is not None:
                 if isinstance(self._tool_idempotency, SqliteToolIdempotencyStore):
                     self._tool_idempotency.put(idem_key, result.to_dict(), tool_name=step.tool)
@@ -674,6 +702,36 @@ class SequentialRuntime(RuntimeSupport):
                 if isinstance(error.get("details"), dict)
                 else None,
             )
+
+        if expect:
+            # Programmatic gate: the step's output must satisfy the declared
+            # expectations before the checkpoint is written.  A violated gate
+            # is a deterministic failure (never retried automatically).
+            violation = evaluate_expectations(expect, result.output)
+            if violation is not None:
+                gate_error = violation.to_error()
+                try:
+                    steps.fail(
+                        running,
+                        error=gate_error,
+                        execution_id=execution.id,
+                        approval_id=approval_id,
+                        trace_id=trace_id,
+                    )
+                except ConflictError as exc:
+                    raise _StepChanged from exc
+                self._tasks.mark_tool_call(task.id, 1)
+                if approval_id is not None:
+                    self._approvals.consume(approval_id)
+                return self._finish_failure(
+                    task,
+                    executed,
+                    code=gate_error["code"],
+                    message=gate_error["message"],
+                    reason=f"step {index}: output failed its expectation gate",
+                    trace_id=trace_id,
+                    error_details=gate_error["details"],
+                )
 
         try:
             steps.succeed(

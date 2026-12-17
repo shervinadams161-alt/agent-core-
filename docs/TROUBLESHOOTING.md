@@ -62,6 +62,19 @@ or `max_output_tokens_exceeds_model_limit`.
 - Tool calls required (the agent has granted tools) but the model doesn't
   support them: use a tool-capable model.
 
+## Task fails with `budget_exceeded`
+
+The provider budget ledger (`AGENT_CORE_BUDGET_MAX_TOKENS`,
+`AGENT_CORE_BUDGET_MAX_COST_USD`) refused the call, or
+`AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING=true` refused a call to a model
+without pricing metadata. Inspect `GET /v1/diagnostics` → `budget`
+(`used_tokens`, `reserved_tokens`, `remaining_tokens`/`remaining_cost_usd`,
+`unknown_cost_requests`, `active_reservations`) and `GET /v1/config` →
+`budget`. Raise the ceiling, declare pricing for the model, or — for budget
+rollover — clear the ledger as operator with `POST /v1/budget/reset` and
+`{"confirm": true}` (audited as `budget.reset`). The task error is not
+retried; a task with attempts remaining still consumes none of them.
+
 ## Task fails with `context_overflow`
 
 The prompt/history did not fit the context budget.
@@ -152,10 +165,12 @@ Normalized error codes on the task and in `model_invocations.error_code`:
 - Streaming with a non-streaming model fails with `unsupported_capability`.
 - A stream failure after partial output raises `provider_stream_interrupted`
   and is not retried.
-- **Known limitation:** streaming does not fall back across candidates; if
-  the first compatible provider fails to stream, the task fails unless
-  streaming is disabled. Set `AGENT_CORE_MODEL_STREAMING=false` to use
-  `generate()` with full fallback.
+- A stream failure **before** any chunk falls back to the next compatible
+  candidate when the error is fallback-eligible (the router logs
+  `router.stream_fallback`; `RoutedStream.attempts` / `decision.source` show
+  it). A failure after partial output raises `provider_stream_interrupted` and
+  is never rerouted — check provider health and retry the task, or set
+  `AGENT_CORE_MODEL_STREAMING=false` to use `generate()`.
 
 ## Provider shows `unavailable` (cooldown)
 

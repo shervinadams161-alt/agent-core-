@@ -24,19 +24,32 @@ from .config import Settings
 from .context.model_context import ModelContextBuilder, SecretRedactor
 from .context.tokens import ContextBudget, TruncationStrategy
 from .events.bus import EventBus
+from .memory.embeddings import DeterministicHashEmbedding
+from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsolidator
 from .memory.service import MemoryService
 from .memory.store import MemoryStore
+from .multi_agent import AgentMessageBus, CapabilityRegistry, SupervisorAgent
 from .observability.diagnostics import Diagnostics
+from .observability.evaluation import SystemEvaluator
 from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
 from .observability.metrics import MetricsRegistry
 from .observability.ratelimit import FixedWindowRateLimiter
 from .observability.redaction import register_secrets
 from .observability.statistics import PersistedStatistics
 from .observability.tracing import Tracer
+from .permissions.identity import TokenAuthority
 from .persistence.database import SqliteDatabase
 from .persistence.memory_store import SqliteMemoryStore
 from .persistence.migrations import apply_migrations
 from .persistence.repositories import SqliteUnitOfWork
+from .planning import (
+    DagPlanExecutor,
+    PlanExecutor,
+    PlanningLimits,
+    PlanningService,
+    PlanVerifier,
+    SqlitePlanStore,
+)
 from .providers.anthropic import DEFAULT_ANTHROPIC_MODELS, AnthropicProvider
 from .providers.base import ModelCapabilities, ModelProvider, ModelSpec
 from .providers.config import (
@@ -45,9 +58,17 @@ from .providers.config import (
     provider_configs_from_env,
 )
 from .providers.gemini import DEFAULT_GEMINI_MODELS, GeminiProvider
+from .providers.intelligence import (
+    BudgetLedger,
+    BudgetLimits,
+    CircuitBreaker,
+    ProviderPerformanceTracker,
+)
 from .providers.mock import MockProvider
 from .providers.registry import ProviderRegistry
 from .providers.router import FallbackPolicy, ModelRouter
+from .reasoning import GoalManager, GoalRunner, PlanningEngine, ReasoningConfig
+from .reasoning.bridge import ReasoningOrchestrationBridge, ThreadPoolPlanOrchestrator
 from .runtime.executor import SequentialRuntime
 from .runtime.model_executor import ModelTaskOptions, ModelTaskRunner
 from .runtime.worker import TaskWorker
@@ -61,17 +82,9 @@ from .tasks.steps import StepService
 from .tools.builtin import make_default_registry
 from .tools.extensions import ExtensionHost
 from .tools.governance import ToolGovernanceService
+from .tools.intelligence import SqliteToolIdempotencyStore, ToolHealthMonitor, ToolIdempotencyStore
 from .tools.memory import MemoryRecallTool, MemoryRememberTool
 from .tools.registry import ToolRegistry
-from .tools.intelligence import SqliteToolIdempotencyStore, ToolHealthMonitor, ToolIdempotencyStore
-from .memory.embeddings import DeterministicHashEmbedding
-from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsolidator
-from .multi_agent import AgentMessageBus, CapabilityRegistry, SupervisorAgent
-from .observability.evaluation import SystemEvaluator
-from .permissions.identity import TokenAuthority
-from .providers.intelligence import BudgetLedger, CircuitBreaker, ProviderPerformanceTracker
-from .reasoning import GoalManager, GoalRunner, PlanningEngine, ReasoningConfig
-from .reasoning.bridge import ReasoningOrchestrationBridge, ThreadPoolPlanOrchestrator
 from .workflow import SqliteWorkflowStore, WorkflowEngine
 
 
@@ -124,6 +137,9 @@ class Container:
     supervisor: SupervisorAgent | None = None
     workflow_store: SqliteWorkflowStore | None = None
     workflow_engine: WorkflowEngine | None = None
+    plan_store: SqlitePlanStore | None = None
+    plan_executor: PlanExecutor | None = None
+    planning: PlanningService | None = None
     circuit_breaker: CircuitBreaker | None = None
     budget_ledger: BudgetLedger | None = None
     provider_performance: ProviderPerformanceTracker | None = None
@@ -396,11 +412,19 @@ def build_container(
         (settings.api_token, settings.operator_key, *(c.api_key for c in providers.configs()))
     )
     circuit_breaker = CircuitBreaker()
-    budget_ledger = BudgetLedger()
+    budget_ledger = BudgetLedger(
+        BudgetLimits(
+            max_tokens=settings.budget_max_tokens,
+            max_cost_usd=settings.budget_max_cost_usd,
+            fail_on_unknown_pricing=settings.budget_fail_on_unknown_pricing,
+        ),
+        database=db,
+    )
     provider_performance = ProviderPerformanceTracker()
     tool_idempotency = SqliteToolIdempotencyStore(db)
     tool_health = ToolHealthMonitor()
     workflow_store = SqliteWorkflowStore(db)
+    plan_store = SqlitePlanStore(db)
     emb_provider = (
         DeterministicHashEmbedding()
         if settings.embedding_provider == "deterministic_hash"
@@ -411,11 +435,16 @@ def build_container(
             memories,
             embedding_provider=emb_provider,
             semantic_weight=settings.hybrid_memory_semantic_weight,
+            use_embeddings=settings.embedding_provider != "none",
         )
         if settings.hybrid_memory_enabled
         else None
     )
-    memory_consolidator = MemoryConsolidator(memories, embedding_provider=emb_provider)
+    memory_consolidator = MemoryConsolidator(
+        memories,
+        embedding_provider=emb_provider,
+        use_embeddings=settings.embedding_provider != "none",
+    )
     model_router = router or default_model_router(
         settings,
         providers,
@@ -487,6 +516,69 @@ def build_container(
         # running task is not necessarily an orphan.
         recover_on_start=False,
     )
+    capability_registry = CapabilityRegistry()
+    agent_bus = AgentMessageBus(events=events)
+    supervisor = SupervisorAgent("supervisor", capability_registry, agent_bus, events=events)
+    planning_limits = PlanningLimits(
+        max_steps=20,
+        max_decomposition_depth=settings.planning_max_decomposition_depth,
+        max_concurrent_tasks=settings.planning_max_concurrent_tasks,
+        max_replanning_iterations=settings.planning_max_replanning_iterations,
+        max_step_attempts=settings.planning_max_step_attempts,
+        max_plan_tokens=settings.planning_max_plan_tokens,
+        max_plan_cost_usd=settings.planning_max_plan_cost_usd,
+        max_plan_seconds=settings.planning_max_plan_seconds,
+    )
+    plan_executor = PlanExecutor(
+        store=plan_store,
+        tasks=tasks,
+        runtime=runtime,
+        agents=agents,
+        sessions=sessions,
+        approvals=approvals,
+        events=events,
+        verifier=PlanVerifier.from_registry(tool_registry),
+        clock=clock,
+        logger=log,
+        registry=tool_registry,
+    )
+    dag_executor = DagPlanExecutor(
+        store=plan_store,
+        tasks=tasks,
+        runtime=runtime,
+        agents=agents,
+        sessions=sessions,
+        approvals=approvals,
+        events=events,
+        verifier=PlanVerifier.from_registry(tool_registry),
+        resolver=plan_executor._resolve_agent,
+        limits=planning_limits,
+        supervisor=supervisor,
+        model_invocations=uow.model_invocations,
+        budget_ledger=budget_ledger,
+        clock=clock,
+        logger=log,
+        registry=tool_registry,
+    )
+    plan_executor.set_dag_executor(dag_executor)
+    planning = PlanningService(
+        store=plan_store,
+        registry=tool_registry,
+        events=events,
+        router=model_router,
+        agents=agents,
+        executor=plan_executor,
+        clock=clock,
+        logger=log,
+        model_max_output_tokens=min(2048, max(1024, settings.model_max_output_tokens)),
+        model_timeout_seconds=settings.model_timeout_seconds,
+        limits=planning_limits,
+        budget_ledger=budget_ledger,
+        model_invocations=uow.model_invocations,
+    )
+    goal_manager = GoalManager()
+    planning_engine = PlanningEngine(ReasoningConfig())
+    plan_orchestrator = ThreadPoolPlanOrchestrator()
     return Container(
         settings=settings,
         db=db,
@@ -537,21 +629,25 @@ def build_container(
             providers=providers,
             registry=tool_registry,
             worker=worker,
+            budget_ledger=budget_ledger,
         ),
-        goal_manager=(goal_manager := GoalManager()),
-        planning_engine=(planning_engine := PlanningEngine(ReasoningConfig())),
-        plan_orchestrator=(plan_orch := ThreadPoolPlanOrchestrator()),
-        goal_runner=GoalRunner(goal_manager, plan_orch, planning_engine=planning_engine),
+        goal_manager=goal_manager,
+        planning_engine=planning_engine,
+        plan_orchestrator=plan_orchestrator,
+        goal_runner=GoalRunner(goal_manager, plan_orchestrator, planning_engine=planning_engine),
         reasoning_bridge=ReasoningOrchestrationBridge(
             tasks, events=events, tool_registry=tool_registry, agent_service=agents
         ),
         hybrid_memory=hybrid_memory,
         memory_consolidator=memory_consolidator,
-        capability_registry=(cap_reg := CapabilityRegistry()),
-        agent_bus=(agent_bus := AgentMessageBus(events=events)),
-        supervisor=SupervisorAgent("supervisor", cap_reg, agent_bus, events=events),
+        capability_registry=capability_registry,
+        agent_bus=agent_bus,
+        supervisor=supervisor,
         workflow_store=workflow_store,
         workflow_engine=WorkflowEngine(store=workflow_store, idempotency_store=tool_idempotency),
+        plan_store=plan_store,
+        plan_executor=plan_executor,
+        planning=planning,
         circuit_breaker=circuit_breaker,
         budget_ledger=budget_ledger,
         provider_performance=provider_performance,

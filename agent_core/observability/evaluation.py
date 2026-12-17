@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +114,9 @@ class SystemEvaluator:
                 out = case.run()
                 ok = bool(case.validator(out))
                 dur = round((time.perf_counter() - t0) * 1000, 3)
-                results.append(BehavioralEvalResult(case_id=case.case_id, passed=ok, latency_ms=dur))
+                results.append(
+                    BehavioralEvalResult(case_id=case.case_id, passed=ok, latency_ms=dur)
+                )
             except Exception as exc:
                 dur = round((time.perf_counter() - t0) * 1000, 3)
                 results.append(
@@ -175,10 +178,13 @@ class SystemEvaluator:
             health_score -= 0.15
             findings.append(f"retries_exceeded:{evidence.retries}>{crit.max_retries}")
 
-        if crit.max_latency_ms is not None and evidence.latency_ms is not None:
-            if evidence.latency_ms > crit.max_latency_ms:
-                health_score -= 0.15
-                findings.append(f"latency_exceeded:{evidence.latency_ms:.1f}ms")
+        if (
+            crit.max_latency_ms is not None
+            and evidence.latency_ms is not None
+            and evidence.latency_ms > crit.max_latency_ms
+        ):
+            health_score -= 0.15
+            findings.append(f"latency_exceeded:{evidence.latency_ms:.1f}ms")
 
         if evidence.provider_success_rate is not None and evidence.provider_success_rate < 1.0:
             health_score -= min(0.2, (1.0 - evidence.provider_success_rate) * 0.2)
@@ -262,7 +268,11 @@ class SystemEvaluator:
         approvals = container.approvals.list(task_id=task_id)
         policy_violations = sum(1 for a in approvals if a.status.value == "rejected")
         goal_completed: bool | None = None
-        if isinstance(task.metadata, dict) and "goal_id" in task.metadata and container.goal_manager is not None:
+        if (
+            isinstance(task.metadata, dict)
+            and "goal_id" in task.metadata
+            and container.goal_manager is not None
+        ):
             try:
                 g = container.goal_manager.get(task.metadata["goal_id"])
                 goal_completed = g.status.value == "completed"
@@ -272,13 +282,23 @@ class SystemEvaluator:
         wf_ok = 0
         wf_fail = 0
         wf_unc = False
-        if isinstance(task.metadata, dict) and "workflow_id" in task.metadata and container.workflow_store is not None:
+        if (
+            isinstance(task.metadata, dict)
+            and "workflow_id" in task.metadata
+            and container.workflow_store is not None
+        ):
             loaded = container.workflow_store.load(task.metadata["workflow_id"])
             if loaded is not None:
                 recs = loaded.get("records", {})
                 wf_total = len(recs)
-                wf_ok = sum(1 for r in recs.values() if r.status in ("succeeded", "idempotent_hit", "checkpointed"))
-                wf_fail = sum(1 for r in recs.values() if r.status in ("failed", "timed_out", "uncertain"))
+                wf_ok = sum(
+                    1
+                    for r in recs.values()
+                    if r.status in ("succeeded", "idempotent_hit", "checkpointed")
+                )
+                wf_fail = sum(
+                    1 for r in recs.values() if r.status in ("failed", "timed_out", "uncertain")
+                )
                 wf_unc = any(getattr(r, "execution_uncertain", False) for r in recs.values())
         ev = ExecutionEvidence(
             task_id=task.id,

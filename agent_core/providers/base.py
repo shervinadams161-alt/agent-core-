@@ -199,6 +199,15 @@ class ModelUsage:
     estimated_cost_usd: float | None = None
     cached_input_tokens: int = 0
     actual_cost_usd: float | None = None
+    pricing_version: str | None = None
+
+    @property
+    def cost_status(self) -> str:
+        if self.actual_cost_usd is not None:
+            return "actual_reported"
+        if self.estimated_cost_usd is not None:
+            return "estimated"
+        return "unknown"
 
     @property
     def total_tokens(self) -> int:
@@ -212,6 +221,8 @@ class ModelUsage:
             "total_tokens": self.total_tokens,
             "estimated_cost_usd": self.estimated_cost_usd,
             "actual_cost_usd": self.actual_cost_usd,
+            "cost_status": self.cost_status,
+            "pricing_version": self.pricing_version,
         }
 
 

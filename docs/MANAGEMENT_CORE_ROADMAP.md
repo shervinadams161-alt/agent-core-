@@ -185,8 +185,11 @@ Deviations from the design above, recorded as limitations:
   archives;
 * an expiry cannot be cleared with `update` (delete and re-create the record,
   or write it again under its key);
-* retrieval is lexical only — no embeddings or semantic similarity; BM25 is
-  computed in Python over the candidate set on every search;
+* In the Increment 2 snapshot, retrieval was lexical-only and BM25 was
+  computed in Python over the candidate set. The later Deep Integration work
+  added `HybridMemoryRetriever` with deterministic local feature hashing; it
+  is not a pretrained semantic model or vector database (see
+  `docs/MEMORY_ARCHITECTURE.md` for current behavior).
 * session expiry is lazy and absolute: no idle timeout, activity does not
   extend a deadline, and expiry does not cancel existing tasks;
 * injected memory is delimited and labelled as data, which does not make a
@@ -470,12 +473,13 @@ reported on the pull request, not here.
   paging), `ARCHITECTURE.md` (tool reference; an illustrative dev-adapter
   route that does not exist was removed), `TROUBLESHOOTING.md`
   (diagnostics), `SECURITY.md` (review findings) and `LIMITATIONS.md`
-  (migrations are not atomic).
+  (migration atomicity — corrected in the remediation: migrations are atomic
+  per version).
 * **Consistency is enforced by tests.** `tests/unit/test_docs_consistency.py`
   (65 tests) fails when a document names an endpoint, an environment
   variable, a default or a state transition that the code does not have, and
   when an internal link breaks. `tests/unit/test_authorization.py` (154
-  tests) pins the ten operator-only routes, the bearer requirement on every
+  tests) pins the thirteen operator-only routes, the bearer requirement on every
   other route and the disabled state when no operator key is configured.
 * **Verification (local, offline, Python 3.11.2).** `ruff format --check`
   (149 files) and `ruff check` clean; `mypy` clean (83 source files); full

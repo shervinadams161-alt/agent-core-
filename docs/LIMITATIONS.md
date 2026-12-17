@@ -1,9 +1,11 @@
 # Known limitations and missing functionality
 
 This is the honest list for the repository at **Phase 2 (model router & AI
-provider integration) plus Phase 3 Increments 1–5**. Nothing here is claimed to
-work; each item is either a deliberate scope boundary or a gap to close in a
-later phase.
+provider integration) plus Phase 3 Increments 1–5 and the deep-integration
+additions (reasoning/goals, workflow engine, multi-agent supervisor, scoped
+agent tokens, hybrid memory, persistent budget ledger)**. Nothing here is
+claimed to work; each item is either a deliberate scope boundary or a gap to
+close in a later phase.
 
 ## Implemented in Phase 2 (for contrast with the list below)
 
@@ -121,21 +123,33 @@ later phase.
 
 ## Deliberately out of scope (not implemented)
 
-- **Autonomous multi-agent orchestration** — no orchestration, delegation,
-  agent-to-agent messaging or shared planning. Agents are independent.
+- **Autonomous multi-agent orchestration** — delegation is explicit and
+  bounded: `SupervisorAgent` (`POST /v1/supervisor/coordinate`, operator key)
+  delegates declared steps to healthy capable agents through their own session
+  and canonical task, with a depth limit, result verification and failover;
+  `AgentMessageBus` is route-authorized and audited. Agents do not share
+  private state or plan jointly.
 - **Autonomous planning loops** — a model task calls the model **once**. Tool
   results are recorded in the transcript for a *subsequent* task in the same
-  session, but are **not** fed back to the model within the same task. No
-  self-directed multi-turn tool loop, no planner/executor loop.
+  session, but are **not** fed back to the model within the same task. The
+  reasoning engine's `GoalRunner` provides a bounded
+  plan → execute → evaluate → replan loop (`max_plan_revisions`,
+  `max_evaluation_rounds`) driven by explicit strategies; there is no
+  self-directed multi-turn model tool loop.
 - **Real side-effect tools / external integrations** — built-ins remain safe
   mock tools (`echo`, `time.now`, `math.evaluate`, `text.summarize`, plus the
   sensitive simulation `mock.publish_report`). No shell, browser, terminal,
   filesystem, network or arbitrary code execution tool exists; no real
   external publication/notification integration exists. The extension host is
   the admission path for such tools, not an implementation of any of them.
-- **Semantic memory** — memory records exist (Increment 2) but retrieval is
-  lexical only: no embeddings, no vector store, no semantic similarity, no
-  automatic summarisation or knowledge base.
+- **Semantic memory** — the default hybrid retriever combines BM25 with a
+  deterministic local feature-hashing embedding (word unigrams and character
+  trigrams). It is not a pretrained or neural semantic model and does not
+  reliably identify synonyms or support cross-lingual matching. There is no
+  vector store or hosted embedding service. `AGENT_CORE_EMBEDDING_PROVIDER=none`
+  selects BM25-only retrieval and disables embedding-based duplicate
+  consolidation. Automatic summarisation and a knowledge base are not
+  implemented.
 - **Real external side effects via models** — a model can propose only tools
   the agent already has granted, and only the safe mock tools exist today, so
   model output cannot cause real side effects in this phase.
@@ -160,15 +174,18 @@ later phase.
 - **Anthropic is spoken directly over HTTP (stdlib), not via an SDK** — no
   SDK dependency; beta features, prompt caching and tool-use streaming
   subtleties beyond the implemented SSE handling are not covered.
-- **Streaming has no cross-candidate fallback** — `ModelRouter.stream()`
-  selects the first compatible streaming candidate; a failure after the first
-  candidate fails is surfaced (`provider_stream_interrupted` after partial
-  output, or the normalized error before output) and not rerouted to another
-  candidate. The `allow_stream_fallback` flag is reserved and unused. Use
-  non-streaming `generate()` for full fallback.
+- **Streaming falls back only before the first chunk** — `ModelRouter.stream()`
+  starts with the first compatible candidate and moves to the next one only
+  when the attempt fails **before** any output with a fallback-eligible error
+  (`allow_stream_fallback`, on by default; `RoutedStream.attempts` and
+  `RoutedStream.decision.source = "fallback"` show it). A failure after
+  partial output raises `provider_stream_interrupted` and is never rerouted,
+  so output cannot be duplicated.
 - **No cost-based optimization** — cost metadata (when a model declares
-  pricing) is recorded per invocation, but the router does not choose models
-  by cost and makes no cost-optimization claim.
+  pricing) is recorded per invocation and feeds the budget ledger, but the
+  router does not choose models by cost and makes no cost-optimization
+  claim. The dollar ceiling (`AGENT_CORE_BUDGET_MAX_COST_USD`) is advisory
+  for models without pricing unless `AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING=true`.
 - **No streaming model-task resumption mid-stream** — a streamed response is
   assembled in memory and normalized to a single `ModelResponse` before
   persistence.
@@ -238,8 +255,14 @@ later phase.
 
 ## API and security limitations
 
-- **One shared bearer token**; no per-agent/user identity, no per-route authz
-  beyond bearer + operator key.
+- **Static bearer token plus optional scoped agent tokens** — with
+  `AGENT_CORE_TOKEN_SIGNING_SECRET` (or an ephemeral per-process key outside
+  `production`) `TokenAuthority` issues HMAC-SHA256 per-agent tokens with
+  explicit scopes (`POST /v1/tokens`, operator key); `AuthorizationPolicy`
+  maps every non-public route to a required scope and enforces resource
+  ownership for agent tokens. There is still no per-user identity and no
+  OAuth/OIDC; in `production` without the signing secret, scoped tokens are
+  disabled.
 - **Operator actions disabled unless `AGENT_CORE_OPERATOR_KEY` is set**.
 - **Rate limiting is optional, in-memory and per process** (off by default,
   keyed by socket address, not shared between replicas); **no TLS, no CORS**
@@ -278,18 +301,34 @@ later phase.
   Step dependencies may only point at earlier steps. A step may reference the
   output of an earlier step with a single `{"$from": ..., "path": ...}`
   object; the whole argument value is the reference (no interpolation, no
-  arithmetic).
+  arithmetic). A step may declare deterministic `expect` gates over its own
+  output (see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md)); a violated gate fails
+  the task deterministically with `expectation_failed` and is never retried.
+- Multi-step plans (`agent_core/planning/`, migrations v8–v10): at most 20
+  steps, 20 dependencies per step, 20 gate conditions per step, 2 revisions
+  (`MAX_PLAN_REVISIONS`) and 2 repair attempts (`MAX_REPAIR_ATTEMPTS`) by
+  default; concurrency, replanning iterations, attempts, token/cost and
+  wall-clock bounds are configurable.  `sequential` plans run in declaration
+  order through one canonical task; `dag` plans execute topologically in
+  bounded parallel batches.  Planning and execution are synchronous per
+  request — there is no background planner queue.  Automatic replanning is
+  DAG-only and opt-in; a failed gate on a sequential plan requires an explicit
+  `revise`.
 - Model-task input: `prompt` (<= 32000 chars), optional `provider`, `model`,
   `max_output_tokens` (1..32000); unknown keys ignored.
 - Schema migrations are append-only (v1 Phase 1, v2 Phase 2, v3 Phase 3
-  Increment 1, v4 Phase 3 Increment 2, v5 Phase 3 Increment 3); no
-  down-migrations. Tasks created before v3 are backfilled with one attempt and
-  `normal` priority; sessions created before v4 never expire; approvals created
-  before v5 backfill to risk `high`.
-- **Migrations are not atomic** — each statement runs in autocommit mode and
-  the version row is written afterwards, so a crash in the middle of a
-  migration leaves it partially applied and the next start fails. Back up the
-  database before upgrading.
+  Increment 1, v4 Phase 3 Increment 2, v5 Phase 3 Increment 3, v6
+  `deep_integration_persistence` for `tool_idempotency`, `workflows` and
+  `goals`, v7 `persistent_provider_budget_ledger`, v8 `multi_step_plans` for
+  `plans`, v9 `advanced_planning_state` for DAG/budget/step state, v10
+  `plan_delegation_authority`); no down-migrations. Tasks
+  created before v3 are backfilled with one attempt and `normal` priority;
+  sessions created before v4 never expire; approvals created before v5
+  backfill to risk `high`.
+- **Migrations are atomic per version, not reversible** — each migration runs
+  with its version row in one transaction, so a crash rolls it back and the
+  next start retries; there are no down-migrations. Back up the database
+  before upgrading.
 - Memory records: content ≤ 8000 characters, `data` ≤ 16 KiB encoded, ≤ 20
   tags, key ≤ 128 characters, `ttl_seconds` ≤ 31 536 000, search limit ≤ 100.
 
@@ -306,8 +345,8 @@ later phase.
   provider unit tests with a fake HTTP transport (`test_gemini_provider.py`)
   run in the standard offline suite with no key.
 - No load/performance test, no chaos/fault-injection beyond exploding
-  tools/providers, no cross-platform test (Linux/macOS CI only), no coverage
-  gate.
+  tools/providers, no cross-platform test (CI runs on `ubuntu-latest` only; the
+  unit suite is also exercised on Python 3.11 and 3.12), no coverage gate.
 
 ## Task orchestration limitations (Phase 3 Increment 1)
 
@@ -315,9 +354,11 @@ later phase.
   then age, computed from the database; there are no leases, heartbeats or
   multi-process workers.
 - **Retry is a blunt instrument** — a retry re-runs every unfinished step of
-  the plan. There is no per-step retry policy, no idempotency key and no
-  result cache, so a tool with side effects that succeeded in a later step of
-  a failed attempt is not repeated (it is checkpointed), but an external
+  the plan. There is no per-step retry policy, but each successful step is
+  checkpointed and its result is cached under an idempotency key that binds
+  the agent, task, step position, tool **and the resolved arguments**
+  (`tool_idempotency` table, migration v6), so a repeated identical invocation
+  reuses the cached result instead of running the tool again; an external
   effect started by a timed-out tool may still happen.
 - **Backoff is not jittered** and retries are released only by the worker or
   by an explicit `POST /v1/tasks/{id}/retry`.
@@ -328,10 +369,15 @@ later phase.
 
 ## Memory and session expiry limitations (Phase 3 Increment 2)
 
-- **Lexical retrieval only** — a record that shares no term with the prompt
-  is not retrieved for a model task; there is no semantic or cross-lingual
-  matching, and BM25 is computed in Python over the candidate set on every
-  search.
+- **Retrieval is lexical plus a local hash embedding** — by default
+  (`AGENT_CORE_EMBEDDING_PROVIDER=deterministic_hash`) model-task recall
+  combines BM25 with a deterministic local feature-hashing embedding (word
+  unigrams and character trigrams); it is not a neural model and does not
+  reliably match synonyms or cross-lingual terms. With
+  `AGENT_CORE_EMBEDDING_PROVIDER=none` retrieval is BM25-only, and a record
+  that shares no term with the prompt is not retrieved. BM25 is computed in
+  Python over the candidate set on every search, and embedding fallback to
+  lexical results is reported as `lexical_fallback`.
 - **Injected memory is data, not a guarantee** — the section is delimited,
   labelled and redacted, but a model can still be influenced by instructions
   hidden in record content. Grant `memory.remember` only to trusted agents.
@@ -371,7 +417,7 @@ later phase.
 - **Extension activation is programmatic** — there is no HTTP endpoint to
   list or activate extensions; an embedder calls
   `container.extensions.activate(...)` at startup.
-- **Audit categories are fixed** — the seven categories are a constant
+- **Audit categories are fixed** — the nine categories are a constant
   mapping in `events/contracts.py`; adding one is a code change, and events
   that belong to no category are only visible through `GET /v1/events` or an
   unfiltered `GET /v1/audit`.

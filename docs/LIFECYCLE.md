@@ -273,7 +273,10 @@ null ▶ created ▶ queued ▶ running ──model response, no proposals──
   non-terminal proposals (the task's proposals become `cancelled`); no
   proposal executes after cancellation.
 - Model-task failure codes: `no_compatible_provider`, `unsupported_capability`
-  (routing failures, invocation `request_status = not_sent`);
+  (routing failures, invocation `request_status = not_sent`); `budget_exceeded`
+  (the provider budget ledger refused the call; the invocation is recorded with
+  `request_status = not_sent`, `response_status = not_received`,
+  `classification = "budget"`, and the task fails terminally — never retried);
   `provider_*` normalized provider errors (`provider_authentication_failed`,
   `provider_rate_limited`, `provider_timeout`, `provider_unavailable`,
   `provider_invalid_response`, `provider_invalid_request`,

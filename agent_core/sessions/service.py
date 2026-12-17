@@ -155,26 +155,54 @@ class SessionService:
         )
         return updated
 
-    def activate(self, session_id: str, *, trace_id: str | None = None) -> Session:
-        return self.transition(
-            session_id, SessionStatus.ACTIVE, reason="activated", trace_id=trace_id
-        )
-
-    def idle(self, session_id: str, *, trace_id: str | None = None) -> Session:
-        return self.transition(session_id, SessionStatus.IDLE, reason="idled", trace_id=trace_id)
-
-    def close(
-        self, session_id: str, *, reason: str | None = None, trace_id: str | None = None
+    def activate(
+        self, session_id: str, *, actor: str = "operator", trace_id: str | None = None
     ) -> Session:
         return self.transition(
-            session_id, SessionStatus.CLOSED, reason=reason or "closed", trace_id=trace_id
+            session_id,
+            SessionStatus.ACTIVE,
+            reason="activated",
+            actor=actor,
+            trace_id=trace_id,
+        )
+
+    def idle(
+        self, session_id: str, *, actor: str = "operator", trace_id: str | None = None
+    ) -> Session:
+        return self.transition(
+            session_id, SessionStatus.IDLE, reason="idled", actor=actor, trace_id=trace_id
+        )
+
+    def close(
+        self,
+        session_id: str,
+        *,
+        reason: str | None = None,
+        actor: str = "operator",
+        trace_id: str | None = None,
+    ) -> Session:
+        return self.transition(
+            session_id,
+            SessionStatus.CLOSED,
+            reason=reason or "closed",
+            actor=actor,
+            trace_id=trace_id,
         )
 
     def fail(
-        self, session_id: str, *, reason: str | None = None, trace_id: str | None = None
+        self,
+        session_id: str,
+        *,
+        reason: str | None = None,
+        actor: str = "operator",
+        trace_id: str | None = None,
     ) -> Session:
         return self.transition(
-            session_id, SessionStatus.FAILED, reason=reason or "failed", trace_id=trace_id
+            session_id,
+            SessionStatus.FAILED,
+            reason=reason or "failed",
+            actor=actor,
+            trace_id=trace_id,
         )
 
     def get(self, session_id: str) -> Session:

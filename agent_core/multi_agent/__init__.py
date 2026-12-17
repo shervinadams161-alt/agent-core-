@@ -11,7 +11,12 @@ from .contracts import (
     MessageType,
 )
 from .registry import CapabilityRegistry
-from .supervisor import CoordinationReport, DelegatedStep, SupervisorAgent
+from .supervisor import (
+    CoordinationReport,
+    DelegatedStep,
+    SupervisorAgent,
+    TerminalDelegationError,
+)
 
 __all__ = [
     "AgentHealth",
@@ -26,4 +31,5 @@ __all__ = [
     "DelegationResult",
     "MessageType",
     "SupervisorAgent",
+    "TerminalDelegationError",
 ]

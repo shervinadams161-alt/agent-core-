@@ -399,6 +399,110 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=7,
+        name="persistent_provider_budget_ledger",
+        sql=(
+            """
+            CREATE TABLE provider_budget_ledger (
+                reservation_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL CHECK (
+                    state IN ('reserved', 'settled', 'released', 'uncertain')
+                ),
+                reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0),
+                estimated_cost_usd REAL CHECK (
+                    estimated_cost_usd IS NULL OR estimated_cost_usd >= 0
+                ),
+                actual_tokens INTEGER CHECK (actual_tokens IS NULL OR actual_tokens >= 0),
+                actual_cost_usd REAL CHECK (actual_cost_usd IS NULL OR actual_cost_usd >= 0),
+                usage_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX idx_provider_budget_state ON provider_budget_ledger(state)",
+        ),
+    ),
+    Migration(
+        version=8,
+        name="multi_step_plans",
+        sql=(
+            """
+            CREATE TABLE plans (
+                id TEXT PRIMARY KEY,
+                goal TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 1),
+                strategy TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                verification_json TEXT NOT NULL,
+                history_json TEXT NOT NULL,
+                owner_agent_id TEXT,
+                agent_id TEXT,
+                session_id TEXT,
+                task_id TEXT,
+                pending_approval_id TEXT,
+                error TEXT,
+                result TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX idx_plans_status ON plans(status)",
+            "CREATE INDEX idx_plans_owner ON plans(owner_agent_id)",
+            "CREATE INDEX idx_plans_agent ON plans(agent_id)",
+            "CREATE INDEX idx_plans_task ON plans(task_id)",
+        ),
+    ),
+    Migration(
+        version=9,
+        name="advanced_planning_state",
+        sql=(
+            # Plan-level execution/replanning/evaluation state.  Existing rows
+            # keep deterministic defaults and remain backward compatible.
+            "ALTER TABLE plans ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'sequential'",
+            "ALTER TABLE plans ADD COLUMN max_concurrent INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE plans ADD COLUMN replanning_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE plans ADD COLUMN evaluation_json TEXT",
+            "ALTER TABLE plans ADD COLUMN budget_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE plans ADD COLUMN deadline_at TEXT",
+            "ALTER TABLE plans ADD COLUMN goal_spec_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE plans ADD COLUMN auto_replan INTEGER NOT NULL DEFAULT 0",
+            """
+            CREATE TABLE plan_steps (
+                plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                step_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                task_id TEXT,
+                agent_id TEXT,
+                approval_id TEXT,
+                output_json TEXT,
+                error_json TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT,
+                ended_at TEXT,
+                preserved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (plan_id, revision, step_id)
+            )
+            """,
+            "CREATE INDEX idx_plan_steps_plan_revision ON plan_steps(plan_id, revision)",
+            "CREATE INDEX idx_plan_steps_status ON plan_steps(status)",
+            "CREATE INDEX idx_plan_steps_task ON plan_steps(task_id)",
+            "CREATE INDEX idx_plans_replanning ON plans(replanning_count)",
+        ),
+    ),
+    Migration(
+        version=10,
+        name="plan_delegation_authority",
+        sql=(
+            # Authority is a first-class plan attribute, not advisory goal
+            # metadata: automatic replanning must not widen it.
+            "ALTER TABLE plans ADD COLUMN delegation_allowed INTEGER NOT NULL DEFAULT 1",
+        ),
+    ),
 )
 
 
@@ -432,17 +536,17 @@ def apply_migrations(db: object) -> int:
         )
         """
     )
-    applied: set[int] = {
-        int(row["version"])
-        for row in db.query_all("SELECT version FROM schema_migrations")  # type: ignore[attr-defined]
-    }
     for migration in sorted(MIGRATIONS, key=lambda m: m.version):
-        if migration.version in applied:
-            continue
-        for statement in migration.sql:
-            db.execute(statement)  # type: ignore[attr-defined]
-        db.execute(  # type: ignore[attr-defined]
-            "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
-            (migration.version, migration.name),
-        )
+        with db.transaction() as conn:  # type: ignore[attr-defined]
+            already_applied = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ?", (migration.version,)
+            ).fetchone()
+            if already_applied is not None:
+                continue
+            for statement in migration.sql:
+                conn.execute(statement)
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
+                (migration.version, migration.name),
+            )
     return current_schema_version(db)

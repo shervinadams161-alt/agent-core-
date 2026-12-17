@@ -97,7 +97,13 @@ class FixedWindowRateLimiter:
             self._windows[client] = (started, count)
             if len(self._windows) > self._max_clients:
                 self._evict_locked(now)
-            reset_seconds = max(0, math.ceil(started + self._window - now))
+            # Compute the remainder as ``window - elapsed`` rather than
+            # ``(started + window) - now``: on a fresh window ``started == now``
+            # and adding the window to a large monotonic timestamp before
+            # subtracting it can round up to just past the window (e.g.
+            # 60.000000000000114), which ``ceil`` would turn into 61.
+            elapsed = now - started
+            reset_seconds = max(0, math.ceil(self._window - elapsed))
             return RateLimitDecision(
                 allowed=count <= self._limit,
                 limit=self._limit,

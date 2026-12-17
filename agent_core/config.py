@@ -17,6 +17,7 @@ non-loopback address unless a token is configured.
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -72,6 +73,18 @@ class Settings:
     embedding_provider: str = "deterministic_hash"
     hybrid_memory_enabled: bool = True
     hybrid_memory_semantic_weight: float = 0.35
+    # ---- Provider budget ledger ----
+    budget_max_tokens: int = 100_000
+    budget_max_cost_usd: float = 10.0
+    budget_fail_on_unknown_pricing: bool = False
+    # ---- Advanced multi-step planning ----
+    planning_max_concurrent_tasks: int = 4
+    planning_max_decomposition_depth: int = 3
+    planning_max_replanning_iterations: int = 2
+    planning_max_step_attempts: int = 1
+    planning_max_plan_tokens: int = 0
+    planning_max_plan_cost_usd: float | None = None
+    planning_max_plan_seconds: float | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -96,6 +109,15 @@ class Settings:
             except ValueError as exc:
                 raise ConfigError(f"{name} must be a number", details={"field": name}) from exc
 
+        def _optional_float(name: str) -> float | None:
+            raw = source.get(name)
+            if raw is None or not raw.strip():
+                return None
+            try:
+                return float(raw)
+            except ValueError as exc:
+                raise ConfigError(f"{name} must be a number", details={"field": name}) from exc
+
         settings = cls(
             db_path=source.get("AGENT_CORE_DB_PATH", "var/agent_core.db"),
             api_host=source.get("AGENT_CORE_API_HOST", "127.0.0.1"),
@@ -109,7 +131,9 @@ class Settings:
                 default=True,
                 name="AGENT_CORE_HYBRID_MEMORY_ENABLED",
             ),
-            hybrid_memory_semantic_weight=_float("AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT", "0.35"),
+            hybrid_memory_semantic_weight=_float(
+                "AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT", "0.35"
+            ),
             log_level=source.get("AGENT_CORE_LOG_LEVEL", "INFO").upper(),
             max_body_bytes=_int("AGENT_CORE_MAX_BODY_BYTES", "262144"),
             approval_ttl_seconds=_int("AGENT_CORE_APPROVAL_TTL_SECONDS", "900"),
@@ -149,6 +173,24 @@ class Settings:
             diagnostics_stuck_task_seconds=_int("AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS", "900"),
             agent_max_concurrent_tasks=_int("AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS", "1"),
             worker_concurrency=_int("AGENT_CORE_WORKER_CONCURRENCY", "1"),
+            budget_max_tokens=_int("AGENT_CORE_BUDGET_MAX_TOKENS", "100000"),
+            budget_max_cost_usd=_float("AGENT_CORE_BUDGET_MAX_COST_USD", "10"),
+            budget_fail_on_unknown_pricing=_parse_bool(
+                source.get("AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING"),
+                default=False,
+                name="AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING",
+            ),
+            planning_max_concurrent_tasks=_int("AGENT_CORE_PLANNING_MAX_CONCURRENT_TASKS", "4"),
+            planning_max_decomposition_depth=_int(
+                "AGENT_CORE_PLANNING_MAX_DECOMPOSITION_DEPTH", "3"
+            ),
+            planning_max_replanning_iterations=_int(
+                "AGENT_CORE_PLANNING_MAX_REPLANNING_ITERATIONS", "2"
+            ),
+            planning_max_step_attempts=_int("AGENT_CORE_PLANNING_MAX_STEP_ATTEMPTS", "1"),
+            planning_max_plan_tokens=_int("AGENT_CORE_PLANNING_MAX_PLAN_TOKENS", "0"),
+            planning_max_plan_cost_usd=_optional_float("AGENT_CORE_PLANNING_MAX_PLAN_COST_USD"),
+            planning_max_plan_seconds=_optional_float("AGENT_CORE_PLANNING_MAX_PLAN_SECONDS"),
         )
         settings.validate()
         return settings
@@ -250,6 +292,22 @@ class Settings:
             )
         if not (1 <= self.memory_retrieval_limit <= 50):
             raise ConfigError("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT must be 1..50")
+        if self.embedding_provider not in {"deterministic_hash", "none"}:
+            raise ConfigError(
+                "AGENT_CORE_EMBEDDING_PROVIDER must be deterministic_hash or none",
+                details={"field": "AGENT_CORE_EMBEDDING_PROVIDER"},
+            )
+        semantic_weight = self.hybrid_memory_semantic_weight
+        if (
+            isinstance(semantic_weight, bool)
+            or not isinstance(semantic_weight, int | float)
+            or not 0 <= semantic_weight <= 1
+            or not math.isfinite(semantic_weight)
+        ):
+            raise ConfigError(
+                "AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT must be finite and in [0, 1]",
+                details={"field": "AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT"},
+            )
         if not (0 <= self.session_ttl_seconds <= 365 * 86400):
             raise ConfigError("AGENT_CORE_SESSION_TTL_SECONDS must be 0..31536000 (0 = no expiry)")
         from .errors import ValidationError
@@ -280,6 +338,55 @@ class Settings:
             raise ConfigError("AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS must be 1..100")
         if not (1 <= self.worker_concurrency <= 32):
             raise ConfigError("AGENT_CORE_WORKER_CONCURRENCY must be 1..32")
+        if (
+            isinstance(self.budget_max_tokens, bool)
+            or not isinstance(self.budget_max_tokens, int)
+            or not (0 <= self.budget_max_tokens <= 1_000_000_000)
+        ):
+            raise ConfigError("AGENT_CORE_BUDGET_MAX_TOKENS must be 0..1000000000")
+        if (
+            isinstance(self.budget_max_cost_usd, bool)
+            or not isinstance(self.budget_max_cost_usd, int | float)
+            or not math.isfinite(self.budget_max_cost_usd)
+            or not (0 <= self.budget_max_cost_usd <= 1_000_000)
+        ):
+            raise ConfigError(
+                "AGENT_CORE_BUDGET_MAX_COST_USD must be a finite number in 0..1000000"
+            )
+        if not isinstance(self.budget_fail_on_unknown_pricing, bool):
+            raise ConfigError("AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING must be a boolean")
+        if not (1 <= self.planning_max_concurrent_tasks <= 32):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_CONCURRENT_TASKS must be 1..32")
+        if not (1 <= self.planning_max_decomposition_depth <= 8):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_DECOMPOSITION_DEPTH must be 1..8")
+        if not (0 <= self.planning_max_replanning_iterations <= 10):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_REPLANNING_ITERATIONS must be 0..10")
+        if not (1 <= self.planning_max_step_attempts <= 5):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_STEP_ATTEMPTS must be 1..5")
+        if (
+            isinstance(self.planning_max_plan_tokens, bool)
+            or not isinstance(self.planning_max_plan_tokens, int)
+            or not (0 <= self.planning_max_plan_tokens <= 1_000_000_000)
+        ):
+            raise ConfigError("AGENT_CORE_PLANNING_MAX_PLAN_TOKENS must be 0..1000000000")
+        if self.planning_max_plan_cost_usd is not None and (
+            isinstance(self.planning_max_plan_cost_usd, bool)
+            or not isinstance(self.planning_max_plan_cost_usd, int | float)
+            or not math.isfinite(self.planning_max_plan_cost_usd)
+            or not (0 <= float(self.planning_max_plan_cost_usd) <= 1_000_000)
+        ):
+            raise ConfigError(
+                "AGENT_CORE_PLANNING_MAX_PLAN_COST_USD must be a finite number in 0..1000000"
+            )
+        if self.planning_max_plan_seconds is not None and (
+            isinstance(self.planning_max_plan_seconds, bool)
+            or not isinstance(self.planning_max_plan_seconds, int | float)
+            or not math.isfinite(self.planning_max_plan_seconds)
+            or not (0 < float(self.planning_max_plan_seconds) <= 7 * 24 * 3600)
+        ):
+            raise ConfigError(
+                "AGENT_CORE_PLANNING_MAX_PLAN_SECONDS must be a number in (0, 604800]"
+            )
         self.validate_profile()
 
     def to_public_dict(self, *, include_paths: bool = True) -> dict[str, object]:
@@ -333,6 +440,20 @@ class Settings:
                 "retrieval_limit": self.memory_retrieval_limit,
             },
             "sessions": {"ttl_seconds": self.session_ttl_seconds},
+            "budget": {
+                "max_tokens": self.budget_max_tokens,
+                "max_cost_usd": self.budget_max_cost_usd,
+                "fail_on_unknown_pricing": self.budget_fail_on_unknown_pricing,
+            },
+            "planning": {
+                "max_concurrent_tasks": self.planning_max_concurrent_tasks,
+                "max_decomposition_depth": self.planning_max_decomposition_depth,
+                "max_replanning_iterations": self.planning_max_replanning_iterations,
+                "max_step_attempts": self.planning_max_step_attempts,
+                "max_plan_tokens": self.planning_max_plan_tokens,
+                "max_plan_cost_usd": self.planning_max_plan_cost_usd,
+                "max_plan_seconds": self.planning_max_plan_seconds,
+            },
             "extensions": {
                 "allowlist": list(self.extension_allowlist),
                 "capabilities": list(self.extension_capabilities),

@@ -87,3 +87,64 @@ class TestSessionLifecycle:
         container.sessions.activate(session.id)
         events = container.events.list(aggregate_id=session.id)
         assert [e["type"] for e in events] == ["session.created", "session.status_changed"]
+
+    def test_transition_methods_record_the_actor(self, container: Container) -> None:
+        agent = _agent(container)
+        session = container.sessions.create(agent_id=agent.id)
+        container.sessions.activate(session.id, actor="agent:agt_worker")
+        container.sessions.idle(session.id, actor="agent:agt_worker")
+        container.sessions.close(session.id, actor="agent:agt_worker")
+        events = [
+            event
+            for event in container.events.list(aggregate_id=session.id)
+            if event["type"] == "session.status_changed"
+        ]
+        assert [event["payload"]["actor"] for event in events] == ["agent:agt_worker"] * 3
+
+    def test_actor_defaults_to_operator(self, container: Container) -> None:
+        agent = _agent(container)
+        session = container.sessions.create(agent_id=agent.id)
+        container.sessions.activate(session.id)
+        events = [
+            event
+            for event in container.events.list(aggregate_id=session.id)
+            if event["type"] == "session.status_changed"
+        ]
+        assert events[0]["payload"]["actor"] == "operator"
+
+
+class TestSessionTransitionApiActor:
+    def _call(self, server, method, path, headers):
+        import json
+
+        from agent_core.api.router import Request
+
+        return server.handle(
+            Request(
+                method=method,
+                path=path,
+                headers={k.lower(): v for k, v in headers.items()},
+                body=json.dumps({}).encode(),
+            )
+        )
+
+    def test_operator_request_records_operator_actor(self, container: Container, tmp_path) -> None:
+        from agent_core.api.server import create_server
+
+        settings = container.settings
+        server = create_server(container)
+        try:
+            agent = _agent(container)
+            session = container.sessions.create(agent_id=agent.id)
+            auth = {"authorization": f"Bearer {settings.api_token}"}
+            response = self._call(server, "POST", f"/v1/sessions/{session.id}/activate", auth)
+            assert response.status == 200
+            assert response.body["session"]["status"] == "active"
+        finally:
+            server.close()
+        events = [
+            event
+            for event in container.events.list(aggregate_id=session.id)
+            if event["type"] == "session.status_changed"
+        ]
+        assert events[-1]["payload"]["actor"] == "operator"

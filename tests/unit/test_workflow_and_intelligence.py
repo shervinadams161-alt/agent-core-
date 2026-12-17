@@ -1,17 +1,48 @@
-"""Tests for WorkflowEngine, Provider Intelligence, Tool Governance upgrades, TokenAuthority, and SystemEvaluator."""
+"""Tests for workflow, provider intelligence, and tool governance upgrades,
+TokenAuthority, and SystemEvaluator."""
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
-from agent_core.errors import BudgetExceededError, CircuitOpenError, PermissionDeniedError, ValidationError
+from agent_core.errors import (
+    BudgetExceededError,
+    CircuitOpenError,
+    PermissionDeniedError,
+    ValidationError,
+)
 from agent_core.observability.evaluation import EvaluationCase, RegressionDetector, SystemEvaluator
 from agent_core.permissions.identity import TokenAuthority
-from agent_core.providers.intelligence import BudgetLedger, BudgetLimits, CircuitBreaker, CircuitState, ProviderPerformanceTracker
-from agent_core.reasoning import DeterministicPlanningStrategy, GoalManager, PlanningContext, PlanningEngine
-from agent_core.reasoning.planning import PlanningRequest
-from agent_core.tools.intelligence import ToolHealthMonitor, ToolIdempotencyStore, validate_tool_dependencies
-from agent_core.workflow import Compensation, Condition, WorkflowEngine, WorkflowSpec, WorkflowStatus, WorkflowStep, plan_to_workflow
+from agent_core.providers.intelligence import (
+    BudgetLedger,
+    BudgetLimits,
+    CircuitBreaker,
+    CircuitState,
+    ProviderPerformanceTracker,
+)
+from agent_core.reasoning import (
+    DeterministicPlanningStrategy,
+    GoalManager,
+    PlanningContext,
+    PlanningEngine,
+)
+from agent_core.tools.intelligence import (
+    ToolHealthMonitor,
+    ToolIdempotencyStore,
+    validate_tool_dependencies,
+)
+from agent_core.workflow import (
+    Compensation,
+    Condition,
+    WorkflowEngine,
+    WorkflowSpec,
+    WorkflowStatus,
+    WorkflowStep,
+    WorkflowStepContext,
+    plan_to_workflow,
+)
 
 
 def test_workflow_parallel_idempotency_checkpoint_and_rollback() -> None:
@@ -54,11 +85,110 @@ def test_workflow_parallel_idempotency_checkpoint_and_rollback() -> None:
     assert rolled_back == ["b", "a"]
 
     # Idempotency hit when re-running step_a with same key
-    spec2 = WorkflowSpec(workflow_id="wf_idem", steps=(WorkflowStep(step_id="a", action=step_a, idempotency_key="k_a"),))
+    spec2 = WorkflowSpec(
+        workflow_id="wf_idem",
+        steps=(WorkflowStep(step_id="a", action=step_a, idempotency_key="k_a"),),
+    )
     res2 = engine.run(spec2)
     assert res2.status == WorkflowStatus.SUCCEEDED
     assert res2.step_records["a"].status == "idempotent_hit"
     assert calls["a"] == 1
+
+
+@pytest.mark.parametrize("seconds", [0.0, -1.0, float("inf"), float("nan")])
+def test_workflow_rejects_non_positive_or_non_finite_timeouts(seconds: float) -> None:
+    with pytest.raises(ValidationError, match="deadline_s"):
+        WorkflowSpec(workflow_id="wf-invalid-deadline", deadline_s=seconds)
+
+    with pytest.raises(ValidationError, match="timeout_s"):
+        WorkflowSpec(
+            workflow_id="wf-invalid-step-timeout",
+            steps=(WorkflowStep(step_id="step", action=lambda _outputs: None, timeout_s=seconds),),
+        )
+
+
+def test_workflow_rejects_negative_retry_count() -> None:
+    with pytest.raises(ValidationError, match="max_retries"):
+        WorkflowSpec(
+            workflow_id="wf-invalid-retries",
+            steps=(WorkflowStep(step_id="step", action=lambda _outputs: None, max_retries=-1),),
+        )
+
+
+def test_step_typeerror_is_not_retried_with_a_second_context_call() -> None:
+    calls: list[int] = []
+
+    def action(_outputs, context):
+        assert context is not None
+        calls.append(1)
+        raise TypeError("internal action failure")
+
+    result = WorkflowEngine().run(
+        WorkflowSpec(
+            workflow_id="wf_typeerror_once",
+            steps=(WorkflowStep(step_id="step", action=action),),
+        )
+    )
+
+    assert result.status == WorkflowStatus.FAILED
+    assert calls == [1]
+
+
+def test_global_deadline_is_exposed_to_steps_and_stops_dependants() -> None:
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    captured_deadlines: list[tuple[float | None, float | None]] = []
+    compensation_calls: list[str] = []
+    later_steps: list[str] = []
+
+    def blocking_action(_outputs, context: WorkflowStepContext) -> str:
+        captured_deadlines.append((context.deadline_monotonic, context.workflow_deadline_monotonic))
+        started.set()
+        release.wait(timeout=1.0)
+        finished.set()
+        return "late"
+
+    result = WorkflowEngine().run(
+        WorkflowSpec(
+            workflow_id="wf_global_deadline_context",
+            deadline_s=0.25,
+            steps=(
+                WorkflowStep(
+                    step_id="prepare",
+                    action=lambda _outputs: "prepared",
+                    compensation=Compensation(
+                        handler=lambda _outputs: compensation_calls.append("prepare")
+                    ),
+                ),
+                WorkflowStep(
+                    step_id="blocking",
+                    depends_on=("prepare",),
+                    action=blocking_action,
+                ),
+                WorkflowStep(
+                    step_id="dependent",
+                    depends_on=("blocking",),
+                    action=lambda _outputs: (later_steps.append("ran"), "unexpected")[1],
+                ),
+            ),
+        )
+    )
+    release.set()
+    assert finished.wait(timeout=1.0)
+
+    assert started.is_set()
+    assert captured_deadlines[0][0] is not None
+    assert captured_deadlines[0][1] is not None
+    assert captured_deadlines[0][0] == captured_deadlines[0][1]
+    assert result.status == WorkflowStatus.TIMED_OUT
+    assert result.execution_uncertain is True
+    assert result.compensation_suppressed is True
+    assert result.step_records["blocking"].execution_uncertain is True
+    assert result.step_records["dependent"].status == "timed_out"
+    assert result.step_records["prepare"].compensation_status == "suppressed_uncertain"
+    assert compensation_calls == []
+    assert later_steps == []
 
 
 def test_plan_compiles_to_workflow_and_executes() -> None:

@@ -72,6 +72,23 @@ class EventType:
     AGENT_SHUTDOWN_COMPLETED = "agent.shutdown_completed"
     AGENT_SUSPENDED = "agent.suspended"
     AGENT_ARCHIVED = "agent.archived"
+    # ---- Provider budget ledger ----
+    BUDGET_RESET = "budget.reset"
+    # ---- Multi-step planning engine ----
+    PLAN_CREATED = "plan.created"
+    PLAN_REVISED = "plan.revised"
+    PLAN_STARTED = "plan.started"
+    PLAN_COMPLETED = "plan.completed"
+    PLAN_FAILED = "plan.failed"
+    PLAN_CANCELLED = "plan.cancelled"
+    PLAN_WAITING_APPROVAL = "plan.waiting_approval"
+    PLAN_RETRY_SCHEDULED = "plan.retry_scheduled"
+    PLAN_STEP_STARTED = "plan.step_started"
+    PLAN_STEP_COMPLETED = "plan.step_completed"
+    PLAN_STEP_FAILED = "plan.step_failed"
+    PLAN_STEP_BLOCKED = "plan.step_blocked"
+    PLAN_EVALUATED = "plan.evaluated"
+    PLAN_REPLANNED = "plan.replanned"
 
 
 #: The agent lifecycle, as a stream of named phases.  ``created`` is the
@@ -173,6 +190,23 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.TASK_STEP_FAILED,
         EventType.TASK_STEP_CANCELLED,
         EventType.TASK_STEP_RESET,
+    ),
+    "budget": (EventType.BUDGET_RESET,),
+    "planning": (
+        EventType.PLAN_CREATED,
+        EventType.PLAN_REVISED,
+        EventType.PLAN_STARTED,
+        EventType.PLAN_COMPLETED,
+        EventType.PLAN_FAILED,
+        EventType.PLAN_CANCELLED,
+        EventType.PLAN_WAITING_APPROVAL,
+        EventType.PLAN_RETRY_SCHEDULED,
+        EventType.PLAN_STEP_STARTED,
+        EventType.PLAN_STEP_COMPLETED,
+        EventType.PLAN_STEP_FAILED,
+        EventType.PLAN_STEP_BLOCKED,
+        EventType.PLAN_EVALUATED,
+        EventType.PLAN_REPLANNED,
     ),
 }
 

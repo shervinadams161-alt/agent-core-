@@ -18,7 +18,7 @@ from agent_core.errors import PermissionDeniedError, PlanningError, ProviderUnav
 from agent_core.memory.permissions import MemoryActor
 from agent_core.models import MemoryScope, TaskStatus
 from agent_core.multi_agent import AgentProfile, AgentRole, DelegatedStep
-from agent_core.providers.base import ModelMessage, ModelRequest, ModelRequirements, ModelResponse
+from agent_core.providers.base import ModelMessage, ModelRequest, ModelResponse
 from agent_core.providers.config import ProviderConfig
 from agent_core.providers.intelligence import (
     BudgetLedger,
@@ -36,14 +36,18 @@ from agent_core.reasoning import (
 )
 from agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from agent_core.tools.intelligence import SqliteToolIdempotencyStore
-from agent_core.workflow import WorkflowSpec, WorkflowStatus, WorkflowStep
+from agent_core.workflow import Condition, WorkflowSpec, WorkflowStatus, WorkflowStep
 
 
 class _CountingTool(Tool):
     spec = ToolSpec(
         name="counter_tool",
         description="Counts invocations deterministically",
-        input_schema={"type": "object", "properties": {"message": {"type": "string"}}, "additionalProperties": True},
+        input_schema={
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "additionalProperties": True,
+        },
     )
 
     def __init__(self) -> None:
@@ -56,7 +60,9 @@ class _CountingTool(Tool):
 
 def test_reasoning_bridge_rejects_unregistered_and_unauthorized_tools(container: Container) -> None:
     container.registry.register(_CountingTool())
-    agent = container.agents.register(RegisterAgentRequest(name="strict-agent", allowed_tools=("echo",)))
+    agent = container.agents.register(
+        RegisterAgentRequest(name="strict-agent", allowed_tools=("echo",))
+    )
     session = container.sessions.create(agent_id=agent.id, title="strict-sess")
     goal = container.goal_manager.create("Strict validation")
     bad_plan = Plan(
@@ -150,13 +156,25 @@ def test_hybrid_memory_consolidation_safeguards_critical_records(container: Cont
 
 
 def test_supervisor_coordinate_runtime_executes_canonical_tasks(container: Container) -> None:
-    worker = container.agents.register(RegisterAgentRequest(name="worker-a", allowed_tools=("echo",)))
+    worker = container.agents.register(
+        RegisterAgentRequest(name="worker-a", allowed_tools=("echo",))
+    )
     container.capability_registry.sync_from_agent_service(container.agents)
     container.capability_registry.register(
-        AgentProfile(agent_id=worker.id, role=AgentRole.EXECUTOR, capabilities=frozenset({"echo", "summarize"}))
+        AgentProfile(
+            agent_id=worker.id,
+            role=AgentRole.EXECUTOR,
+            capabilities=frozenset({"echo", "summarize"}),
+        )
     )
     report = container.supervisor.coordinate_runtime(
-        [DelegatedStep(step_id="d1", required_capability="echo", payload={"tool": "echo", "arguments": {"message": "hello-runtime"}})],
+        [
+            DelegatedStep(
+                step_id="d1",
+                required_capability="echo",
+                payload={"tool": "echo", "arguments": {"message": "hello-runtime"}},
+            )
+        ],
         agent_service=container.agents,
         session_service=container.sessions,
         task_service=container.tasks,
@@ -174,6 +192,7 @@ def test_workflow_engine_real_timeout_and_sqlite_checkpoint_resume(tmp_path: Pat
     )
     c = build_container(settings, env={})
     try:
+
         def slow_step(_outputs: dict[str, Any]) -> str:
             time.sleep(0.25)
             return "too-late"
@@ -214,7 +233,9 @@ def test_workflow_engine_real_timeout_and_sqlite_checkpoint_resume(tmp_path: Pat
 
 
 def test_workflow_engine_run_with_tasks_executes_canonical_steps(container: Container) -> None:
-    agent = container.agents.register(RegisterAgentRequest(name="wf-agent", allowed_tools=("echo",)))
+    agent = container.agents.register(
+        RegisterAgentRequest(name="wf-agent", allowed_tools=("echo",))
+    )
     session = container.sessions.activate(container.sessions.create(agent_id=agent.id).id)
     res = container.workflow_engine.run_with_tasks(
         workflow_id="wf_canonical_1",
@@ -225,6 +246,80 @@ def test_workflow_engine_run_with_tasks_executes_canonical_steps(container: Cont
         session_id=session.id,
     )
     assert res.status == WorkflowStatus.SUCCEEDED
+    assert res.outputs["st1"]["outputs"][0]["message"] == "wf-step-ok"
+
+    changed = container.workflow_engine.run_with_tasks(
+        workflow_id="wf_canonical_1",
+        tool_steps=[{"id": "st1", "tool": "echo", "arguments": {"message": "wf-step-updated"}}],
+        task_service=container.tasks,
+        runtime=container.runtime,
+        agent_id=agent.id,
+        session_id=session.id,
+    )
+    assert changed.status == WorkflowStatus.SUCCEEDED
+    assert changed.step_records["st1"].status == "succeeded"
+    assert changed.outputs["st1"]["outputs"][0]["message"] == "wf-step-updated"
+
+    other_session = container.sessions.activate(container.sessions.create(agent_id=agent.id).id)
+    isolated = container.workflow_engine.run_with_tasks(
+        workflow_id="wf_canonical_1",
+        tool_steps=[{"id": "st1", "tool": "echo", "arguments": {"message": "wf-step-updated"}}],
+        task_service=container.tasks,
+        runtime=container.runtime,
+        agent_id=agent.id,
+        session_id=other_session.id,
+    )
+    assert isolated.step_records["st1"].status == "succeeded"
+    assert isolated.outputs["st1"]["outputs"][0]["message"] == "wf-step-updated"
+
+    repeated = container.workflow_engine.run_with_tasks(
+        workflow_id="wf_canonical_1",
+        tool_steps=[{"id": "st1", "tool": "echo", "arguments": {"message": "wf-step-updated"}}],
+        task_service=container.tasks,
+        runtime=container.runtime,
+        agent_id=agent.id,
+        session_id=other_session.id,
+    )
+    assert repeated.step_records["st1"].status == "idempotent_hit"
+
+
+def test_workflow_condition_failure_is_persisted(container: Container) -> None:
+    executed_steps: list[str] = []
+    spec = WorkflowSpec(
+        workflow_id="wf_condition_failure",
+        steps=(
+            WorkflowStep(step_id="first", action=lambda _outputs: "done"),
+            WorkflowStep(
+                step_id="condition",
+                action=lambda _outputs: "never",
+                depends_on=("first",),
+                condition=Condition(predicate=lambda _outputs: 1 / 0),
+            ),
+            WorkflowStep(
+                step_id="dependent",
+                action=lambda _outputs: executed_steps.append("dependent"),
+                depends_on=("condition",),
+            ),
+            WorkflowStep(
+                step_id="transitive_dependent",
+                action=lambda _outputs: executed_steps.append("transitive_dependent"),
+                depends_on=("dependent",),
+            ),
+        ),
+    )
+
+    result = container.workflow_engine.run(spec)
+    assert result.status == WorkflowStatus.FAILED
+    assert result.step_records["condition"].status == "failed"
+    assert "condition failed" in (result.step_records["condition"].error or "")
+    assert result.step_records["dependent"].status == "skipped_dependency_failed"
+    assert result.step_records["transitive_dependent"].status == "skipped_dependency_failed"
+    assert executed_steps == []
+    saved = container.workflow_store.load(spec.workflow_id)
+    assert saved is not None
+    assert saved["status"] == WorkflowStatus.FAILED
+    assert saved["records"]["dependent"].status == "skipped_dependency_failed"
+    assert saved["records"]["transitive_dependent"].status == "skipped_dependency_failed"
 
 
 def test_model_router_circuit_breaker_budget_and_performance_tracker() -> None:
@@ -235,8 +330,14 @@ def test_model_router_circuit_breaker_budget_and_performance_tracker() -> None:
             raise ProviderUnavailableError("upstream down", provider="failing")
 
     reg = ProviderRegistry()
-    reg.register(_FailingProvider(name="failing"), ProviderConfig(name="failing", default_model="mock-fast", priority=10))
-    reg.register(MockProvider(name="z_backup"), ProviderConfig(name="z_backup", default_model="mock-fast", priority=100))
+    reg.register(
+        _FailingProvider(name="failing"),
+        ProviderConfig(name="failing", default_model="mock-fast", priority=10),
+    )
+    reg.register(
+        MockProvider(name="z_backup"),
+        ProviderConfig(name="z_backup", default_model="mock-fast", priority=100),
+    )
 
     cb = CircuitBreaker(failure_threshold=1, recovery_timeout_s=60.0)
     ledger = BudgetLedger(BudgetLimits(max_cost_usd=10.0))
@@ -251,20 +352,26 @@ def test_model_router_circuit_breaker_budget_and_performance_tracker() -> None:
         performance_tracker=perf,
         fallback=FallbackPolicy(candidates=(("z_backup", "mock-fast"),)),
     )
-    req = ModelRequest(request_id="req_1", messages=(ModelMessage(role="user", content="hi"),), model="mock-fast")
+    req = ModelRequest(
+        request_id="req_1", messages=(ModelMessage(role="user", content="hi"),), model="mock-fast"
+    )
     result = router.generate(req)
     assert result.decision.provider == "z_backup"
     assert cb.state("failing").value == "open"
     assert perf.success_rate("z_backup") == 1.0
 
 
-def test_tool_idempotency_persists_across_restarts_and_health_blocks_unhealthy(tmp_path: Path) -> None:
+def test_tool_idempotency_persists_across_restarts_and_health_blocks_unhealthy(
+    tmp_path: Path,
+) -> None:
     db_path = tmp_path / "idem.db"
     tool1 = _CountingTool()
     c1 = build_container(Settings(db_path=db_path), env={})
     try:
         c1.registry.register(tool1)
-        ag = c1.agents.register(RegisterAgentRequest(name="idem-agent", allowed_tools=("counter_tool",)))
+        ag = c1.agents.register(
+            RegisterAgentRequest(name="idem-agent", allowed_tools=("counter_tool",))
+        )
         sess = c1.sessions.activate(c1.sessions.create(agent_id=ag.id).id)
         t1 = c1.tasks.create(
             agent_id=ag.id,
@@ -278,9 +385,17 @@ def test_tool_idempotency_persists_across_restarts_and_health_blocks_unhealthy(t
         assert tool1.calls == 1
 
         store2 = SqliteToolIdempotencyStore(c1.db)
-        hit, cached = store2.get(f"{ag.id}:{t1.id}:0:counter_tool")
+        from agent_core.runtime.executor import SequentialRuntime
+
+        step = c1.steps.list(t1.id)[0]
+        key = SequentialRuntime._idempotency_key(ag.id, t1.id, step, {"message": "x"})
+        assert key.startswith(f"{ag.id}:{t1.id}:0:counter_tool:")
+        hit, cached = store2.get(key)
         assert hit is True
         assert cached["output"]["count"] == 1
+        # a different argument set is a different invocation and never reuses the cache
+        other = SequentialRuntime._idempotency_key(ag.id, t1.id, step, {"message": "y"})
+        assert store2.get(other) == (False, None)
     finally:
         c1.close()
 
@@ -288,6 +403,7 @@ def test_tool_idempotency_persists_across_restarts_and_health_blocks_unhealthy(t
 def test_api_token_authority_and_new_v1_endpoints(tmp_path: Path) -> None:
     settings = Settings(
         db_path=tmp_path / "api.db",
+        api_port=0,
         api_token="operator-secret",
         operator_key="operator-secret",
         token_signing_secret="dedicated-signing-secret-xyz",
@@ -301,8 +417,24 @@ def test_api_token_authority_and_new_v1_endpoints(tmp_path: Path) -> None:
             Request(
                 method="POST",
                 path="/v1/tokens",
-                headers={"authorization": "Bearer operator-secret", "x-operator-key": "operator-secret"},
-                body=json.dumps({"agent_id": agent.id, "scopes": ["agent:run", "memory:read", "reasoning:read", "reasoning:write", "workflow:run", "workflow:read", "observability:read"]}).encode(),
+                headers={
+                    "authorization": "Bearer operator-secret",
+                    "x-operator-key": "operator-secret",
+                },
+                body=json.dumps(
+                    {
+                        "agent_id": agent.id,
+                        "scopes": [
+                            "agent:run",
+                            "memory:read",
+                            "reasoning:read",
+                            "reasoning:write",
+                            "workflow:run",
+                            "workflow:read",
+                            "observability:read",
+                        ],
+                    }
+                ).encode(),
             )
         )
         assert resp_tok.status == 201
@@ -347,7 +479,14 @@ def test_api_token_authority_and_new_v1_endpoints(tmp_path: Path) -> None:
                 method="POST",
                 path="/v1/workflows",
                 headers={"authorization": f"Bearer {scoped_token}"},
-                body=json.dumps({"workflow_id": "wf_api_1", "agent_id": agent.id, "session_id": sess.id, "steps": [{"id": "s1", "tool": "echo", "arguments": {"message": "ok"}}]}).encode(),
+                body=json.dumps(
+                    {
+                        "workflow_id": "wf_api_1",
+                        "agent_id": agent.id,
+                        "session_id": sess.id,
+                        "steps": [{"id": "s1", "tool": "echo", "arguments": {"message": "ok"}}],
+                    }
+                ).encode(),
             )
         )
         assert resp_w.status == 201
@@ -374,4 +513,5 @@ def test_api_token_authority_and_new_v1_endpoints(tmp_path: Path) -> None:
         assert resp_ev.status == 200
         assert "pass_rate" in resp_ev.body
     finally:
+        server.close()
         c.close()

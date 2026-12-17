@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from typing import Protocol, Sequence, runtime_checkable
+from collections.abc import Sequence
+from typing import Protocol, runtime_checkable
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 
@@ -16,14 +17,13 @@ class EmbeddingProvider(Protocol):
 
     dimensions: int
 
-    def embed(self, text: str) -> tuple[float, ...]:
-        ...
+    def embed(self, text: str) -> tuple[float, ...]: ...
 
 
 def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     if len(a) != len(b) or not a:
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b))
+    dot = sum(x * y for x, y in zip(a, b, strict=False))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     if na == 0.0 or nb == 0.0:

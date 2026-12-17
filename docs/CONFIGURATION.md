@@ -276,6 +276,45 @@ rely on environment-based configuration for credentials.
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `AGENT_CORE_TOKEN_SIGNING_SECRET` | unset | Dedicated HMAC-SHA256 signing secret for scoped agent tokens (separate from `AGENT_CORE_API_TOKEN`). |
-| `AGENT_CORE_EMBEDDING_PROVIDER` | `deterministic_hash` | Pluggable embedding provider (`deterministic_hash` or `none`). |
-| `AGENT_CORE_HYBRID_MEMORY_ENABLED` | `true` | Enable hybrid BM25 + embedding retrieval in model context building. |
-| `AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT` | `0.35` | Weight `[0.0, 1.0]` for semantic similarity in hybrid scoring. |
+| `AGENT_CORE_EMBEDDING_PROVIDER` | `deterministic_hash` | `deterministic_hash` uses a local unigram/character-trigram feature hash; `none` disables embedding retrieval and embedding-based duplicate consolidation while retaining BM25. No network provider is implemented. |
+| `AGENT_CORE_HYBRID_MEMORY_ENABLED` | `true` | Enable hybrid BM25 + embedding retrieval in model context building. With provider `none`, retrieval is BM25-only. |
+| `AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT` | `0.35` | Finite weight in `[0.0, 1.0]` for embedding similarity in hybrid scoring. |
+
+
+## Advanced multi-step planning
+
+`agent_core/planning/` uses these bounded limits for DAG execution, capability
+based delegation and automatic replanning.  The plan-level token/cost/time
+limits are optional; `0`/unset means that only the global provider budget
+ledger applies.  A plan can also override its token/cost/time budget at
+creation time.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `AGENT_CORE_PLANNING_MAX_CONCURRENT_TASKS` | `4` | Upper bound for a plan's DAG batch size (`1..32`). |
+| `AGENT_CORE_PLANNING_MAX_DECOMPOSITION_DEPTH` | `3` | Maximum accepted `goal_spec.decomposition_depth` (`1..8`). |
+| `AGENT_CORE_PLANNING_MAX_REPLANNING_ITERATIONS` | `2` | Maximum automatic/manual replanning iterations per plan (`0..10`). |
+| `AGENT_CORE_PLANNING_MAX_STEP_ATTEMPTS` | `1` | Task attempts for each materialized plan step (`1..5`). |
+| `AGENT_CORE_PLANNING_MAX_PLAN_TOKENS` | `0` | Default plan-scoped token ceiling (`0..1000000000`; `0` = no plan ceiling). |
+| `AGENT_CORE_PLANNING_MAX_PLAN_COST_USD` | unset | Default plan-scoped USD ceiling (`0..1000000`). |
+| `AGENT_CORE_PLANNING_MAX_PLAN_SECONDS` | unset | Default plan wall-clock deadline in seconds (`0 < value <= 604800`). |
+
+## Provider budget ledger (`Settings`, migration v7)
+
+The router reserves budget before each provider call and commits it afterwards
+through `BudgetLedger`; usage survives restarts in the `provider_budget_ledger`
+table and is exposed by `GET /v1/diagnostics` (`budget`) and the public
+configuration snapshot (`budget`).
+
+| Variable | Default | Bounds / notes |
+|---|---|---|
+| `AGENT_CORE_BUDGET_MAX_TOKENS` | `100000` | `0..1000000000`; cumulative token ceiling across settled and reserved calls. `0` rejects every call with `budget_exceeded` |
+| `AGENT_CORE_BUDGET_MAX_COST_USD` | `10` | finite `0..1000000`; cumulative estimated/actual cost ceiling. `0` rejects every call with `budget_exceeded` |
+| `AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING` | `false` | boolean; when `true`, a call whose price cannot be estimated fails closed with `budget_exceeded` (`details.reason = unknown_pricing`). When `false` (default) **expensive calls to models without pricing metadata are not counted against the dollar ceiling** — only `AGENT_CORE_BUDGET_MAX_TOKENS` still bounds them, so the cost ceiling is advisory until pricing is declared or this flag is enabled |
+
+A call over either ceiling fails the model task with `task.error.code =
+budget_exceeded` (the invocation is recorded with `request_status = not_sent`,
+`response_status = not_received`); it is never retried. The ledger can be
+cleared only by the operator (`POST /v1/budget/reset` with `{"confirm": true}`,
+body `{"removed": n, "budget": <snapshot>}`, `budget.reset` audit event); the
+reset is deliberately not automatic.

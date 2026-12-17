@@ -180,8 +180,11 @@ List responses use the standard paged envelope (`count`, `limit`, `offset`,
 ## Limitations
 
 * One executor per database; no leases, heartbeats or multi-process workers.
-* Dependencies are static; there is no dead-letter queue and no per-step retry
-  policy, idempotency key or result cache.
+* Dependencies are static; there is no dead-letter queue and no per-step
+  retry policy. A successful step is checkpointed, and its result is cached
+  under an idempotency key binding agent, task, step position, tool and the
+  resolved arguments (`tool_idempotency`, migration v6): repeating the exact
+  same invocation reuses the cached result instead of re-running the tool.
 * Backoff is not jittered.
 * Terminal tasks cannot be re-run.
 * A shutdown cancels a running task cooperatively — it is not preempted.

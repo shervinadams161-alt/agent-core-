@@ -19,21 +19,29 @@ Auth model
 from __future__ import annotations
 
 import hmac
-from typing import TYPE_CHECKING, Any
+import math
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from .. import __version__
 from ..clock import parse_iso
-from ..errors import AuthenticationError, NotFoundError, ValidationError
-from ..events.contracts import AUDIT_CATEGORIES
+from ..errors import (
+    AuthenticationError,
+    ConfigurationError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
+from ..events.contracts import AUDIT_CATEGORIES, Event, EventType
 from ..memory.permissions import MemoryActor
-from ..models import AgentStatus, ApprovalStatus, TaskStatus
-from ..permissions.authorization import enforce_agent_ownership
+from ..models import Agent, AgentStatus, Approval, ApprovalStatus, Session, Task, TaskStatus
 from ..observability.context import (
     TRACE_ID_HEADER,
     current_request_id,
     validate_request_id,
 )
 from ..observability.metrics import PROMETHEUS_CONTENT_TYPE
+from ..permissions.authorization import enforce_agent_ownership
 from ..tasks.service import TaskHistory
 from .openapi import build_openapi_document, endpoint_inventory
 from .pagination import (
@@ -51,6 +59,15 @@ if TYPE_CHECKING:
 
 PUBLIC_PATHS = frozenset({"/", "/v1/health", "/v1/version"})
 
+_ServiceT = TypeVar("_ServiceT")
+
+
+def _require_service(service: _ServiceT | None, name: str) -> _ServiceT:
+    if service is None:
+        raise ConfigurationError(f"{name} is not configured")
+    return service
+
+
 _LANDING_HTML = """<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>SELF Agent Core</title></head>
@@ -65,6 +82,30 @@ _LANDING_HTML = """<!doctype html>
 </body>
 </html>
 """
+
+
+_PLAN_CREATE_KEYS = frozenset(
+    {
+        "goal",
+        "steps",
+        "strategy",
+        "rationale",
+        "agent_id",
+        "session_id",
+        "provider",
+        "model",
+        "execution_mode",
+        "max_concurrent",
+        "auto_replan",
+        "max_plan_tokens",
+        "max_plan_cost_usd",
+        "max_plan_seconds",
+        "goal_spec",
+        "success_criteria",
+        "require_clarification",
+    }
+)
+_PLAN_REVISE_KEYS = frozenset({"feedback", "steps", "strategy", "rationale", "provider", "model"})
 
 
 def _body_str(body: dict[str, Any], key: str, *, default: str | None = None) -> str | None:
@@ -181,6 +222,18 @@ def _trace_id(request: Request) -> str | None:
     return validate_request_id(supplied, field=TRACE_ID_HEADER)
 
 
+def _request_actor(request: Request) -> str:
+    """The actor recorded on state changes made through the API.
+
+    A scoped agent token acts as that agent (``agent:<id>``); the static
+    operator/API token acts as ``operator``.
+    """
+    identity = request.agent_identity
+    if identity is not None:
+        return f"agent:{identity.agent_id}"
+    return "operator"
+
+
 def _query_int(request: Request, name: str) -> int | None:
     raw = request.query_one(name)
     if raw is None:
@@ -194,6 +247,76 @@ def _query_int(request: Request, name: str) -> int | None:
 def build_router(container: Container) -> Router:
     router = Router()
     ctx = container
+
+    def _enforce_owner(
+        request: Request,
+        owner_agent_id: str | None,
+        *,
+        resource_type: str,
+        resource_id: str | None = None,
+    ) -> None:
+        identity = request.agent_identity
+        enforce_agent_ownership(
+            identity,
+            owner_agent_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            on_denied=(
+                lambda kind: ctx.logger.warning(
+                    "api.resource_access_denied",
+                    actor_agent_id=identity.agent_id,
+                    resource_type=kind,
+                )
+                if identity is not None
+                else None
+            ),
+        )
+
+    def _resource_not_found() -> NotFoundError:
+        return NotFoundError("resource not found")
+
+    def _owned_agent(request: Request, agent_id: str) -> Agent:
+        _enforce_owner(request, agent_id, resource_type="agent", resource_id=agent_id)
+        try:
+            return ctx.agents.get(agent_id)
+        except NotFoundError:
+            raise _resource_not_found() from None
+
+    def _owned_session(request: Request, session_id: str) -> Session:
+        try:
+            session = ctx.sessions.get(session_id)
+        except NotFoundError:
+            raise _resource_not_found() from None
+        _enforce_owner(request, session.agent_id, resource_type="session", resource_id=session_id)
+        return session
+
+    def _owned_task(request: Request, task_id: str) -> Task:
+        try:
+            task = ctx.tasks.get(task_id)
+        except NotFoundError:
+            raise _resource_not_found() from None
+        _enforce_owner(request, task.agent_id, resource_type="task", resource_id=task_id)
+        return task
+
+    def _authorize_approval(approval: Approval, request: Request) -> Approval:
+        task = _owned_task(request, approval.task_id)
+        if approval.agent_id != task.agent_id or approval.session_id != task.session_id:
+            ctx.logger.warning(
+                "api.resource_integrity_failure",
+                resource_type="approval",
+                actor_agent_id=(
+                    request.agent_identity.agent_id if request.agent_identity is not None else None
+                ),
+            )
+            raise _resource_not_found()
+        return approval
+
+    def _owned_approval(request: Request, approval_id: str) -> Approval:
+        try:
+            approval = ctx.approvals.get(approval_id)
+        except NotFoundError:
+            raise _resource_not_found() from None
+        return _authorize_approval(approval, request)
 
     # -- public -------------------------------------------------------------
     def landing(_: Request) -> Response:
@@ -328,21 +451,24 @@ def build_router(container: Container) -> Router:
 
     def list_agents(request: Request) -> Response:
         page = _page(request)
-        agents = [a.to_dict() for a in ctx.agents.list(limit=page.fetch, offset=page.offset)]
         if request.agent_identity is not None:
-            agents = [a for a in agents if a["id"] == request.agent_identity.agent_id]
+            agent = _owned_agent(request, request.agent_identity.agent_id)
+            return _paged([agent.to_dict()], "agents", page)
+        agents = [a.to_dict() for a in ctx.agents.list(limit=page.fetch, offset=page.offset)]
         return _paged_rows(agents, "agents", page)
 
     def get_agent(request: Request) -> Response:
-        agent = ctx.agents.get(request.params["agent_id"])
+        agent = _owned_agent(request, request.params["agent_id"])
         return Response(status=200, body={"agent": agent.to_dict()})
 
     def agent_configuration(request: Request) -> Response:
         agent_id = request.params["agent_id"]
-        enforce_agent_ownership(request.agent_identity, agent_id, resource_type="agent", resource_id=agent_id)
+        _owned_agent(request, agent_id)
         return Response(status=200, body=ctx.agents.configuration(agent_id))
 
     def transition_agent(request: Request) -> Response:
+        agent_id = request.params["agent_id"]
+        _owned_agent(request, agent_id)
         body = request.json()
         target_raw = _body_str(body, "status")
         if target_raw is None:
@@ -355,7 +481,7 @@ def build_router(container: Container) -> Router:
                 details={"field": "status", "allowed": [s.value for s in AgentStatus]},
             ) from exc
         agent = ctx.agents.transition(
-            request.params["agent_id"],
+            agent_id,
             target,
             reason=_body_str(body, "reason"),
             actor="operator",
@@ -369,16 +495,17 @@ def build_router(container: Container) -> Router:
         return ctx.agent_lifecycle
 
     def initialize_agent(request: Request) -> Response:
-        result = _lifecycle().initialize(
-            request.params["agent_id"], actor="operator", trace_id=_trace_id(request)
-        )
+        agent_id = request.params["agent_id"]
+        _owned_agent(request, agent_id)
+        result = _lifecycle().initialize(agent_id, actor="operator", trace_id=_trace_id(request))
         return Response(status=200, body=result.to_dict())
 
     def shutdown_agent(request: Request) -> Response:
         require_operator(ctx, request)
         body = request.json()
+        agent_id = request.params["agent_id"]
         result = _lifecycle().shutdown(
-            request.params["agent_id"],
+            agent_id,
             mode=_body_str(body, "mode", default="suspend") or "suspend",
             reason=_body_str(body, "reason"),
             actor="operator",
@@ -387,19 +514,21 @@ def build_router(container: Container) -> Router:
         return Response(status=200, body=result.to_dict())
 
     def agent_health(request: Request) -> Response:
+        agent_id = request.params["agent_id"]
+        _owned_agent(request, agent_id)
         return Response(
             status=200,
             body=_lifecycle().health(
-                request.params["agent_id"],
+                agent_id,
                 stuck_after_seconds=_query_int(request, "stuck_after_seconds"),
             ),
         )
 
     def agent_lifecycle(request: Request) -> Response:
         page = _page(request)
-        items, has_more = _lifecycle().lifecycle(
-            request.params["agent_id"], limit=page.limit, offset=page.offset
-        )
+        agent_id = request.params["agent_id"]
+        _owned_agent(request, agent_id)
+        items, has_more = _lifecycle().lifecycle(agent_id, limit=page.limit, offset=page.offset)
         return Response(status=200, body=page_envelope(items, "events", page, has_more=has_more))
 
     def update_model_config(request: Request) -> Response:
@@ -437,7 +566,7 @@ def build_router(container: Container) -> Router:
         agent_id = _body_str(body, "agent_id")
         if not agent_id:
             raise ValidationError("agent_id is required", details={"field": "agent_id"})
-        enforce_agent_ownership(request.agent_identity, agent_id, resource_type="session")
+        _owned_agent(request, agent_id)
         session = ctx.sessions.create(
             agent_id=agent_id,
             title=_body_str(body, "title", default="") or "",
@@ -458,19 +587,16 @@ def build_router(container: Container) -> Router:
         q_agent = request.query_one("agent_id")
         if request.agent_identity is not None:
             if q_agent is not None:
-                enforce_agent_ownership(request.agent_identity, q_agent, resource_type="session")
+                _enforce_owner(request, q_agent, resource_type="session")
             q_agent = request.agent_identity.agent_id
         sessions = [
             s.to_dict()
-            for s in ctx.sessions.list(
-                agent_id=q_agent, limit=page.fetch, offset=page.offset
-            )
+            for s in ctx.sessions.list(agent_id=q_agent, limit=page.fetch, offset=page.offset)
         ]
         return _paged_rows(sessions, "sessions", page)
 
     def get_session(request: Request) -> Response:
-        session = ctx.sessions.get(request.params["session_id"])
-        enforce_agent_ownership(request.agent_identity, session.agent_id, resource_type="session", resource_id=session.id)
+        session = _owned_session(request, request.params["session_id"])
         return Response(status=200, body={"session": session.to_dict()})
 
     def _session_transition(action: str) -> Any:
@@ -479,16 +605,20 @@ def build_router(container: Container) -> Router:
             reason = _body_str(body, "reason")
             trace_id = _trace_id(request)
             session_id = request.params["session_id"]
-            sess = ctx.sessions.get(session_id)
-            enforce_agent_ownership(request.agent_identity, sess.agent_id, resource_type="session", resource_id=session_id)
+            _owned_session(request, session_id)
+            actor = _request_actor(request)
             if action == "activate":
-                session = ctx.sessions.activate(session_id, trace_id=trace_id)
+                session = ctx.sessions.activate(session_id, actor=actor, trace_id=trace_id)
             elif action == "idle":
-                session = ctx.sessions.idle(session_id, trace_id=trace_id)
+                session = ctx.sessions.idle(session_id, actor=actor, trace_id=trace_id)
             elif action == "close":
-                session = ctx.sessions.close(session_id, reason=reason, trace_id=trace_id)
+                session = ctx.sessions.close(
+                    session_id, reason=reason, actor=actor, trace_id=trace_id
+                )
             else:
-                session = ctx.sessions.fail(session_id, reason=reason, trace_id=trace_id)
+                session = ctx.sessions.fail(
+                    session_id, reason=reason, actor=actor, trace_id=trace_id
+                )
             return Response(status=200, body={"session": session.to_dict()})
 
         return handler
@@ -508,7 +638,13 @@ def build_router(container: Container) -> Router:
             )
         if len(title) > MAX_TITLE_LENGTH:
             raise ValidationError("title too long", details={"field": "title"})
-        enforce_agent_ownership(request.agent_identity, agent_id, resource_type="task")
+        _enforce_owner(request, agent_id, resource_type="task")
+        session = _owned_session(request, session_id)
+        if session.agent_id != agent_id:
+            raise ValidationError(
+                "session does not belong to the given agent",
+                details={"field": "session_id"},
+            )
         task_input = _body_dict(body, "input")
         validate_task_input(task_input)  # validate the plan at creation time
         task = ctx.tasks.create(
@@ -539,15 +675,18 @@ def build_router(container: Container) -> Router:
                 ) from exc
         page = _page(request)
         q_agent = request.query_one("agent_id")
+        q_session = request.query_one("session_id")
         if request.agent_identity is not None:
             if q_agent is not None:
-                enforce_agent_ownership(request.agent_identity, q_agent, resource_type="task")
+                _enforce_owner(request, q_agent, resource_type="task")
+            if q_session is not None:
+                _owned_session(request, q_session)
             q_agent = request.agent_identity.agent_id
         tasks = [
             t.to_dict()
             for t in ctx.tasks.list(
                 agent_id=q_agent,
-                session_id=request.query_one("session_id"),
+                session_id=q_session,
                 status=status,
                 limit=page.fetch,
                 offset=page.offset,
@@ -556,32 +695,27 @@ def build_router(container: Container) -> Router:
         return _paged_rows(tasks, "tasks", page)
 
     def get_task(request: Request) -> Response:
-        task = ctx.tasks.get(request.params["task_id"])
-        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task.id)
+        task = _owned_task(request, request.params["task_id"])
         return Response(status=200, body={"task": task.to_dict()})
 
     def task_history(request: Request) -> Response:
-        task = ctx.tasks.get(request.params["task_id"])
-        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task.id)
+        task = _owned_task(request, request.params["task_id"])
         history: TaskHistory = ctx.tasks.history(task.id)
         return Response(status=200, body=history.to_dict())
 
     def task_steps(request: Request) -> Response:
         task_id = request.params["task_id"]
-        task = ctx.tasks.get(task_id)  # 404 for unknown task
-        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task_id)
+        _owned_task(request, task_id)
         steps = ctx.steps.list(task_id) if ctx.steps is not None else []
         return _paged([step.to_dict() for step in steps], "steps", _page(request))
 
     def task_attempts(request: Request) -> Response:
-        task = ctx.tasks.get(request.params["task_id"])
-        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task.id)
+        task = _owned_task(request, request.params["task_id"])
         attempts = ctx.tasks.attempts(task.id)
         return _paged([a.to_dict() for a in attempts], "attempts", _page(request))
 
     def retry_task(request: Request) -> Response:
-        existing = ctx.tasks.get(request.params["task_id"])
-        enforce_agent_ownership(request.agent_identity, existing.agent_id, resource_type="task", resource_id=existing.id)
+        _owned_task(request, request.params["task_id"])
         task = ctx.tasks.retry(
             request.params["task_id"],
             actor="operator",
@@ -649,24 +783,21 @@ def build_router(container: Container) -> Router:
     def execute_task(request: Request) -> Response:
         trace_id = _trace_id(request)
         task_id = request.params["task_id"]
-        task = ctx.tasks.get(task_id)
-        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task_id)
+        task = _owned_task(request, task_id)
         if task.status is TaskStatus.CREATED:
             ctx.tasks.enqueue(task_id, trace_id=trace_id)
         report = ctx.runtime.execute(task_id, trace_id=trace_id)
         return Response(status=200, body=report.to_dict())
 
     def resume_task(request: Request) -> Response:
-        task = ctx.tasks.get(request.params["task_id"])
-        enforce_agent_ownership(request.agent_identity, task.agent_id, resource_type="task", resource_id=task.id)
+        _owned_task(request, request.params["task_id"])
         report = ctx.runtime.resume_after_approval(
             request.params["task_id"], trace_id=_trace_id(request)
         )
         return Response(status=200, body=report.to_dict())
 
     def cancel_task(request: Request) -> Response:
-        existing = ctx.tasks.get(request.params["task_id"])
-        enforce_agent_ownership(request.agent_identity, existing.agent_id, resource_type="task", resource_id=existing.id)
+        _owned_task(request, request.params["task_id"])
         body = request.json()
         task = ctx.tasks.cancel(
             request.params["task_id"],
@@ -689,10 +820,15 @@ def build_router(container: Container) -> Router:
                     details={"field": "status"},
                 ) from exc
         page = _page(request)
+        task_id = request.query_one("task_id")
+        agent_id = request.agent_identity.agent_id if request.agent_identity is not None else None
+        if task_id is not None:
+            _owned_task(request, task_id)
         approvals = [
-            a.to_dict()
-            for a in ctx.approvals.list(
-                task_id=request.query_one("task_id"),
+            _authorize_approval(approval, request).to_dict()
+            for approval in ctx.approvals.list(
+                task_id=task_id,
+                agent_id=agent_id,
                 status=status,
                 limit=page.fetch,
                 offset=page.offset,
@@ -701,11 +837,12 @@ def build_router(container: Container) -> Router:
         return _paged_rows(approvals, "approvals", page)
 
     def get_approval(request: Request) -> Response:
-        approval = ctx.approvals.get(request.params["approval_id"])
+        approval = _owned_approval(request, request.params["approval_id"])
         return Response(status=200, body={"approval": approval.to_dict()})
 
     def decide_approval(request: Request) -> Response:
         require_operator(ctx, request)
+        _owned_approval(request, request.params["approval_id"])
         body = request.json()
         approve = body.get("approve")
         if not isinstance(approve, bool):
@@ -722,7 +859,7 @@ def build_router(container: Container) -> Router:
     # -- sessions transcript ---------------------------------------------------
     def list_session_messages(request: Request) -> Response:
         session_id = request.params["session_id"]
-        ctx.sessions.get(session_id)  # 404 for unknown session
+        _owned_session(request, session_id)
         conversation = ctx.conversation
         if conversation is None:
             raise NotFoundError("conversation service is not configured")
@@ -845,10 +982,82 @@ def build_router(container: Container) -> Router:
         )
         return Response(status=200, body={"tool": tool})
 
+    def _authorize_event_aggregate(
+        request: Request, aggregate_type: str, aggregate_id: str
+    ) -> None:
+        identity = request.agent_identity
+        if identity is None:
+            return
+        if aggregate_type == "agent":
+            _owned_agent(request, aggregate_id)
+        elif aggregate_type == "session":
+            _owned_session(request, aggregate_id)
+        elif aggregate_type == "task":
+            _owned_task(request, aggregate_id)
+        elif aggregate_type == "approval":
+            _owned_approval(request, aggregate_id)
+        elif aggregate_type == "goal":
+            goal_manager = _require_service(container.goal_manager, "goal_manager")
+            try:
+                goal = goal_manager.get(aggregate_id)
+            except NotFoundError:
+                raise _resource_not_found() from None
+            _enforce_owner(
+                request,
+                goal.owner_agent_id,
+                resource_type="goal",
+                resource_id=aggregate_id,
+            )
+        elif aggregate_type == "workflow":
+            if container.workflow_store is None:
+                raise _resource_not_found()
+            workflow = container.workflow_store.load(aggregate_id)
+            if workflow is None:
+                raise _resource_not_found()
+            _enforce_owner(
+                request,
+                workflow.get("agent_id"),
+                resource_type="workflow",
+                resource_id=aggregate_id,
+            )
+        elif aggregate_type == "plan":
+            planning = _require_service(container.planning, "planning")
+            try:
+                plan = planning.get_plan(aggregate_id)
+            except NotFoundError:
+                raise _resource_not_found() from None
+            _enforce_owner(
+                request,
+                plan.owner_agent_id,
+                resource_type="plan",
+                resource_id=aggregate_id,
+            )
+        elif aggregate_type == "memory":
+            try:
+                container.memories.get(
+                    aggregate_id,
+                    actor=MemoryActor.agent(identity.agent_id),
+                    trace_id=_trace_id(request),
+                )
+            except PermissionDeniedError as exc:
+                raise _safe_memory_denial(exc) from None
+        else:
+            raise PermissionDeniedError("event access denied", details={"resource_type": "event"})
+
     def list_events(request: Request) -> Response:
         page = _page(request)
+        aggregate_id = request.query_one("aggregate_id")
+        aggregate_type = request.query_one("aggregate_type")
+        if request.agent_identity is not None:
+            if not aggregate_id or not aggregate_type:
+                raise ValidationError(
+                    "agent-scoped event queries require aggregate_id and aggregate_type",
+                    details={"fields": ["aggregate_id", "aggregate_type"]},
+                )
+            _authorize_event_aggregate(request, aggregate_type, aggregate_id)
         events = ctx.events.list(
-            aggregate_id=request.query_one("aggregate_id"),
+            aggregate_id=aggregate_id,
+            aggregate_type=aggregate_type,
             event_type=request.query_one("type"),
             limit=page.fetch,
             offset=page.offset,
@@ -913,20 +1122,33 @@ def build_router(container: Container) -> Router:
         return _paged_rows(spans, "spans", page, keep="last")
 
     # -- memories -----------------------------------------------------------
+    def _safe_memory_denial(exc: PermissionDeniedError) -> PermissionDeniedError:
+        reason = exc.details.get("reason")
+        details = {"reason": reason} if isinstance(reason, str) else {}
+        return PermissionDeniedError("memory access denied", details=details)
+
     def _memory_actor(request: Request, body: dict[str, Any] | None = None) -> MemoryActor:
-        """Who is acting: the authenticated agent identity, named agent (with static token), or operator."""
+        """Resolve the authenticated agent, named root actor, or operator."""
         source = body or {}
-        supplied_agent = source.get("agent_id") or request.query_one("agent_id")
+        supplied_agent = (
+            _body_str(source, "agent_id") if "agent_id" in source else request.query_one("agent_id")
+        )
         if request.agent_identity is not None:
-            if isinstance(supplied_agent, str) and supplied_agent:
-                enforce_agent_ownership(request.agent_identity, supplied_agent, resource_type="memory")
+            if supplied_agent:
+                _enforce_owner(request, supplied_agent, resource_type="memory")
             agent_id: str | None = request.agent_identity.agent_id
         else:
-            agent_id = supplied_agent if isinstance(supplied_agent, str) and supplied_agent else None
-        session_id = source.get("session_id") or request.query_one("session_id")
+            agent_id = supplied_agent or None
+        session_id = (
+            _body_str(source, "session_id")
+            if "session_id" in source
+            else request.query_one("session_id")
+        )
+        if session_id:
+            _owned_session(request, session_id)
         return MemoryActor(
             agent_id=agent_id,
-            session_id=session_id if isinstance(session_id, str) and session_id else None,
+            session_id=session_id or None,
             is_operator=_has_operator_key(ctx, request),
         )
 
@@ -1012,7 +1234,7 @@ def build_router(container: Container) -> Router:
 
     def agent_memories(request: Request) -> Response:
         agent_id = request.params["agent_id"]
-        ctx.agents.get(agent_id)
+        _owned_agent(request, agent_id)
         actor = _memory_actor(request)
         if not actor.is_operator:
             # Without the operator key the caller acts as the agent itself.
@@ -1022,9 +1244,12 @@ def build_router(container: Container) -> Router:
     def get_memory(request: Request) -> Response:
         actor = _memory_actor(request)
         _require_actor(actor)
-        record = ctx.memories.get(
-            request.params["memory_id"], actor=actor, trace_id=_trace_id(request)
-        )
+        try:
+            record = ctx.memories.get(
+                request.params["memory_id"], actor=actor, trace_id=_trace_id(request)
+            )
+        except PermissionDeniedError as exc:
+            raise _safe_memory_denial(exc) from None
         return Response(status=200, body={"memory": record.to_dict()})
 
     def update_memory(request: Request) -> Response:
@@ -1053,20 +1278,26 @@ def build_router(container: Container) -> Router:
             changes["expires_at"] = _body_timestamp(body, "expires_at")
         if "ttl_seconds" in body:
             changes["ttl_seconds"] = _body_int(body, "ttl_seconds")
-        record = ctx.memories.update(
-            request.params["memory_id"],
-            expected_version=expected_version,
-            actor=actor,
-            trace_id=_trace_id(request),
-            **changes,
-        )
+        try:
+            record = ctx.memories.update(
+                request.params["memory_id"],
+                expected_version=expected_version,
+                actor=actor,
+                trace_id=_trace_id(request),
+                **changes,
+            )
+        except PermissionDeniedError as exc:
+            raise _safe_memory_denial(exc) from None
         return Response(status=200, body={"memory": record.to_dict()})
 
     def delete_memory(request: Request) -> Response:
         actor = _memory_actor(request)
         _require_actor(actor)
         memory_id = request.params["memory_id"]
-        ctx.memories.delete(memory_id, actor=actor, trace_id=_trace_id(request))
+        try:
+            ctx.memories.delete(memory_id, actor=actor, trace_id=_trace_id(request))
+        except PermissionDeniedError as exc:
+            raise _safe_memory_denial(exc) from None
         return Response(status=200, body={"deleted": True, "memory_id": memory_id})
 
     # -- registration ---------------------------------------------------------
@@ -1165,14 +1396,37 @@ def build_router(container: Container) -> Router:
         )
 
     def create_goal(request: Request) -> Response:
+        goal_manager = _require_service(container.goal_manager, "goal_manager")
         body = request.json()
         desc = _body_str(body, "description")
         if not desc:
             raise ValidationError("description is required", details={"field": "description"})
         priority = body.get("priority", 50)
         parent_id = _body_str(body, "parent_id")
-        owner = request.agent_identity.agent_id if request.agent_identity is not None else _body_str(body, "agent_id")
-        goal = container.goal_manager.create(desc, priority=priority, parent_id=parent_id, owner_agent_id=owner)
+        requested_owner = _body_str(body, "agent_id")
+        if request.agent_identity is not None:
+            if requested_owner is not None:
+                _enforce_owner(request, requested_owner, resource_type="goal")
+            owner = request.agent_identity.agent_id
+        else:
+            owner = requested_owner
+        if owner is not None:
+            _owned_agent(request, owner)
+        if parent_id is not None:
+            try:
+                parent = goal_manager.get(parent_id)
+            except NotFoundError:
+                raise _resource_not_found() from None
+            _enforce_owner(
+                request, parent.owner_agent_id, resource_type="goal", resource_id=parent_id
+            )
+            if owner is None:
+                owner = parent.owner_agent_id
+            elif parent.owner_agent_id != owner:
+                raise _resource_not_found()
+        goal = goal_manager.create(
+            desc, priority=priority, parent_id=parent_id, owner_agent_id=owner
+        )
         return json_response(
             {
                 "id": goal.id,
@@ -1185,9 +1439,10 @@ def build_router(container: Container) -> Router:
         )
 
     def list_goals(request: Request) -> Response:
+        goal_manager = _require_service(container.goal_manager, "goal_manager")
         page = parse_page(request)
         owner = request.agent_identity.agent_id if request.agent_identity is not None else None
-        all_goals = container.goal_manager.list_goals(owner_agent_id=owner)
+        all_goals = goal_manager.list_goals(owner_agent_id=owner)
         items = [
             {
                 "id": g.id,
@@ -1205,25 +1460,52 @@ def build_router(container: Container) -> Router:
     def plan_goal(request: Request) -> Response:
         from ..reasoning import DeterministicPlanningStrategy, PlanningContext
 
+        goal_manager = _require_service(container.goal_manager, "goal_manager")
+        planning_engine = _require_service(container.planning_engine, "planning_engine")
         goal_id = request.params["goal_id"]
-        goal = container.goal_manager.get(goal_id)
-        enforce_agent_ownership(request.agent_identity, goal.owner_agent_id, resource_type="goal", resource_id=goal_id)
+        try:
+            goal = goal_manager.get(goal_id)
+        except NotFoundError:
+            raise _resource_not_found() from None
+        _enforce_owner(request, goal.owner_agent_id, resource_type="goal", resource_id=goal_id)
         body = request.json()
         agent_id = _body_str(body, "agent_id")
         session_id = _body_str(body, "session_id")
-        execute = bool(body.get("execute", False))
+        execute_raw = body.get("execute", False)
+        if not isinstance(execute_raw, bool):
+            raise ValidationError("execute must be a boolean", details={"field": "execute"})
+        execute = execute_raw
         tool_mapping = _body_dict(body, "tool_mapping")
-        plan = container.planning_engine.plan(goal, DeterministicPlanningStrategy(), PlanningContext())
+        if (agent_id is None) != (session_id is None):
+            raise ValidationError(
+                "agent_id and session_id must be supplied together",
+                details={"fields": ["agent_id", "session_id"]},
+            )
+        if agent_id is not None and session_id is not None:
+            _owned_agent(request, agent_id)
+            session = _owned_session(request, session_id)
+            if session.agent_id != agent_id:
+                raise _resource_not_found()
+        plan = planning_engine.plan(goal, DeterministicPlanningStrategy(), PlanningContext())
         payload: dict[str, Any] = {
             "goal_id": goal.id,
             "plan_id": plan.id,
             "strategy_id": plan.strategy_id,
-            "steps": [{"id": s.id, "action": s.action, "description": s.description, "dependencies": list(s.dependencies)} for s in plan.tasks],
+            "steps": [
+                {
+                    "id": s.id,
+                    "action": s.action,
+                    "description": s.description,
+                    "dependencies": list(s.dependencies),
+                }
+                for s in plan.tasks
+            ],
         }
         if agent_id and session_id:
+            reasoning_bridge = _require_service(container.reasoning_bridge, "reasoning_bridge")
             if execute:
-                task = container.reasoning_bridge.execute_plan_via_runtime(
-                    goal_manager=container.goal_manager,
+                task = reasoning_bridge.execute_plan_via_runtime(
+                    goal_manager=goal_manager,
                     runtime=container.runtime,
                     agent_id=agent_id,
                     session_id=session_id,
@@ -1232,7 +1514,7 @@ def build_router(container: Container) -> Router:
                     tool_mapping=tool_mapping,
                 )
             else:
-                task = container.reasoning_bridge.materialize_task(
+                task = reasoning_bridge.materialize_task(
                     agent_id=agent_id,
                     session_id=session_id,
                     goal=goal,
@@ -1244,21 +1526,86 @@ def build_router(container: Container) -> Router:
         return json_response(payload, status=201)
 
     def run_workflow(request: Request) -> Response:
+        workflow_engine = _require_service(container.workflow_engine, "workflow_engine")
         body = request.json()
         workflow_id = _body_str(body, "workflow_id")
         agent_id = _body_str(body, "agent_id")
         session_id = _body_str(body, "session_id")
-        steps = body.get("steps")
-        if not workflow_id or not agent_id or not session_id or not isinstance(steps, list) or not steps:
-            raise ValidationError("workflow_id, agent_id, session_id, and non-empty steps are required")
-        enforce_agent_ownership(request.agent_identity, agent_id, resource_type="workflow", resource_id=workflow_id)
-        res = container.workflow_engine.run_with_tasks(
+        steps_raw = body.get("steps")
+        if (
+            not workflow_id
+            or not agent_id
+            or not session_id
+            or not isinstance(steps_raw, list)
+            or not steps_raw
+        ):
+            raise ValidationError(
+                "workflow_id, agent_id, session_id, and non-empty steps are required"
+            )
+        _owned_agent(request, agent_id)
+        session = _owned_session(request, session_id)
+        if session.agent_id != agent_id:
+            raise _resource_not_found()
+
+        steps: list[dict[str, Any]] = []
+        for index, raw_step in enumerate(steps_raw, start=1):
+            if not isinstance(raw_step, dict):
+                raise ValidationError(
+                    "each workflow step must be an object",
+                    details={"field": "steps", "index": index - 1},
+                )
+            step_id = _body_str(raw_step, "id", default=f"step_{index}")
+            tool = _body_str(raw_step, "tool")
+            if not step_id or not tool:
+                raise ValidationError(
+                    "each workflow step requires non-empty id and tool",
+                    details={"field": "steps", "index": index - 1},
+                )
+            step: dict[str, Any] = {
+                "id": step_id,
+                "tool": tool,
+                "arguments": _body_dict(raw_step, "arguments"),
+                "depends_on": list(_body_str_list(raw_step, "depends_on")),
+            }
+            timeout_s = _body_number(raw_step, "timeout_s")
+            if timeout_s is not None:
+                if not math.isfinite(timeout_s) or timeout_s <= 0:
+                    raise ValidationError(
+                        "timeout_s must be a finite positive number",
+                        details={"field": "timeout_s", "index": index - 1},
+                    )
+                step["timeout_s"] = timeout_s
+            steps.append(step)
+
+        deadline_s = _body_number(body, "deadline_s")
+        if deadline_s is not None and (not math.isfinite(deadline_s) or deadline_s <= 0):
+            raise ValidationError("deadline_s must be a finite positive number")
+
+        if container.workflow_store is not None:
+            existing = container.workflow_store.load(workflow_id)
+            if existing is not None:
+                existing_owner = existing.get("agent_id")
+                _enforce_owner(
+                    request,
+                    existing_owner,
+                    resource_type="workflow",
+                    resource_id=workflow_id,
+                )
+                if existing_owner != agent_id:
+                    raise ConflictError(
+                        "workflow identifier is already assigned to another agent",
+                        details={"resource_type": "workflow"},
+                    )
+
+        res = workflow_engine.run_with_tasks(
             workflow_id=workflow_id,
             tool_steps=steps,
             task_service=container.tasks,
             runtime=container.runtime,
             agent_id=agent_id,
             session_id=session_id,
+            deadline_s=deadline_s,
+            task_worker=container.worker,
         )
         return json_response(
             {
@@ -1270,9 +1617,304 @@ def build_router(container: Container) -> Router:
             status=201,
         )
 
+    def cancel_workflow(request: Request) -> Response:
+        workflow_id = request.params["workflow_id"]
+        if container.workflow_store is None:
+            raise NotFoundError("workflow persistence is not configured")
+        workflow_engine = _require_service(container.workflow_engine, "workflow_engine")
+        workflow = container.workflow_store.load(workflow_id)
+        if workflow is None:
+            raise _resource_not_found()
+        _enforce_owner(
+            request,
+            workflow.get("agent_id"),
+            resource_type="workflow",
+            resource_id=workflow_id,
+        )
+        if not workflow_engine.cancel(workflow_id):
+            raise ConflictError(
+                "workflow is not currently active",
+                details={"resource_type": "workflow"},
+            )
+        return json_response(
+            {"workflow_id": workflow_id, "status": "cancellation_requested"},
+            status=202,
+        )
+
+    # -- multi-step planning engine ---------------------------------------------
+    def _plan_not_found() -> NotFoundError:
+        return NotFoundError("plan not found", details={"resource_type": "plan"})
+
+    def _owned_plan(request: Request, plan_id: str) -> Any:
+        planning = _require_service(container.planning, "planning")
+        try:
+            plan = planning.get_plan(plan_id)
+        except NotFoundError:
+            raise _plan_not_found() from None
+        _enforce_owner(request, plan.owner_agent_id, resource_type="plan", resource_id=plan_id)
+        return plan
+
+    def _plan_owner(request: Request, requested_agent_id: str | None) -> str | None:
+        if request.agent_identity is not None:
+            if requested_agent_id is not None:
+                _enforce_owner(
+                    request,
+                    requested_agent_id,
+                    resource_type="agent",
+                    resource_id=requested_agent_id,
+                )
+            return request.agent_identity.agent_id
+        return requested_agent_id
+
+    def _plan_body(request: Request) -> dict[str, Any]:
+        body = request.json()
+        unknown = sorted(set(body) - _PLAN_CREATE_KEYS)
+        if unknown:
+            raise ValidationError(
+                f"request body has unknown keys: {unknown}",
+                details={"unknown": unknown},
+            )
+        return body
+
+    def _plan_strategy(body: dict[str, Any]) -> str:
+        value = _body_str(body, "strategy", default="auto")
+        if value not in {"auto", "deterministic", "model"}:
+            raise ValidationError(
+                f"unknown planning strategy: {value}",
+                details={"field": "strategy", "allowed": ["auto", "deterministic", "model"]},
+            )
+        return value
+
+    def _plan_steps(body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        raw = body.get("steps")
+        if raw is None:
+            return None
+        if not isinstance(raw, list):
+            raise ValidationError("steps must be an array", details={"field": "steps"})
+        for index, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ValidationError(
+                    f"steps[{index}] must be an object", details={"field": "steps", "index": index}
+                )
+        return raw
+
+    def create_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = _plan_body(request)
+        goal = _body_str(body, "goal")
+        if not goal or not goal.strip():
+            raise ValidationError("goal is required", details={"field": "goal"})
+        strategy = _plan_strategy(body)
+        steps = _plan_steps(body)
+        agent_id = _body_str(body, "agent_id")
+        session_id = _body_str(body, "session_id")
+        owner = _plan_owner(request, agent_id)
+        if agent_id:
+            _owned_agent(request, agent_id)
+        if session_id:
+            session = _owned_session(request, session_id)
+            if agent_id and session.agent_id != agent_id:
+                raise _resource_not_found()
+        if (agent_id is None) != (session_id is None):
+            raise ValidationError(
+                "agent_id and session_id must be supplied together",
+                details={"fields": ["agent_id", "session_id"]},
+            )
+        execution_mode = _body_str(body, "execution_mode", default="sequential") or "sequential"
+        if execution_mode not in {"sequential", "dag"}:
+            raise ValidationError(
+                f"unknown execution_mode: {execution_mode}",
+                details={"field": "execution_mode", "allowed": ["dag", "sequential"]},
+            )
+        auto_replan = body.get("auto_replan", False)
+        if not isinstance(auto_replan, bool):
+            raise ValidationError("auto_replan must be a boolean", details={"field": "auto_replan"})
+        require_clarification = body.get("require_clarification", False)
+        if not isinstance(require_clarification, bool):
+            raise ValidationError(
+                "require_clarification must be a boolean",
+                details={"field": "require_clarification"},
+            )
+        criteria = body.get("success_criteria")
+        if criteria is not None and not isinstance(criteria, list):
+            raise ValidationError(
+                "success_criteria must be an array", details={"field": "success_criteria"}
+            )
+        plan = planning.create_plan(
+            goal,
+            steps=steps,
+            strategy=strategy,
+            rationale=_body_str(body, "rationale"),
+            agent_id=agent_id,
+            session_id=session_id,
+            owner_agent_id=owner,
+            provider=_body_str(body, "provider"),
+            model=_body_str(body, "model"),
+            trace_id=_trace_id(request),
+            execution_mode=execution_mode,
+            max_concurrent=_body_int(body, "max_concurrent"),
+            auto_replan=auto_replan,
+            max_plan_tokens=_body_int(body, "max_plan_tokens"),
+            max_plan_cost_usd=_body_number(body, "max_plan_cost_usd"),
+            max_plan_seconds=_body_number(body, "max_plan_seconds"),
+            goal_spec=_body_dict(body, "goal_spec") or None,
+            success_criteria_checks=criteria,
+            allow_delegation=request.agent_identity is None,
+            require_clarification=require_clarification,
+        )
+        return json_response({"plan": plan.to_dict()}, status=201)
+
+    def list_plans(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        page = _page(request)
+        owner = request.agent_identity.agent_id if request.agent_identity is not None else None
+        rows = planning.list_plans(
+            status=request.query_one("status"),
+            owner_agent_id=owner,
+            agent_id=request.query_one("agent_id"),
+            limit=page.fetch,
+            offset=page.offset,
+        )
+        return _paged_rows([plan.to_dict() for plan in rows], "plans", page)
+
+    def get_plan(request: Request) -> Response:
+        plan = _owned_plan(request, request.params["plan_id"])
+        return json_response({"plan": plan.to_dict()})
+
+    def execute_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = request.json()
+        plan = _owned_plan(request, request.params["plan_id"])
+        agent_id = _body_str(body, "agent_id")
+        session_id = _body_str(body, "session_id")
+        if agent_id:
+            _owned_agent(request, agent_id)
+        if session_id:
+            _owned_session(request, session_id)
+        updated, report = planning.execute_plan(
+            plan.id,
+            agent_id=agent_id,
+            session_id=session_id,
+            trace_id=_trace_id(request),
+            actor=_request_actor(request),
+        )
+        payload: dict[str, Any] = {
+            "plan": updated.to_dict(),
+            "task_id": (
+                updated.task_id
+                if updated.task_id is not None
+                else (report.task.id if report is not None else None)
+            ),
+            "task_status": report.task.status.value if report is not None else None,
+            "completed": bool(report.completed) if report is not None else False,
+            "pending_approval_id": (
+                report.pending_approval_id if report is not None else updated.pending_approval_id
+            ),
+            "tool_executions": report.tool_executions if report is not None else [],
+        }
+        return json_response(payload)
+
+    def revise_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = request.json()
+        unknown = sorted(set(body) - _PLAN_REVISE_KEYS)
+        if unknown:
+            raise ValidationError(
+                f"request body has unknown keys: {unknown}", details={"unknown": unknown}
+            )
+        plan = _owned_plan(request, request.params["plan_id"])
+        updated = planning.revise_plan(
+            plan.id,
+            feedback=_body_str(body, "feedback"),
+            steps=_plan_steps(body),
+            strategy=_plan_strategy(body) if "strategy" in body else None,
+            rationale=_body_str(body, "rationale"),
+            provider=_body_str(body, "provider"),
+            model=_body_str(body, "model"),
+            trace_id=_trace_id(request),
+            allow_delegation=request.agent_identity is None,
+        )
+        return json_response({"plan": updated.to_dict()})
+
+    def plan_graph(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        plan = _owned_plan(request, request.params["plan_id"])
+        analysis = planning.plan_graph(plan.id)
+        return json_response({"plan_id": plan.id, "revision": plan.revision, "graph": analysis})
+
+    def plan_steps(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        plan = _owned_plan(request, request.params["plan_id"])
+        revision = _query_int(request, "revision")
+        runs = planning.step_runs(plan.id, revision=revision)
+        return json_response(
+            {
+                "plan_id": plan.id,
+                "revision": plan.revision if revision is None else revision,
+                "steps": runs,
+                "count": len(runs),
+            }
+        )
+
+    def replan_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = request.json()
+        unknown = sorted(set(body) - {"feedback", "force"})
+        if unknown:
+            raise ValidationError(
+                f"request body has unknown keys: {unknown}", details={"unknown": unknown}
+            )
+        force = body.get("force", True)
+        if not isinstance(force, bool):
+            raise ValidationError("force must be a boolean", details={"field": "force"})
+        plan = _owned_plan(request, request.params["plan_id"])
+        updated = planning.replan_plan(
+            plan.id,
+            feedback=_body_str(body, "feedback"),
+            trace_id=_trace_id(request),
+            allow_when_disabled=force,
+        )
+        return json_response({"plan": updated.to_dict()})
+
+    def recover_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        plan = _owned_plan(request, request.params["plan_id"])
+        updated, report, recovered = planning.recover_plan(
+            plan.id,
+            trace_id=_trace_id(request),
+            actor=_request_actor(request),
+        )
+        return json_response(
+            {
+                "plan": updated.to_dict(),
+                "recovered_tasks": recovered,
+                "task_id": (
+                    updated.task_id
+                    if updated.task_id is not None
+                    else (report.task.id if report is not None else None)
+                ),
+                "task_status": report.task.status.value if report is not None else None,
+                "completed": bool(report.completed) if report is not None else False,
+            }
+        )
+
+    def cancel_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = request.json()
+        plan = _owned_plan(request, request.params["plan_id"])
+        updated = planning.cancel_plan(
+            plan.id,
+            reason=_body_str(body, "reason"),
+            actor=_request_actor(request),
+            trace_id=_trace_id(request),
+        )
+        return json_response({"plan": updated.to_dict()})
+
     def list_workflows(request: Request) -> Response:
         page = parse_page(request)
-        owner_agent = request.agent_identity.agent_id if request.agent_identity is not None else None
+        owner_agent = (
+            request.agent_identity.agent_id if request.agent_identity is not None else None
+        )
         rows = (
             container.workflow_store.list_workflows(
                 limit=page.limit + 1, offset=page.offset, agent_id=owner_agent
@@ -1283,6 +1925,8 @@ def build_router(container: Container) -> Router:
         return _paged_rows(rows, "workflows", page)
 
     def supervisor_coordinate(request: Request) -> Response:
+        require_operator(container, request)
+        supervisor = _require_service(container.supervisor, "supervisor")
         from ..multi_agent import DelegatedStep
 
         body = request.json()
@@ -1297,7 +1941,7 @@ def build_router(container: Container) -> Router:
             )
             for i, s in enumerate(raw_steps, start=1)
         ]
-        rep = container.supervisor.coordinate_runtime(
+        rep = supervisor.coordinate_runtime(
             dsteps,
             agent_service=container.agents,
             session_service=container.sessions,
@@ -1324,20 +1968,13 @@ def build_router(container: Container) -> Router:
         )
 
     def evaluation_report(request: Request) -> Response:
+        system_evaluator = _require_service(container.system_evaluator, "system_evaluator")
         from ..observability.evaluation import EvaluationCase
 
         task_id = request.query_one("task_id")
         if task_id:
-            task = container.tasks.get(task_id)
-            enforce_agent_ownership(
-                request.agent_identity,
-                task.agent_id,
-                resource_type="task",
-                resource_id=task.id,
-            )
-            exec_rep = container.system_evaluator.evaluate_task_from_container(
-                container, task.id
-            )
+            task = _owned_task(request, task_id)
+            exec_rep = system_evaluator.evaluate_task_from_container(container, task.id)
             return json_response(
                 {
                     "task_id": exec_rep.task_id,
@@ -1350,8 +1987,11 @@ def build_router(container: Container) -> Router:
                 }
             )
 
-        counts = container.tasks.status_counts()
-        rep = container.system_evaluator.evaluate(
+        ident = request.agent_identity
+        counts = container.tasks.status_counts(
+            agent_id=ident.agent_id if ident is not None else None
+        )
+        rep = system_evaluator.evaluate(
             [
                 EvaluationCase(
                     "tasks_healthy",
@@ -1361,14 +2001,16 @@ def build_router(container: Container) -> Router:
                 )
             ]
         )
-        ident = request.agent_identity
-        if ident is not None and ident.agent_id != "__operator__" and not ident.has_scope("operator:admin"):
+        if (
+            ident is not None
+            and ident.agent_id != "__operator__"
+            and not ident.has_scope("operator:admin")
+        ):
             visible_tasks = container.tasks.list(agent_id=ident.agent_id, limit=50)
         else:
             visible_tasks = container.tasks.list(limit=50)
         exec_reports = [
-            container.system_evaluator.evaluate_task_from_container(container, t.id)
-            for t in visible_tasks
+            system_evaluator.evaluate_task_from_container(container, t.id) for t in visible_tasks
         ]
         return json_response(
             {
@@ -1392,14 +2034,62 @@ def build_router(container: Container) -> Router:
             }
         )
 
+    def reset_budget(request: Request) -> Response:
+        require_operator(container, request)
+        if container.budget_ledger is None:
+            raise NotFoundError("budget ledger is not configured")
+        body = request.json()
+        if body.get("confirm") is not True:
+            raise ValidationError(
+                'resetting the budget ledger requires {"confirm": true}; it erases the '
+                "recorded usage and reservations",
+                details={"field": "confirm"},
+            )
+        removed = container.budget_ledger.reset()
+        snapshot = container.budget_ledger.snapshot()
+        limits = {
+            "max_tokens": container.budget_ledger.limits.max_tokens,
+            "max_cost_usd": container.budget_ledger.limits.max_cost_usd,
+            "fail_on_unknown_pricing": container.budget_ledger.limits.fail_on_unknown_pricing,
+        }
+        container.events.emit(
+            Event(
+                event_type=EventType.BUDGET_RESET,
+                aggregate_type="budget",
+                aggregate_id="provider_budget",
+                payload={
+                    "removed_records": removed,
+                    "actor": _request_actor(request),
+                    "limits": limits,
+                },
+                trace_id=_trace_id(request),
+                occurred_at=container.clock.now(),
+            )
+        )
+        return json_response(
+            {"removed": removed, "budget": {"limits": limits, **snapshot.to_dict()}}
+        )
+
     router.add("POST", "/v1/tokens", issue_token)
     router.add("POST", "/v1/goals", create_goal)
     router.add("GET", "/v1/goals", list_goals)
     router.add("POST", "/v1/goals/{goal_id}/plan", plan_goal)
     router.add("POST", "/v1/workflows", run_workflow)
+    router.add("POST", "/v1/plans", create_plan)
+    router.add("GET", "/v1/plans", list_plans)
+    router.add("GET", "/v1/plans/{plan_id}", get_plan)
+    router.add("POST", "/v1/plans/{plan_id}/execute", execute_plan)
+    router.add("POST", "/v1/plans/{plan_id}/revise", revise_plan)
+    router.add("POST", "/v1/plans/{plan_id}/cancel", cancel_plan)
+    router.add("GET", "/v1/plans/{plan_id}/graph", plan_graph)
+    router.add("GET", "/v1/plans/{plan_id}/steps", plan_steps)
+    router.add("POST", "/v1/plans/{plan_id}/replan", replan_plan)
+    router.add("POST", "/v1/plans/{plan_id}/recover", recover_plan)
     router.add("GET", "/v1/workflows", list_workflows)
+    router.add("POST", "/v1/workflows/{workflow_id}/cancel", cancel_workflow)
     router.add("POST", "/v1/supervisor/coordinate", supervisor_coordinate)
     router.add("GET", "/v1/evaluation/report", evaluation_report)
+    router.add("POST", "/v1/budget/reset", reset_budget)
     return router
 
 

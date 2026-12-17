@@ -66,6 +66,18 @@ class TestSettingsModelConfiguration:
         assert settings.context_max_tokens == 16000
         assert settings.context_truncation == "error"
 
+    def test_memory_embedding_configuration_values(self) -> None:
+        Settings(embedding_provider="deterministic_hash").validate()
+        Settings(embedding_provider="none").validate()
+        for provider in ("neural", "unknown", ""):
+            with pytest.raises(ConfigError, match="AGENT_CORE_EMBEDDING_PROVIDER"):
+                Settings(embedding_provider=provider).validate()
+
+    @pytest.mark.parametrize("weight", [float("nan"), float("inf"), -0.1, 1.1, True])
+    def test_hybrid_memory_semantic_weight_must_be_finite_and_bounded(self, weight: float) -> None:
+        with pytest.raises(ConfigError, match="AGENT_CORE_HYBRID_MEMORY_SEMANTIC_WEIGHT"):
+            Settings(hybrid_memory_semantic_weight=weight).validate()
+
     def test_public_dict_contains_no_secrets(self, tmp_path: Path) -> None:
         settings = Settings(
             db_path=str(tmp_path / "db.sqlite"),
@@ -659,3 +671,52 @@ class TestExtensionSettings:
             assert container.extensions.active() == []
         finally:
             container.close()
+
+
+class TestBudgetConfiguration:
+    def test_budget_defaults(self) -> None:
+        settings = Settings.from_env({})
+        assert settings.budget_max_tokens == 100_000
+        assert settings.budget_max_cost_usd == 10.0
+        assert settings.budget_fail_on_unknown_pricing is False
+
+    def test_budget_is_read_from_the_environment(self) -> None:
+        settings = Settings.from_env(
+            {
+                "AGENT_CORE_BUDGET_MAX_TOKENS": "250000",
+                "AGENT_CORE_BUDGET_MAX_COST_USD": "1.25",
+                "AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING": "true",
+            }
+        )
+        assert settings.budget_max_tokens == 250_000
+        assert settings.budget_max_cost_usd == 1.25
+        assert settings.budget_fail_on_unknown_pricing is True
+
+    @pytest.mark.parametrize(
+        ("env", "message"),
+        [
+            ({"AGENT_CORE_BUDGET_MAX_TOKENS": "-1"}, "AGENT_CORE_BUDGET_MAX_TOKENS"),
+            ({"AGENT_CORE_BUDGET_MAX_TOKENS": "lots"}, "AGENT_CORE_BUDGET_MAX_TOKENS"),
+            ({"AGENT_CORE_BUDGET_MAX_COST_USD": "-0.5"}, "AGENT_CORE_BUDGET_MAX_COST_USD"),
+            ({"AGENT_CORE_BUDGET_MAX_COST_USD": "nan"}, "AGENT_CORE_BUDGET_MAX_COST_USD"),
+            ({"AGENT_CORE_BUDGET_MAX_COST_USD": "inf"}, "AGENT_CORE_BUDGET_MAX_COST_USD"),
+            (
+                {"AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING": "maybe"},
+                "AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING",
+            ),
+        ],
+    )
+    def test_invalid_budget_values_fail_closed(self, env: dict[str, str], message: str) -> None:
+        with pytest.raises(ConfigError, match=message):
+            Settings.from_env(env)
+
+    def test_budget_is_in_the_public_config(self) -> None:
+        public = Settings.from_env({}).to_public_dict()
+        assert public["budget"] == {
+            "max_tokens": 100_000,
+            "max_cost_usd": 10.0,
+            "fail_on_unknown_pricing": False,
+        }
+
+    def test_zero_budget_is_valid(self) -> None:
+        Settings(budget_max_tokens=0, budget_max_cost_usd=0.0).validate()

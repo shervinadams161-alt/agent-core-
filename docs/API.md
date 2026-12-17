@@ -10,7 +10,7 @@ served at `GET /v1/docs`.
 |---|---|
 | `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
-| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/approvals/{id}/decision`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
 If no token is configured the server refuses to bind any non-loopback address
 (`ConfigError`). Tokens are compared in constant time and never logged or
@@ -111,8 +111,8 @@ request-id header), `diagnostics` (stuck-task threshold), `coordination`
 retries, streaming, max output tokens), `context` (max tokens, truncation
 strategy), `tasks` (retry backoff base/cap), `worker` (enabled, poll interval,
 batch size, concurrency), `memory` (retention cap, token budget, retrieval
-limit), `sessions` (default TTL) and `extensions` (allowlist, allowed
-capabilities) blocks.
+limit), `sessions` (default TTL), `budget` (token/cost ceilings, unknown-pricing
+policy) and `extensions` (allowlist, allowed capabilities) blocks.
 
 ### Error taxonomy additions (Phase 2)
 
@@ -124,6 +124,7 @@ capabilities) blocks.
 | `context_overflow` | 400 | prompt/history exceeded the context budget |
 | `provider_*` subclasses (authentication/rate limit/timeout/unavailable/invalid request/invalid response/stream interrupted) | 502 | normalized provider failures (`classification` in details) |
 | `validation_error` | 400 | bad request body/plan/model-task input |
+| `budget_exceeded` | 429 | provider budget ledger ceiling (token or cost) reached, or unknown pricing with `AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING=true`; task error code, never retried |
 
 ## Observability
 
@@ -184,6 +185,11 @@ histograms. Labels always come from bounded sets — never ids or free text.
  "tasks": {"by_status": {...}, "stuck_after_seconds": 900, "stuck": []},
  "worker": {"running": false, "concurrency": 1, "agent_max_concurrent_tasks": 1, ...},
  "providers": [{"provider": "mock", "status": "unknown", "available": true, ...}],
+ "budget": {"limits": {"max_tokens": 100000, "max_cost_usd": 10.0, "fail_on_unknown_pricing": false},
+            "used_tokens": 0, "reserved_tokens": 0, "used_cost_usd": 0.0, "reserved_cost_usd": 0.0,
+            "remaining_tokens": 100000, "remaining_cost_usd": 10.0, "unknown_cost_requests": 0,
+            "estimated_cost_usd": 0.0, "reported_actual_cost_usd": 0.0, "uncertain_requests": 0,
+            "active_reservations": 0},
  "tools": {"registered": 7, "enabled": 7, "disabled": []},
  "recent_errors": {"tasks": [], "tools": [], "models": []},
  "configuration": {"env": "development", "api": {"rate_limit_per_minute": 0}, ...}}
@@ -196,6 +202,8 @@ histograms. Labels always come from bounded sets — never ids or free text.
   `AGENT_CORE_DIAGNOSTICS_STUCK_TASK_SECONDS`) overrides the stuck-task
   threshold for this call. A non-integer or a value below 1 → `400`.
 * A stuck task (always `running`) is reported with its id, agent, title, timestamps and idle time.
+* `budget` is the provider budget ledger state and configured limits; `null`
+  when the database is unreachable.
 * `recent_errors` are redacted like log records. `configuration` is the public
   configuration snapshot **without** `db_path`.
 
@@ -372,7 +380,8 @@ The four routes are `POST /v1/sessions/{session_id}/activate`,
 `POST /v1/sessions/{session_id}/idle`, `POST /v1/sessions/{session_id}/close`
 and `POST /v1/sessions/{session_id}/fail`. Optional body `{"reason": "..."}`
 → `200 {"session": {...}}`. Invalid transition → `409 invalid_transition`.
-`close`/`fail` set `ended_at`.
+`close`/`fail` set `ended_at`. The transition records the acting principal:
+`agent:<id>` for a scoped agent token, `operator` for the static bearer token.
 
 ### `GET /v1/sessions/{session_id}/messages?limit=…`
 
@@ -480,6 +489,14 @@ The records visible to an agent (its own + `shared`), with the same filters as
     the permission/approval gate (so the approval is bound to the resolved
     value). References to undeclared or later steps → 400; a reference that
     cannot be resolved at run time fails the task with `unresolved_reference`.
+  - a step may declare `"expect"`: a deterministic post-condition gate over the
+    step's own output, evaluated **after** the tool succeeded and **before**
+    the step is checkpointed as `succeeded` — one condition object or an array
+    of them: `{"path"?: "a.b[0]", "equals"?: <json>, "exists"?: bool,
+    "contains"?: <json>, "in"?: [<json>, ...], "gte"|"lte"|"gt"|"lt"?: number}`.
+    A violated gate fails the step and the task with
+    `error.code = "expectation_failed"` (details: `condition`, `path`,
+    `operator`, `expected`, `reason`) — deterministic, never retried.
 - **model task** (executed by the model runtime):
   - `{"prompt": "non-empty <= 32000 chars", "provider"?: "name", "model"?: "name",
     "max_output_tokens"?: 1..32000}` — unknown keys are ignored.
@@ -784,6 +801,8 @@ event log — the same events the runtime emits, not a second store.
 | `sessions` | `session.created`, `session.status_changed`, `session.expired` |
 | `agent_lifecycle` | `agent.status_changed`, `agent.initialized`, `agent.ready`, `agent.degraded`, `agent.failed`, `agent.shutdown_requested`, `agent.shutdown_completed`, `agent.suspended`, `agent.archived` |
 | `tasks` | `task.created`, `task.status_changed`, `task.attempt_started`, `task.attempt_finished`, `task.retry_scheduled`, `task.recovered`, `task.steps_created`, `task.step_started`, `task.step_succeeded`, `task.step_failed`, `task.step_cancelled`, `task.step_reset` |
+| `budget` | `budget.reset` |
+| `planning` | `plan.created`, `plan.revised`, `plan.started`, `plan.completed`, `plan.failed`, `plan.cancelled`, `plan.waiting_approval`, `plan.retry_scheduled` |
 
 ```json
 {"events": [{"id": 41, "type": "tool.executed", "aggregate_type": "task",
@@ -806,6 +825,20 @@ event log — the same events the runtime emits, not a second store.
   `aggregate_type=task&aggregate_id=tsk_…`).
 * Event payloads can contain tool arguments, approval arguments and memory
   content, which is why the endpoint requires the operator key.
+### `POST /v1/budget/reset` — operator only
+
+Header `X-Operator-Key` required. Body `{"confirm": true}` (missing or false → `400`,
+`details.field = confirm`). Clears every provider budget ledger record — settled
+usage, reservations, uncertain marks and in-memory counters; the configured limits
+(`AGENT_CORE_BUDGET_MAX_TOKENS`, `AGENT_CORE_BUDGET_MAX_COST_USD`,
+`AGENT_CORE_BUDGET_FAIL_ON_UNKNOWN_PRICING`) are unchanged.
+
+→ `200 {"removed": n, "budget": {"limits": {"max_tokens": …, "max_cost_usd": …,
+"fail_on_unknown_pricing": …}, …ledger snapshot fields}}`.
+
+Emits one `budget.reset` event (aggregate `budget`, payload `removed_records`,
+`actor`, `limits`) so the reset is auditable. Use it for budget rollover or after
+an incident; nothing resets the ledger automatically.
 
 ## Built-in tools and their schemas
 
@@ -856,14 +889,215 @@ Output validation runs on every successful result whose `ToolSpec` declares an
 (`type` may also be a list, for example `["string", "null"]`), and unknown
 properties are rejected. A tool without an `output_schema` is not checked.
 
+## Multi-Step Plans
+
+A plan is a bounded (at most 20 steps), persisted, dependency-ordered list of
+tool steps that passes a deterministic verifier before it may run, and is
+executed by compiling it 1:1 to the canonical tool-plan task contract.  Start
+with [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) for the design and the
+verification rules.
+
+Routes are bearer routes scoped `reasoning:read` (GET) / `reasoning:write`
+(POST); with an agent token every plan is owner-scoped and a foreign plan is
+indistinguishable from a missing one (`404`).
+
+### `POST /v1/plans`
+
+```json
+{"goal": "non-empty <= 10000 chars",
+ "steps": [{"id": "draft", "tool": "echo", "arguments": {"message": "..."},
+            "depends_on": [], "expect": {"path": "message", "exists": true}},
+           {"id": "publish", "tool": "mock.publish_report", "depends_on": ["draft"],
+            "arguments": {"title": "T", "body": {"$from": "draft", "path": "message"}}}],
+ "strategy": "auto | deterministic | model",
+ "rationale": "optional rationale for explicit steps",
+ "agent_id": "agt_…", "session_id": "ses_…",
+ "provider": "optional model provider hint", "model": "optional model hint",
+ "execution_mode": "sequential | dag", "max_concurrent": 4,
+ "auto_replan": false,
+ "max_plan_tokens": 0, "max_plan_cost_usd": null, "max_plan_seconds": null,
+ "goal_spec": {"constraints": ["…"], "success_criteria": ["…"]},
+ "success_criteria": [{"type": "all_steps"}],
+ "require_clarification": false}
+```
+
+`execution_mode = "dag"` enables dependency scheduling.  Steps may also carry
+`capability` (a worker capability) or `agent_id` (a specific worker) for
+supervisor-mediated delegation, plus scheduling hints `priority`,
+`estimated_seconds` and `resources`.  An agent token cannot delegate to a
+different agent; operator-created plans persist that authority boundary and
+automatic replanning cannot broaden it.
+
+* `strategy` — `deterministic` (explicit `steps`, or the goal split on explicit
+  separators into a linear chain of `echo` steps), `model` (a model-generated
+  JSON plan repaired within the bounded budget), or `auto` (default: the model
+  when a router is configured, falling back to the deterministic planner only
+  when the model cannot be used at all).  Supplying `steps` always means
+  `deterministic`.
+* A step contract is the canonical one (`id`, `tool`, `arguments`,
+  `depends_on`, `expect`) plus plan-level verification: dependencies must
+  name existing steps and form an acyclic graph, and the tool must be
+  registered, enabled, granted to the bound agent (when `agent_id` is given)
+  and the arguments must match the tool's input schema.  In `sequential` mode
+  dependencies must also point to **earlier** steps because the canonical
+  runtime executes in declaration order; `dag` mode accepts forward references
+  and executes topologically.  A `$from` reference leaf is tolerated wherever
+  a value is allowed.
+* An unrepairable candidate is **never** persisted or executed: the response
+  is `422` with `error.code = "plan_invalid"` and `details` carrying `issues[]`
+  (one `{code, message, step_id?, path?, tool?}` per verification failure),
+  `attempts`, the per-attempt `transcript`, and `provider` / `model` when a
+  model was used.
+* `agent_id` and `session_id` must be supplied together; they bind the plan to
+  that agent/session (execution can then omit them, and a different pair is
+  rejected).
+
+→ `201 {"plan": {...}}` — the plan document:
+
+```json
+{"id": "pln_…", "goal": "…", "status": "ready", "revision": 1,
+ "strategy": "deterministic",
+ "steps": [{"id": "draft", "tool": "echo", "arguments": {...},
+            "depends_on": [], "expect": [...]}],
+ "verification": {"ok": true, "issues": [], "normalized_order": false},
+ "history": [{"revision": 1, "strategy": "deterministic", "rationale": "…",
+              "step_count": 2, "verified": true, "feedback": null,
+              "provider": null, "model": null, "repair_attempts": 0,
+              "task_id": null, "outcome": null, "created_at": "…Z"}],
+ "owner_agent_id": "agt_…", "agent_id": "agt_…", "session_id": "ses_…",
+ "task_id": null, "pending_approval_id": null, "error": null, "result": null,
+ "execution_mode": "dag", "max_concurrent": 4, "auto_replan": false,
+ "delegation_allowed": true, "replanning_count": 0,
+ "budget": {"max_tokens": 0, "max_cost_usd": null,
+            "usage": {"tokens": 0, "cost_usd": 0},
+            "revision_base_usage": {"tokens": 0, "cost_usd": 0}},
+ "deadline_at": null, "goal_spec": {...}, "evaluation": null,
+ "created_at": "…Z", "updated_at": "…Z"}
+```
+
+Status values: `ready`, `executing`, `waiting_approval`, `retry_scheduled`,
+`completed`, `failed`, `cancelled`.  `completed`, `failed` and `cancelled` are
+terminal; a `failed` or `cancelled` plan may be **revised** (a new revision
+returns it to `ready` with a fresh deterministic task id), while a `completed`
+plan cannot be revised.
+
+### `GET /v1/plans?status=…&agent_id=…&limit=…&offset=…` · `GET /v1/plans/{plan_id}`
+
+List is a paged envelope (`{"plans": [...], "count", "limit", "offset",
+"has_more"}`); with an agent token only the caller's own plans are listed.
+`GET /v1/plans/{plan_id}` returns `{"plan": {...}}`; unknown/foreign → `404`.
+
+### `POST /v1/plans/{plan_id}/execute`
+
+Body `{"agent_id"?: "agt_…", "session_id"?: "ses_…"}` (either or both may be
+omitted when the plan is already bound).  The plan is re-verified against the
+**live** registry state and the agent's current grants before anything runs
+(a tool disabled or a grant revoked since creation → `422 plan_invalid`).  On
+first execution the verified steps are compiled to a task
+(`metadata = {plan_id, plan_revision, goal}`), enqueued and executed by the
+canonical runtime; step checkpoints, permission/approval gates, retries and
+`expect` gates are exactly those of a tool-plan task.  A second call resumes a
+`waiting_approval` plan after the approval decision (the pending approval is
+reported while undecided), or releases a `retry_scheduled` task: an explicit
+execute forces the scheduled retry to run now.  Terminal plans → `409`;
+concurrent execution → `409`.
+
+→ `200 {"plan": {...}, "task_id": "tsk_…", "task_status": "…",
+"completed": bool, "pending_approval_id": "apr_…" | null,
+"tool_executions": [...]}`
+
+For sequential plans the plan mirrors its canonical task: `completed` (with
+`result = {steps_executed, outputs}`), `failed` (with `error`, e.g.
+`expectation_failed` for a violated `expect` gate), `waiting_approval` (with
+`pending_approval_id`), `retry_scheduled`, or `cancelled` when a concurrent
+cancel won.  For DAG plans the response's `task_status` refers to a
+representative step task; per-step outcomes are available from
+`GET /v1/plans/{plan_id}/steps`, and the plan result contains the deterministic
+`evaluation`.
+
+### `POST /v1/plans/{plan_id}/revise`
+
+Body `{"feedback"?: "<= 10000 chars", "steps"?: [...], "strategy"?: "…",
+"rationale"?: "…", "provider"?: "…", "model"?: "…"}`.  Produces a new revision
+(`revision = previous + 1`) with a verified step list — explicit `steps`, a
+deterministic decomposition, or a model plan that receives the feedback and the
+previous steps — and resets the plan to `ready` with `task_id = null`.  A plan
+that is `executing`, `waiting_approval`, `retry_scheduled` or `completed` → `409`;
+the revision budget is `MAX_PLAN_REVISIONS = 2` revisions after the first
+(→ `409`, `details.code = "revision_limit"`).
+
+→ `200 {"plan": {...}}` (the new revision, history carrying `feedback` and the
+producing strategy/provider/model/repair count).
+
+### `GET /v1/plans/{plan_id}/graph`
+
+Returns the validated scheduling view for the current revision:
+`200 {"plan_id", "revision", "graph": {...}}`.  `graph` contains
+`topological_order`, resource-aware `batches`, the currently `parallelizable`
+step ids, and `critical_path` (`path`, `makespan`, `earliest_start`,
+`earliest_finish`, `slack`).  Invalid graphs return `valid: false` with
+`missing_dependencies` or `cycles` rather than a partial schedule.
+
+### `GET /v1/plans/{plan_id}/steps?revision=…`
+
+Returns durable per-step execution state for the selected revision (the
+current revision when omitted): `200 {"plan_id", "revision", "steps": [...],
+"count"}`.  Each row includes `status` (`pending`, `running`, `succeeded`,
+`failed`, `blocked`, `skipped`, `cancelled`, `waiting_approval`,
+`retry_scheduled`), task/agent/approval linkage, checkpointed `output`,
+structured `error`, `attempts`, timestamps and `preserved`.
+
+### `POST /v1/plans/{plan_id}/replan`
+
+Body `{"feedback"?: "<= 10000 chars", "force"?: bool}`.  Explicitly invokes the
+same bounded replanner used by automatic recovery.  Only the failed/blocked
+subgraph and its descendants are replaced; successful steps and independent
+pending branches are carried into the new revision.  The revision and
+replanning bounds are enforced (`409` with `details.code = "revision_limit"`).
+Default `force = true` permits an operator-initiated replan when
+`auto_replan` is false; the plan's persisted delegation authority is still
+respected.
+
+### `POST /v1/plans/{plan_id}/recover`
+
+Reconciles plan step rows with canonical task state after a process restart
+and resumes interrupted execution where safe.  → `200 {"plan": {...},
+"recovered_tasks": int, "task_id": "…"|null, "task_status": "…"|null,
+"completed": bool}`.
+
+### `POST /v1/plans/{plan_id}/cancel`
+
+Body `{"reason"?: "…"}`.  Cancels an active plan and, when the linked task is
+still non-terminal, cancels the task first (its pending approvals, proposals
+and not-started steps are cancelled by the canonical task service).  A
+terminal plan → `409`.  → `200 {"plan": {...}}`.
+
 ## Deep Integration Endpoints
+
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/v1/tokens` | Operator | Issue a scoped HMAC-SHA256 agent token |
 | `POST` | `/v1/goals` | Bearer | Create a reasoning goal |
 | `GET` | `/v1/goals` | Bearer | List reasoning goals (paginated) |
 | `POST` | `/v1/goals/{goal_id}/plan` | Bearer | Generate and optionally execute a reasoning plan |
+| `POST` | `/v1/plans` | Bearer | Create a verified multi-step plan (`reasoning:write`) |
+| `GET` | `/v1/plans` | Bearer | List plans (paginated; owner-scoped for agent tokens) |
+| `GET` | `/v1/plans/{plan_id}` | Bearer | Read a plan with revisions and verification report |
+| `POST` | `/v1/plans/{plan_id}/execute` | Bearer | Materialize and run a plan through the task runtime |
+| `POST` | `/v1/plans/{plan_id}/revise` | Bearer | Replace a plan's steps with a new revision (bounded) |
+| `GET` | `/v1/plans/{plan_id}/graph` | Bearer | Inspect DAG order, batches, and critical path |
+| `GET` | `/v1/plans/{plan_id}/steps` | Bearer | Read durable per-step execution state |
+| `POST` | `/v1/plans/{plan_id}/replan` | Bearer | Replan the failed subgraph within bounded revisions |
+| `POST` | `/v1/plans/{plan_id}/recover` | Bearer | Recover interrupted plan tasks after a restart |
+| `POST` | `/v1/plans/{plan_id}/cancel` | Bearer | Cancel an active plan and its task |
 | `POST` | `/v1/workflows` | Bearer | Execute a tool-step workflow via `TaskService` |
 | `GET` | `/v1/workflows` | Bearer | List persisted workflows (paginated) |
-| `POST` | `/v1/supervisor/coordinate` | Bearer | Delegate steps via `SupervisorAgent` |
+| `POST` | `/v1/workflows/{workflow_id}/cancel` | Bearer | Request cancellation of an active workflow |
+| `POST` | `/v1/supervisor/coordinate` | Operator | Delegate steps via `SupervisorAgent` |
 | `GET` | `/v1/evaluation/report` | Bearer | Run behavioral `SystemEvaluator` report |
+| `POST` | `/v1/budget/reset` | Operator | Clear the provider budget ledger (`{"confirm": true}`) |
+
+Token-authenticated requests: `POST /v1/tokens` is the only way to obtain a
+scoped agent token. `POST /v1/tasks/{task_id}/execute` and
+`POST /v1/tasks/{task_id}/resume` require the `agent:run` scope; operator
+routes reject a scoped token even when it carries `operator:admin`.

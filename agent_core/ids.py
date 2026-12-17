@@ -63,3 +63,7 @@ def step_id() -> str:
 
 def memory_id() -> str:
     return new_id("mem")
+
+
+def plan_id() -> str:
+    return new_id("pln")

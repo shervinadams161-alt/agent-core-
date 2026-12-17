@@ -48,6 +48,39 @@ class TestDecisions:
         clock.now = 159.2
         assert limiter.check("c").reset_seconds == 1
 
+    @pytest.mark.parametrize(
+        "start",
+        [
+            100.0,
+            # A fresh window must report the full window, never window + 1:
+            # on these monotonic timestamps ``(start + 60.0) - start`` rounds up
+            # (e.g. to 60.000000000000114) and a naive ceil yields 61.
+            1000.0869388326295,
+            1000.4679077429008,
+            2000.7135759691644,
+        ],
+    )
+    def test_reset_seconds_on_a_fresh_window_is_exactly_the_window(self, start: float) -> None:
+        limiter = FixedWindowRateLimiter(5, window_seconds=60.0, time_fn=_Clock(start))
+        decision = limiter.check("c")
+        assert decision.allowed is True
+        assert decision.reset_seconds == 60
+        assert decision.headers()["X-RateLimit-Reset"] == "60"
+
+    def test_reset_seconds_stays_correct_across_a_window_rollover(self) -> None:
+        # The same monotonic range where the old formula produced 61: after
+        # the window rolls over, the new window must again report 60, and the
+        # ceiling contract must hold as it counts down.
+        clock = _Clock(1000.0869388326295)
+        limiter = FixedWindowRateLimiter(5, window_seconds=60.0, time_fn=clock)
+        assert limiter.check("c").reset_seconds == 60
+        clock.now += 0.5
+        assert limiter.check("c").reset_seconds == 60  # ceil(59.5)
+        clock.now += 59.7  # 60.2 s after the window started -> rollover
+        fresh = limiter.check("c")
+        assert fresh.reset_seconds == 60
+        assert fresh.headers()["X-RateLimit-Reset"] == "60"
+
     def test_headers(self) -> None:
         limiter = FixedWindowRateLimiter(2, time_fn=_Clock())
         headers = limiter.check("c").headers()

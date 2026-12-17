@@ -160,13 +160,18 @@ class ApprovalService:
         self,
         *,
         task_id: str | None = None,
+        agent_id: str | None = None,
         status: ApprovalStatus | None = None,
         limit: int | None = None,
         offset: int = 0,
     ) -> list[Approval]:
         """Approvals in request order (oldest first), paged when asked."""
         approvals = self._uow.approvals.list(
-            task_id=task_id, status=status, limit=limit, offset=offset
+            task_id=task_id,
+            agent_id=agent_id,
+            status=status,
+            limit=limit,
+            offset=offset,
         )
         return [self._expire_if_needed(a) for a in approvals]
 

@@ -1,15 +1,14 @@
 """End-to-end integration test exercising the complete unified Agent Core lifecycle."""
 
 from __future__ import annotations
-from agent_core.agents.service import RegisterAgentRequest
 
+from agent_core.agents.service import RegisterAgentRequest
 from agent_core.bootstrap import Container
 from agent_core.memory.permissions import MemoryActor
-from agent_core.models import AgentStatus, MemoryScope
+from agent_core.models import MemoryScope
 from agent_core.multi_agent import AgentProfile, AgentRole, DelegatedStep
 from agent_core.observability.evaluation import EvaluationCase
 from agent_core.reasoning import DeterministicPlanningStrategy, PlanningContext
-from agent_core.reasoning.planning import PlanningRequest
 from agent_core.workflow import WorkflowStatus, plan_to_workflow
 
 
@@ -26,7 +25,9 @@ def test_end_to_end_unified_agent_lifecycle(container: Container) -> None:
     assert container.system_evaluator is not None
 
     # 1. Identity & Agent setup
-    agent = container.agents.register(RegisterAgentRequest(name="e2e-lead", allowed_tools=("echo",)))
+    agent = container.agents.register(
+        RegisterAgentRequest(name="e2e-lead", allowed_tools=("echo",))
+    )
     session = container.sessions.create(agent_id=agent.id, title="e2e-session")
     token = container.token_authority.issue(agent.id, scopes=("agent:run", "memory:write"))
     identity = container.token_authority.verify(token, required_scope="agent:run")
@@ -35,7 +36,9 @@ def test_end_to_end_unified_agent_lifecycle(container: Container) -> None:
     # 2. Goal -> Plan -> Canonical Task materialization
     goal = container.goal_manager.create("Verify unified lifecycle")
     plan = container.planning_engine.plan(
-        goal, DeterministicPlanningStrategy(), PlanningContext(),
+        goal,
+        DeterministicPlanningStrategy(),
+        PlanningContext(),
     )
     persisted_task = container.reasoning_bridge.materialize_task(
         agent_id=agent.id,
@@ -49,17 +52,24 @@ def test_end_to_end_unified_agent_lifecycle(container: Container) -> None:
 
     # 3. Compile Plan -> WorkflowSpec & delegate via SupervisorAgent
     container.capability_registry.register(
-        AgentProfile(agent_id="worker-exec", role=AgentRole.EXECUTOR, capabilities=frozenset({"step_exec"}))
+        AgentProfile(
+            agent_id="worker-exec", role=AgentRole.EXECUTOR, capabilities=frozenset({"step_exec"})
+        )
     )
 
     def step_action_factory(task_id: str, desc: str):
         def _run(outputs):
             rep = container.supervisor.coordinate(
-                [DelegatedStep(step_id=task_id, required_capability="step_exec", payload={"desc": desc})],
+                [
+                    DelegatedStep(
+                        step_id=task_id, required_capability="step_exec", payload={"desc": desc}
+                    )
+                ],
                 lambda prof, sid, pl: f"{prof.agent_id}:{sid}:ok",
             )
             assert rep.succeeded is True
             return rep.results[task_id].output
+
         return _run
 
     wf = plan_to_workflow(plan, step_action_factory)
@@ -76,12 +86,21 @@ def test_end_to_end_unified_agent_lifecycle(container: Container) -> None:
         content=f"Completed {goal.description} with {len(wf_res.outputs)} workflow steps",
         importance=0.9,
     )
-    hits = container.hybrid_memory.search(actor=actor, agent_id=agent.id, query="Completed workflow steps")
+    hits = container.hybrid_memory.search(
+        actor=actor, agent_id=agent.id, query="Completed workflow steps"
+    )
     assert len(hits) >= 1
 
     # 5. Behavioral evaluation
     eval_report = container.system_evaluator.evaluate(
-        [EvaluationCase("e2e", "Unified lifecycle succeeded", lambda: wf_res.status, lambda s: s == WorkflowStatus.SUCCEEDED)]
+        [
+            EvaluationCase(
+                "e2e",
+                "Unified lifecycle succeeded",
+                lambda: wf_res.status,
+                lambda s: s == WorkflowStatus.SUCCEEDED,
+            )
+        ]
     )
     assert eval_report.passed == 1
     assert eval_report.pass_rate == 1.0
