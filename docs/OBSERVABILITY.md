@@ -193,8 +193,8 @@ exported anywhere.
 Every state change is appended to the event log with its aggregate, payload,
 trace id and timestamp. `GET /v1/events` pages the raw log; `GET /v1/audit`
 (operator key) filters it by category — `permissions`, `approvals`, `tools`,
-`memory`, `sessions`, `agent_lifecycle`, `tasks`, `budget` — and pages with a
-cursor that stays valid while new events arrive.
+`memory`, `sessions`, `agent_lifecycle`, `tasks`, `budget`, `planning` — and
+pages with a cursor that stays valid while new events arrive.
 
 Event payloads can contain tool arguments, approval arguments and memory
 content. They are stored as emitted: the audit view filters and pages, it does

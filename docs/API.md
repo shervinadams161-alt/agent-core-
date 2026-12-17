@@ -489,6 +489,14 @@ The records visible to an agent (its own + `shared`), with the same filters as
     the permission/approval gate (so the approval is bound to the resolved
     value). References to undeclared or later steps → 400; a reference that
     cannot be resolved at run time fails the task with `unresolved_reference`.
+  - a step may declare `"expect"`: a deterministic post-condition gate over the
+    step's own output, evaluated **after** the tool succeeded and **before**
+    the step is checkpointed as `succeeded` — one condition object or an array
+    of them: `{"path"?: "a.b[0]", "equals"?: <json>, "exists"?: bool,
+    "contains"?: <json>, "in"?: [<json>, ...], "gte"|"lte"|"gt"|"lt"?: number}`.
+    A violated gate fails the step and the task with
+    `error.code = "expectation_failed"` (details: `condition`, `path`,
+    `operator`, `expected`, `reason`) — deterministic, never retried.
 - **model task** (executed by the model runtime):
   - `{"prompt": "non-empty <= 32000 chars", "provider"?: "name", "model"?: "name",
     "max_output_tokens"?: 1..32000}` — unknown keys are ignored.
@@ -794,6 +802,7 @@ event log — the same events the runtime emits, not a second store.
 | `agent_lifecycle` | `agent.status_changed`, `agent.initialized`, `agent.ready`, `agent.degraded`, `agent.failed`, `agent.shutdown_requested`, `agent.shutdown_completed`, `agent.suspended`, `agent.archived` |
 | `tasks` | `task.created`, `task.status_changed`, `task.attempt_started`, `task.attempt_finished`, `task.retry_scheduled`, `task.recovered`, `task.steps_created`, `task.step_started`, `task.step_succeeded`, `task.step_failed`, `task.step_cancelled`, `task.step_reset` |
 | `budget` | `budget.reset` |
+| `planning` | `plan.created`, `plan.revised`, `plan.started`, `plan.completed`, `plan.failed`, `plan.cancelled`, `plan.waiting_approval`, `plan.retry_scheduled` |
 
 ```json
 {"events": [{"id": 41, "type": "tool.executed", "aggregate_type": "task",
@@ -880,6 +889,127 @@ Output validation runs on every successful result whose `ToolSpec` declares an
 (`type` may also be a list, for example `["string", "null"]`), and unknown
 properties are rejected. A tool without an `output_schema` is not checked.
 
+## Multi-Step Plans
+
+A plan is a bounded (at most 20 steps), persisted, dependency-ordered list of
+tool steps that passes a deterministic verifier before it may run, and is
+executed by compiling it 1:1 to the canonical tool-plan task contract.  Start
+with [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) for the design and the
+verification rules.
+
+Routes are bearer routes scoped `reasoning:read` (GET) / `reasoning:write`
+(POST); with an agent token every plan is owner-scoped and a foreign plan is
+indistinguishable from a missing one (`404`).
+
+### `POST /v1/plans`
+
+```json
+{"goal": "non-empty <= 10000 chars",
+ "steps": [{"id": "draft", "tool": "echo", "arguments": {"message": "..."},
+            "depends_on": [], "expect": {"path": "message", "exists": true}},
+           {"id": "publish", "tool": "mock.publish_report", "depends_on": ["draft"],
+            "arguments": {"title": "T", "body": {"$from": "draft", "path": "message"}}}],
+ "strategy": "auto | deterministic | model",
+ "rationale": "optional rationale for explicit steps",
+ "agent_id": "agt_…", "session_id": "ses_…",
+ "provider": "optional model provider hint", "model": "optional model hint"}
+```
+
+* `strategy` — `deterministic` (explicit `steps`, or the goal split on explicit
+  separators into a linear chain of `echo` steps), `model` (a model-generated
+  JSON plan repaired within the bounded budget), or `auto` (default: the model
+  when a router is configured, falling back to the deterministic planner only
+  when the model cannot be used at all).  Supplying `steps` always means
+  `deterministic`.
+* A step contract is the canonical one (`id`, `tool`, `arguments`,
+  `depends_on`, `expect`) with two plan-level rules the verifier enforces:
+  every `depends_on` entry must name an **earlier** step (the runtime executes
+  in declaration order), and the tool must be registered, enabled, granted to
+  the bound agent (when `agent_id` is given) and the arguments must match the
+  tool's input schema.  A `$from` reference leaf is tolerated wherever a value
+  is allowed.
+* An unrepairable candidate is **never** persisted or executed: the response
+  is `422` with `error.code = "plan_invalid"` and `details` carrying `issues[]`
+  (one `{code, message, step_id?, path?, tool?}` per verification failure),
+  `attempts`, the per-attempt `transcript`, and `provider` / `model` when a
+  model was used.
+* `agent_id` and `session_id` must be supplied together; they bind the plan to
+  that agent/session (execution can then omit them, and a different pair is
+  rejected).
+
+→ `201 {"plan": {...}}` — the plan document:
+
+```json
+{"id": "pln_…", "goal": "…", "status": "ready", "revision": 1,
+ "strategy": "deterministic",
+ "steps": [{"id": "draft", "tool": "echo", "arguments": {...},
+            "depends_on": [], "expect": [...]}],
+ "verification": {"ok": true, "issues": [], "normalized_order": false},
+ "history": [{"revision": 1, "strategy": "deterministic", "rationale": "…",
+              "step_count": 2, "verified": true, "feedback": null,
+              "provider": null, "model": null, "repair_attempts": 0,
+              "task_id": null, "outcome": null, "created_at": "…Z"}],
+ "owner_agent_id": "agt_…", "agent_id": "agt_…", "session_id": "ses_…",
+ "task_id": null, "pending_approval_id": null, "error": null, "result": null,
+ "created_at": "…Z", "updated_at": "…Z"}
+```
+
+Status values: `ready`, `executing`, `waiting_approval`, `retry_scheduled`,
+`completed`, `failed`, `cancelled`.  The last four are terminal except that a
+`failed` or `cancelled` plan may be **revised** (a new revision returns it to
+`ready` with a fresh task); a `completed` plan cannot be revised.
+
+### `GET /v1/plans?status=…&agent_id=…&limit=…&offset=…` · `GET /v1/plans/{plan_id}`
+
+List is a paged envelope (`{"plans": [...], "count", "limit", "offset",
+"has_more"}`); with an agent token only the caller's own plans are listed.
+`GET /v1/plans/{plan_id}` returns `{"plan": {...}}`; unknown/foreign → `404`.
+
+### `POST /v1/plans/{plan_id}/execute`
+
+Body `{"agent_id"?: "agt_…", "session_id"?: "ses_…"}` (either or both may be
+omitted when the plan is already bound).  The plan is re-verified against the
+**live** registry state and the agent's current grants before anything runs
+(a tool disabled or a grant revoked since creation → `422 plan_invalid`).  On
+first execution the verified steps are compiled to a task
+(`metadata = {plan_id, plan_revision, goal}`), enqueued and executed by the
+canonical runtime; step checkpoints, permission/approval gates, retries and
+`expect` gates are exactly those of a tool-plan task.  A second call resumes a
+`waiting_approval` plan after the approval decision (the pending approval is
+reported while undecided), or releases a `retry_scheduled` task: an explicit
+execute forces the scheduled retry to run now.  Terminal plans → `409`;
+concurrent execution → `409`.
+
+→ `200 {"plan": {...}, "task_id": "tsk_…", "task_status": "…",
+"completed": bool, "pending_approval_id": "apr_…" | null,
+"tool_executions": [...]}`
+
+The plan mirrors the task outcome: `completed` (with `result = {steps_executed,
+outputs}`), `failed` (with `error`, e.g. `expectation_failed` for a violated
+`expect` gate), `waiting_approval` (with `pending_approval_id`),
+`retry_scheduled`, or `cancelled` when a concurrent cancel won.
+
+### `POST /v1/plans/{plan_id}/revise`
+
+Body `{"feedback"?: "<= 10000 chars", "steps"?: [...], "strategy"?: "…",
+"rationale"?: "…", "provider"?: "…", "model"?: "…"}`.  Produces a new revision
+(`revision = previous + 1`) with a verified step list — explicit `steps`, a
+deterministic decomposition, or a model plan that receives the feedback and the
+previous steps — and resets the plan to `ready` with `task_id = null`.  A plan
+that is `executing`, `waiting_approval`, `retry_scheduled` or `completed` → `409`;
+the revision budget is `MAX_PLAN_REVISIONS = 2` revisions after the first
+(→ `409`, `details.code = "revision_limit"`).
+
+→ `200 {"plan": {...}}` (the new revision, history carrying `feedback` and the
+producing strategy/provider/model/repair count).
+
+### `POST /v1/plans/{plan_id}/cancel`
+
+Body `{"reason"?: "…"}`.  Cancels an active plan and, when the linked task is
+still non-terminal, cancels the task first (its pending approvals, proposals
+and not-started steps are cancelled by the canonical task service).  A
+terminal plan → `409`.  → `200 {"plan": {...}}`.
+
 ## Deep Integration Endpoints
 
 | Method | Path | Auth | Description |
@@ -888,6 +1018,12 @@ properties are rejected. A tool without an `output_schema` is not checked.
 | `POST` | `/v1/goals` | Bearer | Create a reasoning goal |
 | `GET` | `/v1/goals` | Bearer | List reasoning goals (paginated) |
 | `POST` | `/v1/goals/{goal_id}/plan` | Bearer | Generate and optionally execute a reasoning plan |
+| `POST` | `/v1/plans` | Bearer | Create a verified multi-step plan (`reasoning:write`) |
+| `GET` | `/v1/plans` | Bearer | List plans (paginated; owner-scoped for agent tokens) |
+| `GET` | `/v1/plans/{plan_id}` | Bearer | Read a plan with revisions and verification report |
+| `POST` | `/v1/plans/{plan_id}/execute` | Bearer | Materialize and run a plan through the task runtime |
+| `POST` | `/v1/plans/{plan_id}/revise` | Bearer | Replace a plan's steps with a new revision (bounded) |
+| `POST` | `/v1/plans/{plan_id}/cancel` | Bearer | Cancel an active plan and its task |
 | `POST` | `/v1/workflows` | Bearer | Execute a tool-step workflow via `TaskService` |
 | `GET` | `/v1/workflows` | Bearer | List persisted workflows (paginated) |
 | `POST` | `/v1/workflows/{workflow_id}/cancel` | Bearer | Request cancellation of an active workflow |

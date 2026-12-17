@@ -301,13 +301,21 @@ close in a later phase.
   Step dependencies may only point at earlier steps. A step may reference the
   output of an earlier step with a single `{"$from": ..., "path": ...}`
   object; the whole argument value is the reference (no interpolation, no
-  arithmetic).
+  arithmetic). A step may declare deterministic `expect` gates over its own
+  output (see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md)); a violated gate fails
+  the task deterministically with `expectation_failed` and is never retried.
+- Multi-step plans (`agent_core/planning/`, migration v8): at most 20 steps,
+  20 dependencies per step, 20 gate conditions per step, 2 revisions
+  (`MAX_PLAN_REVISIONS`) and 2 repair attempts (`MAX_REPAIR_ATTEMPTS`); steps
+  run in declaration order (no parallel step execution); planning is
+  synchronous per request; a failed gate does not replan automatically.
 - Model-task input: `prompt` (<= 32000 chars), optional `provider`, `model`,
   `max_output_tokens` (1..32000); unknown keys ignored.
 - Schema migrations are append-only (v1 Phase 1, v2 Phase 2, v3 Phase 3
   Increment 1, v4 Phase 3 Increment 2, v5 Phase 3 Increment 3, v6
   `deep_integration_persistence` for `tool_idempotency`, `workflows` and
-  `goals`, v7 `persistent_provider_budget_ledger`); no down-migrations. Tasks
+  `goals`, v7 `persistent_provider_budget_ledger`, v8 `multi_step_plans` for
+  `plans`); no down-migrations. Tasks
   created before v3 are backfilled with one attempt and `normal` priority;
   sessions created before v4 never expire; approvals created before v5
   backfill to risk `high`.
@@ -403,7 +411,7 @@ close in a later phase.
 - **Extension activation is programmatic** — there is no HTTP endpoint to
   list or activate extensions; an embedder calls
   `container.extensions.activate(...)` at startup.
-- **Audit categories are fixed** — the eight categories are a constant
+- **Audit categories are fixed** — the nine categories are a constant
   mapping in `events/contracts.py`; adding one is a code change, and events
   that belong to no category are only visible through `GET /v1/events` or an
   unfiltered `GET /v1/audit`.

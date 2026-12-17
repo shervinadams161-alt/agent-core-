@@ -21,7 +21,7 @@
 | Errors | `agent_core/errors.py` | error taxonomy mapped to HTTP status codes; `BudgetExceededError` (429, `budget_exceeded`) already existed |
 | Providers | `agent_core/providers/` | `ModelProvider` protocol, offline `MockProvider`, `AnthropicProvider`, `GeminiProvider`, `ProviderRegistry`, `ModelRouter`, pricing catalog, retry policy, `CircuitBreaker`, `BudgetLedger`, `ProviderPerformanceTracker` |
 | Runtime | `agent_core/runtime/` | `SequentialRuntime` (tool plans), `ModelTaskRunner` (model tasks), shared `RuntimeSupport`, worker loop |
-| Persistence | `agent_core/persistence/` | `SqliteDatabase` (WAL, one connection, `BEGIN IMMEDIATE` transaction helper), migrations v1–v7 |
+| Persistence | `agent_core/persistence/` | `SqliteDatabase` (WAL, one connection, `BEGIN IMMEDIATE` transaction helper), migrations v1–v8 |
 | HTTP API | `agent_core/api/` | hand-rolled router/server, declarative `ROUTES` table in `openapi.py`, route handlers in `routes.py` |
 | Auth | `agent_core/permissions/` | static bearer/operator key checks, scoped HMAC agent tokens (`TokenAuthority`), `AuthorizationPolicy.required_scope` |
 | Events | `agent_core/events/` | typed `EventType`, `AUDIT_CATEGORIES`, append-only event log |

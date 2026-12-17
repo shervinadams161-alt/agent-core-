@@ -61,7 +61,7 @@ behind each decision is in [`TECHNICAL_RESEARCH.md`](TECHNICAL_RESEARCH.md).
   reset, `budget.reset` event, response `{"removed", "budget"}`); route
   registered last to match the table order.
 - `agent_core/api/openapi.py` — `POST /v1/budget/reset` spec appended in
-  registration order (72 routes total).
+  registration order (78 routes total: the six `/v1/plans` routes added by the multi-step planning engine after the original 72).
 - `agent_core/observability/ratelimit.py` — `reset_seconds` is computed as
   `math.ceil(self._window - (now - started))` instead of
   `math.ceil(started + self._window - now)`. On the first request of a window
@@ -88,7 +88,7 @@ behind each decision is in [`TECHNICAL_RESEARCH.md`](TECHNICAL_RESEARCH.md).
   operator-route count 13 with the scoped-token rule.
 - `docs/ARCHITECTURE.md`, `docs/LIMITATIONS.md` — migration atomicity; streaming
   fallback rule; idempotency key with arguments; unknown-pricing advisory; eight
-  audit categories.
+  audit categories (nine after the `planning` category).
 - `docs/ROUTING.md` — candidate resolution table including the registry-aware
   default; streaming section rewritten; budget variables in the summary.
 - `docs/TROUBLESHOOTING.md`, `docs/PROVIDERS.md`, `docs/GEMINI.md` — streaming

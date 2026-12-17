@@ -87,8 +87,10 @@ scoped HMAC-SHA256 per-agent tokens with an explicit route→scope policy
 feature-hashing embedding), and a persistent provider budget ledger.
 
 Out of scope (deliberately not implemented): unbounded autonomous multi-agent
-orchestration and model-driven planning loops (the reasoning engine's
-replanning is bounded by `ReasoningConfig`), browsers, shell/terminal access,
+orchestration and unbounded model-driven planning loops (the reasoning engine's
+replanning is bounded by `ReasoningConfig` and the multi-step planning engine
+revisions are bounded by `MAX_PLAN_REVISIONS` — plans are deterministically
+verified, never executed unverified), browsers, shell/terminal access,
 arbitrary code execution, real external side-effect tools, neural or hosted
 semantic memory embeddings, vector databases, multi-process workers, production
 deployment automation. The built-in tools remain safe mock tools (`echo`, `time.now`, `math.evaluate`,
@@ -315,6 +317,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/REPOSITORY_INVESTIGATION.md`](docs/REPOSITORY_INVESTIGATION.md) | baseline investigation: architecture, findings and evidence |
 | [`docs/TECHNICAL_RESEARCH.md`](docs/TECHNICAL_RESEARCH.md) | technical research behind the remediation decisions |
 | [`docs/REMEDIATION_PLAN.md`](docs/REMEDIATION_PLAN.md) | remediation plan, executed changes and verification |
+| [`docs/PLANNING_ENGINE.md`](docs/PLANNING_ENGINE.md) | multi-step planning engine: verified DAG plans, deterministic verifier, bounded repair, gates, API |
 
 ## Constraints honored
 

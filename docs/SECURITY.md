@@ -124,10 +124,12 @@ bearer token can create agents, sessions and tasks; only a caller with the
   sandbox — see the gaps below.
 - **Audit trail.** `GET /v1/audit` exposes the append-only event log by
   category (`permissions`, `approvals`, `tools`, `memory`, `sessions`,
-  `agent_lifecycle`, `tasks`) with cursor paging. It requires the operator key
-  because event payloads can contain tool arguments, approval arguments and
-  memory content. Agent lifecycle changes — initialization, shutdown, degraded
-  and failed transitions — are audited under `agent_lifecycle`.
+  `agent_lifecycle`, `tasks`, `budget`, `planning`) with cursor paging. It
+  requires the operator key because event payloads can contain tool
+  arguments, approval arguments and memory content. Agent lifecycle changes —
+  initialization, shutdown, degraded and failed transitions — are audited
+  under `agent_lifecycle`; multi-step plan creation, revision, execution
+  outcomes and cancellation are audited under `planning`.
 
 ### API and secrets
 
