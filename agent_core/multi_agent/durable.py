@@ -49,6 +49,24 @@ class MissionStatus:
     TERMINAL = frozenset({COMPLETED, FAILED, CANCELLED})
 
 
+@dataclass(frozen=True, slots=True)
+class PruneReport:
+    missions_deleted: int
+    checkpoints_deleted: int
+    artifacts_deleted: int
+    blobs_deleted: int
+
+
+def _validate_timestamp(value: str, field_name: str) -> None:
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(
+            f"{field_name} must be a UTC timestamp like 2026-01-01T00:00:00Z",
+            details={"field": field_name},
+        ) from exc
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -240,6 +258,74 @@ class MissionStore:
             payload=payload,
             payload_sha256=digest,
             created_at=now,
+        )
+
+    def prune(
+        self,
+        *,
+        updated_before: str,
+        limit: int = 100,
+        artifact_store: Any | None = None,
+    ) -> PruneReport:
+        """Delete finished missions last updated before ``updated_before``.
+
+        Only terminal missions are eligible. An active mission is never removed,
+        and a terminal mission cannot be resumed, so nothing resumable is lost.
+        Each mission is re-checked inside its own write transaction, so a row
+        that changed since it was selected is skipped. Checkpoints and artifact
+        rows go with their mission. Artifact bytes are removed only when no
+        remaining row references their digest (``artifact_store`` is optional).
+        Missions are removed in batches of ``limit``, so one pass is bounded.
+        """
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValidationError("limit must be a positive integer", details={"field": "limit"})
+        _validate_timestamp(updated_before, "updated_before")
+        terminal = tuple(sorted(MissionStatus.TERMINAL))
+        marks = ",".join("?" for _ in terminal)
+        candidates = self._db.query_all(
+            f"SELECT mission_id FROM coordination_missions WHERE status IN ({marks}) "
+            "AND updated_at < ? ORDER BY updated_at, mission_id LIMIT ?",
+            (*terminal, updated_before, limit),
+        )
+        missions = checkpoints = artifacts = 0
+        digests: set[str] = set()
+        for row in candidates:
+            mission_id = row["mission_id"]
+            with self._db.transaction() as conn:
+                current = conn.execute(
+                    "SELECT status, updated_at FROM coordination_missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+                if (
+                    current is None
+                    or current["status"] not in MissionStatus.TERMINAL
+                    or current["updated_at"] >= updated_before
+                ):
+                    continue  # changed since selection; leave it for a later pass
+                digests.update(
+                    r["sha256"]
+                    for r in conn.execute(
+                        "SELECT sha256 FROM coordination_artifacts WHERE mission_id = ?",
+                        (mission_id,),
+                    ).fetchall()
+                )
+                artifacts += conn.execute(
+                    "DELETE FROM coordination_artifacts WHERE mission_id = ?", (mission_id,)
+                ).rowcount
+                checkpoints += conn.execute(
+                    "DELETE FROM coordination_checkpoints WHERE mission_id = ?", (mission_id,)
+                ).rowcount
+                missions += conn.execute(
+                    "DELETE FROM coordination_missions WHERE mission_id = ?", (mission_id,)
+                ).rowcount
+        blobs = 0
+        if artifact_store is not None and digests:
+            blobs = artifact_store.collect_unreferenced_blobs(digests)
+        return PruneReport(
+            missions_deleted=missions,
+            checkpoints_deleted=checkpoints,
+            artifacts_deleted=artifacts,
+            blobs_deleted=blobs,
         )
 
     def latest_checkpoint(self, mission_id: str) -> Checkpoint | None:

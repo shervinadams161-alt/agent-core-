@@ -29,6 +29,7 @@ from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsol
 from .memory.service import MemoryService
 from .memory.store import MemoryStore
 from .multi_agent import AgentMessageBus, CapabilityRegistry, MissionStore, SupervisorAgent
+from .multi_agent.shared_memory import namespace_read_gate
 from .observability.diagnostics import Diagnostics
 from .observability.evaluation import SystemEvaluator
 from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
@@ -375,6 +376,7 @@ def build_container(
         events=events,
         clock=clock,
         max_records_per_agent=settings.memory_max_records_per_agent,
+        shared_read_gate=namespace_read_gate(db),
     )
     # Memory tools need the service, so they are registered here rather than
     # in the default registry; a caller-supplied registry gets them too.

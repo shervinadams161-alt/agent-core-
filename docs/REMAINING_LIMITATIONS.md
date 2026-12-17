@@ -17,7 +17,7 @@
    - over HTTP, coordinations are durable, budgeted, and metered, and step fields are validated strictly. Gates, resume, clarification answers, handoff, shared memory, and artifacts are **not** exposed over HTTP;
    - a worker that raises a clarification or handoff signal must do so before any external side effect. The supervisor cannot verify this;
    - the resume path is tested with explicitly constructed crash states. No test kills a real worker process mid-step;
-   - missions and checkpoints are never pruned, and there is no retention policy. Each HTTP coordination adds a mission row;
-   - `MemoryService.get` lets any agent read a `SHARED` record by id. Namespace membership is enforced by the hub, not the memory service;
+   - missions and checkpoints are removed only by an explicit `MissionStore.prune` call. Nothing schedules it, so growth continues until an operator or job calls it. Pruning is limited to terminal missions and does not preserve an audit trail beyond metrics;
+   - `MemoryService` enforces namespace membership for namespaced `SHARED` records on `get` and `search`, but only when the gate is injected. A `SHARED` record with no namespace binding is readable by any agent;
    - approval gates reserve an approval for a single dispatch and consume it on dispatch. An approval consumed before a later failure is not refunded.
 8. **Multi-agent: limits of the guarantees**: a worker thread cannot be killed, so an expired step may complete in the background (reported as unknown outcome); the bus is default-permissive unless `default_deny=True`, which the container does not set; the in-process capacity model covers one process only; the artifact store is local-filesystem only and is not shared across nodes.

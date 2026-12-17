@@ -13,7 +13,9 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
+import threading
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,6 +46,10 @@ class ArtifactStore:
     def __init__(self, db: SqliteDatabase, root: str | os.PathLike[str]) -> None:
         self._db = db
         self._root = Path(root)
+        # Serialises blob writes with blob garbage collection in this process, so
+        # a blob is never unlinked between another put() writing it and recording
+        # its row. Not a cross-process lock.
+        self._lock = threading.Lock()
 
     def _path_for(self, digest: str) -> Path:
         return self._root / digest[:2] / digest
@@ -68,10 +74,10 @@ class ArtifactStore:
                 "artifact exceeds size limit", details={"limit_bytes": MAX_ARTIFACT_BYTES}
             )
         digest = hashlib.sha256(content).hexdigest()
-        self._write_blob(digest, content)
         artifact_id = f"art_{uuid.uuid4().hex[:16]}"
         now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        with self._db.transaction() as conn:
+        with self._lock, self._db.transaction() as conn:
+            self._write_blob(digest, content)
             conn.execute(
                 "INSERT INTO coordination_artifacts (artifact_id, mission_id, sha256, "
                 "size_bytes, media_type, produced_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -129,3 +135,19 @@ class ArtifactStore:
             (mission_id,),
         )
         return [self.metadata(row["artifact_id"]) for row in rows]
+
+    def collect_unreferenced_blobs(self, digests: Iterable[str]) -> int:
+        """Delete blobs no artifact row references any more. Returns how many were removed."""
+        removed = 0
+        with self._lock:
+            for digest in sorted(set(digests)):
+                still_used = self._db.query_one(
+                    "SELECT 1 FROM coordination_artifacts WHERE sha256 = ? LIMIT 1", (digest,)
+                )
+                if still_used is not None:
+                    continue
+                path = self._path_for(digest)
+                if path.exists():
+                    path.unlink()
+                    removed += 1
+        return removed

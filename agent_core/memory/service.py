@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -81,8 +81,13 @@ class MemoryService:
         clock: Clock | None = None,
         max_records_per_agent: int = MAX_RECORDS_PER_AGENT,
         weights: ScoringWeights | None = None,
+        shared_read_gate: Callable[[str, str], bool] | None = None,
     ) -> None:
         self._store = store
+        # ``(memory_id, agent_id) -> allowed`` for SHARED records that belong to a
+        # restricted group (e.g. a multi-agent namespace). Enforced here, at the
+        # service boundary, on every read path, so callers cannot bypass it.
+        self._shared_read_gate = shared_read_gate
         self._events = events
         self._clock = clock or SystemClock()
         self._max_records = max(1, int(max_records_per_agent))
@@ -291,6 +296,17 @@ class MemoryService:
         except PermissionDeniedError as exc:
             reason = str(exc.details.get("reason", "denied"))
             raise self._deny(record, actor, action, reason, trace_id) from exc
+        if action is MemoryAction.READ and not self._shared_group_allows(record, actor):
+            raise self._deny(record, actor, action, "not_namespace_member", trace_id)
+
+    def _shared_group_allows(self, record: MemoryRecord, actor: MemoryActor) -> bool:
+        if self._shared_read_gate is None or record.scope is not MemoryScope.SHARED:
+            return True
+        if actor.is_operator:
+            return True
+        if not actor.agent_id:
+            return False
+        return self._shared_read_gate(record.id, actor.agent_id)
 
     # -- reads --------------------------------------------------------------
     def _load(self, memory_id: str, *, now: datetime) -> MemoryRecord:
@@ -444,7 +460,7 @@ class MemoryService:
                 record.agent_id != owner_agent_id and record.scope is not MemoryScope.SHARED
             ):
                 continue
-            if not can_read(record, actor):
+            if not can_read(record, actor) or not self._shared_group_allows(record, actor):
                 continue
             if session_id is not None and record.session_id != session_id:
                 continue

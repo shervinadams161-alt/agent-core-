@@ -1108,7 +1108,7 @@ Body:
   callers) and wrongly-typed fields fail with `400 validation_error`. Unknown fields are
   rejected, never ignored, so a flag cannot look enforced when it is not.
 * Each coordination is a durable mission. Its id is the `coordination_id` in the
-  response. Missions are not pruned yet.
+  response. Missions are kept until an operator-side prune runs (library call; no HTTP endpoint).
 
 Response: `200` when every step succeeded, `409` otherwise. Both carry:
 

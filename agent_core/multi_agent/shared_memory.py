@@ -19,7 +19,7 @@ by this hub's API, not by the memory service, so code that calls
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -44,6 +44,31 @@ class SharedEntry:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def namespace_read_gate(db: SqliteDatabase) -> Callable[[str, str], bool]:
+    """Build the gate ``MemoryService`` consults for SHARED records.
+
+    A record published through a namespace is readable only by that namespace's
+    members. A SHARED record with no namespace binding is not restricted here.
+    Membership is read from the database on each call, so revocation applies
+    immediately.
+    """
+
+    def allowed(memory_id: str, agent_id: str) -> bool:
+        bindings = db.query_all(
+            "SELECT namespace FROM shared_memory_entries WHERE memory_id = ?", (memory_id,)
+        )
+        for binding in bindings:
+            member = db.query_one(
+                "SELECT 1 FROM shared_memory_members WHERE namespace = ? AND agent_id = ?",
+                (binding["namespace"], agent_id),
+            )
+            if member is None:
+                return False
+        return True
+
+    return allowed
 
 
 class SharedMemoryHub:

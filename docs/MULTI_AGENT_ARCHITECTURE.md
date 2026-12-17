@@ -177,8 +177,11 @@ Records are stored as `MemoryService` `SHARED` records, and the real publisher i
 in `written_by`. Writes go through `MemoryService` and keep its versioning, conflict
 policy, TTL, and retention. Two limits are documented on purpose:
 
-* `MemoryService` lets any agent read a `SHARED` record by id. Namespace membership is
-  enforced by the hub API only, so calling `MemoryService.get` directly bypasses it.
+* A `SHARED` record published through a namespace is readable only by that namespace's
+  members. `MemoryService` enforces this on `get` and `search` through an injected gate
+  (`namespace_read_gate`, wired in bootstrap). A `SHARED` record with no namespace binding
+  keeps the generic rule and is readable by any agent. Code that builds a `MemoryService`
+  without the gate has no namespace enforcement.
 * A key collision is resolved per writing agent, because `MemoryService` keys records by
   `(agent, scope, key)`. Two agents using the same key do not supersede each other.
 
@@ -269,8 +272,10 @@ database), every coordination is a durable mission whose id is the coordination 
 * **Outcome.** A mission is `completed` or `failed` when it finishes, and it stays
   `active` while steps are parked.
 
-Missions and checkpoints are not pruned. Every HTTP coordination creates a mission row,
-and there is no retention policy yet (see `REMAINING_LIMITATIONS.md`).
+Missions and checkpoints are kept until `MissionStore.prune(updated_before=...)` removes
+them. Only terminal missions are eligible, and a batch is bounded by `limit`. Pruning runs
+only when called. No scheduler calls it yet, so growth is still unbounded in a deployment
+that does not call it.
 
 Limits: the resume path is exercised by tests that construct the crash state explicitly.
 Process-kill testing against a real worker is not done. A checkpoint records what
