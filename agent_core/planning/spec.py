@@ -52,6 +52,7 @@ MAX_FEEDBACK_LENGTH = 10_000
 MAX_TOOL_NAME_LENGTH = 128
 
 STEP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+RESOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _STEP_KEYS = frozenset(
     {
         "id",
@@ -351,6 +352,8 @@ class PlanRecord:
             if isinstance(item, dict)
         )
         verification = raw.get("verification")
+        raw_delegation = raw.get("delegation_allowed", True)
+        raw_auto_replan = raw.get("auto_replan", False)
         return cls(
             id=str(raw["id"]),
             goal=str(raw["goal"]),
@@ -380,8 +383,8 @@ class PlanRecord:
             budget=dict(raw.get("budget") or {}),
             deadline_at=(parse_iso(str(raw["deadline_at"])) if raw.get("deadline_at") else None),
             goal_spec=dict(raw.get("goal_spec") or {}),
-            auto_replan=bool(raw.get("auto_replan", False)),
-            delegation_allowed=bool(raw.get("delegation_allowed", True)),
+            auto_replan=(raw_auto_replan if isinstance(raw_auto_replan, bool) else False),
+            delegation_allowed=(raw_delegation if isinstance(raw_delegation, bool) else False),
         )
 
     with_updates = replace
@@ -495,7 +498,10 @@ def _parse_resources(raw: Any, *, path: str) -> dict[str, int]:
         )
     resources: dict[str, int] = {}
     for name, amount in raw.items():
-        if not isinstance(name, str) or not name.strip() or len(name) > 64:
+        if not isinstance(name, str) or not RESOURCE_NAME_RE.match(name):
+            # The graph adapter maps resources to reasoning TaskSpec, whose
+            # identifier contract is the same; reject mismatches at parse
+            # time rather than failing only when execution builds the graph.
             raise ValidationError(f"{path} has an invalid resource name", details={"path": path})
         if (
             isinstance(amount, bool)
@@ -507,7 +513,7 @@ def _parse_resources(raw: Any, *, path: str) -> dict[str, int]:
                 details={"path": f"{path}.{name}"},
             )
         if amount:
-            resources[name.strip()] = amount
+            resources[name] = amount
     return resources
 
 

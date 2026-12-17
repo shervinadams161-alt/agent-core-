@@ -1167,3 +1167,107 @@ def test_revision_budget_recovers_invocation_usage_after_crash(
     )
     assert revised.budget["usage"]["tokens"] == 9
     assert revised.budget["revision_base_usage"]["tokens"] == 9
+
+
+def test_sequential_capability_delegation_is_rejected_before_worker_lookup(
+    container: Container,
+) -> None:
+    from agent_core.errors import ValidationError
+
+    agent, session = _setup(container, allowed={"echo"}, name="sequential-cap")
+    with pytest.raises(ValidationError) as exc:
+        container.planning.create_plan(
+            "delegate a capability",
+            steps=[
+                {
+                    "id": "a",
+                    "tool": "math.evaluate",
+                    "arguments": {"expression": "1+1"},
+                    "capability": "missing-capability",
+                }
+            ],
+            agent_id=agent.id,
+            session_id=session.id,
+            execution_mode="sequential",
+        )
+    assert "execution_mode='dag'" in str(exc.value)
+    assert exc.value.details["step_ids"] == ["a"]
+
+
+def test_planner_usage_survives_invalid_documents_and_auto_fallback(
+    container: Container, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.errors import ValidationError
+    from agent_core.planning import plan_with_repair
+
+    agent, session = _setup(container, allowed={"echo"}, name="planner-usage")
+    calls = 0
+
+    def generator(issues: Any, previous: Any) -> tuple[tuple[PlanStep, ...], str, dict[str, Any]]:
+        nonlocal calls
+        del issues, previous
+        calls += 1
+        if calls == 1:
+            error = ValidationError("invalid planning document")
+            error.usage = BudgetUsage(tokens=5, cost_usd=0.05)
+            raise error
+        return (
+            (PlanStep(id="ok", tool="echo", arguments={"message": "ok"}),),
+            "repaired",
+            {"usage": {"tokens": 6, "cost_usd": 0.06}},
+        )
+
+    proposal = plan_with_repair(
+        goal="say ok",
+        generator=generator,
+        verifier=container.planning.verifier,
+        agent=agent,
+        max_repair_attempts=1,
+    )
+    assert proposal.usage.tokens == 11
+    assert proposal.usage.cost_usd == pytest.approx(0.11)
+
+    def fail_model(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise PlanInvalidError(
+            "model planning failed",
+            usage=BudgetUsage(tokens=9, cost_usd=0.09),
+        )
+
+    monkeypatch.setattr(container.planning, "_model", fail_model)
+    fallback = container.planning.create_plan(
+        "say hello", strategy="auto", agent_id=agent.id, session_id=session.id
+    )
+    assert fallback.strategy == "deterministic"
+    # The failed model attempts are real spend even though the deterministic
+    # fallback produced the executable contract.
+    assert fallback.budget["usage"] == {"tokens": 9, "cost_usd": 0.09}
+    assert fallback.budget["revision_base_usage"] == {"tokens": 9, "cost_usd": 0.09}
+
+
+def test_plan_rejects_resource_names_that_the_graph_cannot_schedule() -> None:
+    from agent_core.errors import ValidationError
+    from agent_core.planning import parse_plan_steps
+
+    with pytest.raises(ValidationError) as exc:
+        parse_plan_steps(
+            [
+                {
+                    "id": "a",
+                    "tool": "echo",
+                    "arguments": {"message": "a"},
+                    "resources": {"not a resource": 1},
+                }
+            ]
+        )
+    assert "invalid resource name" in str(exc.value)
+
+
+def test_legacy_delegation_authority_fails_closed_on_non_boolean() -> None:
+    from agent_core.planning.store import SqlitePlanStore
+
+    payload, allowed = SqlitePlanStore._decode_goal_spec(
+        '{"_delegation_allowed": "false", "objective": "x"}'
+    )
+    assert allowed is False
+    assert "_delegation_allowed" not in payload

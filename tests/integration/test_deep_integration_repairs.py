@@ -403,6 +403,7 @@ def test_tool_idempotency_persists_across_restarts_and_health_blocks_unhealthy(
 def test_api_token_authority_and_new_v1_endpoints(tmp_path: Path) -> None:
     settings = Settings(
         db_path=tmp_path / "api.db",
+        api_port=0,
         api_token="operator-secret",
         operator_key="operator-secret",
         token_signing_secret="dedicated-signing-secret-xyz",
@@ -512,4 +513,5 @@ def test_api_token_authority_and_new_v1_endpoints(tmp_path: Path) -> None:
         assert resp_ev.status == 200
         assert "pass_rate" in resp_ev.body
     finally:
+        server.close()
         c.close()

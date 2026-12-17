@@ -300,6 +300,20 @@ class PlanningService:
         which prevents a plan from being accepted and then failing only when
         the supervisor tries to place it.
         """
+        if execution_mode != "dag":
+            delegated = [
+                step.id
+                for step in steps
+                if step.capability is not None or step.agent_id is not None
+            ]
+            if delegated:
+                # Reject the authority-shape problem before target discovery:
+                # sequential execution has exactly one bound agent, so an
+                # unrelated missing worker must not mask the real error.
+                raise ValidationError(
+                    "step delegation requires execution_mode='dag'",
+                    details={"step_ids": delegated, "execution_mode": execution_mode},
+                )
         overrides: dict[str, Agent] = {}
         unscoped: set[str] = set()
         target_issues: list[VerificationIssue] = []
@@ -601,11 +615,13 @@ class PlanningService:
                 if model_error is not None
                 else "deterministic planner used"
             )
+            spent = getattr(model_error, "usage", None)
             return self._enforce_step_limit(
                 PlanProposal(
                     steps=fallback.steps,
                     strategy=STRATEGY_DETERMINISTIC,
                     rationale=f"{fallback.rationale} ({reason})",
+                    usage=spent if isinstance(spent, BudgetUsage) else BudgetUsage(),
                 ),
                 execution_mode=execution_mode,
             )

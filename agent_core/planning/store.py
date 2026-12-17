@@ -496,7 +496,10 @@ class SqlitePlanStore:
             return {}, None
         if "_delegation_allowed" not in payload:
             return payload, None
-        return payload, bool(payload.pop("_delegation_allowed"))
+        legacy = payload.pop("_delegation_allowed")
+        # The private key was written as a JSON boolean.  Fail closed on any
+        # other shape: bool("false") is True and would widen authority.
+        return payload, legacy if isinstance(legacy, bool) else False
 
     @staticmethod
     def _row_to_record(row: Any) -> PlanRecord:

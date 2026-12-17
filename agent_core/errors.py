@@ -20,6 +20,9 @@ class AgentCoreError(Exception):
         super().__init__(message)
         self.message = message
         self.details: dict[str, Any] = details or {}
+        # Optional internal accounting metadata (for example provider spend
+        # for a planning call whose document failed validation).
+        self.usage: Any | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"code": self.code, "message": self.message}
@@ -323,6 +326,7 @@ class PlanInvalidError(AgentCoreError):
         transcript: tuple[dict[str, Any], ...] = (),
         provider: str | None = None,
         model: str | None = None,
+        usage: Any | None = None,
     ) -> None:
         serialized = [
             issue.to_dict() if hasattr(issue, "to_dict") else dict(issue) for issue in issues
@@ -337,6 +341,10 @@ class PlanInvalidError(AgentCoreError):
         if model is not None:
             details["model"] = model
         super().__init__(message, details=details)
+        # Provider spend is internal accounting metadata.  It is deliberately
+        # not part of the public error document, but the planner can recover
+        # it when an automatic fallback still produces a persistable plan.
+        self.usage = usage
 
 
 class DelegationError(AgentCoreError):

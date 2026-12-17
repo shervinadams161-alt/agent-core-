@@ -350,24 +350,30 @@ class ModelPlanner:
             metadata=dict(metadata or {}),
         )
         routed = self._router.generate(request)
-        content = routed.response.content or ""
-        document = _extract_json_object(content)
-        raw_steps = document.get("steps")
-        if not isinstance(raw_steps, list):
-            raise ValidationError(
-                "the planning model response has no 'steps' array",
-                details={"reason": "missing_steps"},
-            )
-        steps = parse_plan_steps(raw_steps)
-        rationale = document.get("rationale")
-        rationale_text = (
-            rationale.strip() if isinstance(rationale, str) and rationale.strip() else ""
-        )
-        if not rationale_text:
-            rationale_text = (
-                f"model-generated plan ({routed.decision.provider}/{routed.decision.model})"
-            )
         usage = usage_from_model_usage(routed.response.usage)
+        try:
+            content = routed.response.content or ""
+            document = _extract_json_object(content)
+            raw_steps = document.get("steps")
+            if not isinstance(raw_steps, list):
+                raise ValidationError(
+                    "the planning model response has no 'steps' array",
+                    details={"reason": "missing_steps"},
+                )
+            steps = parse_plan_steps(raw_steps)
+            rationale = document.get("rationale")
+            rationale_text = (
+                rationale.strip() if isinstance(rationale, str) and rationale.strip() else ""
+            )
+            if not rationale_text:
+                rationale_text = (
+                    f"model-generated plan ({routed.decision.provider}/{routed.decision.model})"
+                )
+        except AgentCoreError as exc:
+            # The provider call already spent tokens even when its document is
+            # unusable.  Carry that spend into the repair loop's accounting.
+            exc.usage = usage
+            raise
         provenance = {
             "provider": routed.decision.provider,
             "model": routed.decision.model,
@@ -417,6 +423,12 @@ def plan_with_repair(
                 # Provider-level failures are not repairable by prompting the
                 # model again: propagate the typed error.
                 raise
+            spent = getattr(exc, "usage", None)
+            if isinstance(spent, BudgetUsage):
+                total_usage = BudgetUsage(
+                    tokens=total_usage.tokens + spent.tokens,
+                    cost_usd=total_usage.cost_usd + spent.cost_usd,
+                )
             issue = VerificationIssue(
                 code="invalid_plan_document",
                 message=exc.message,
@@ -472,6 +484,7 @@ def plan_with_repair(
         transcript=tuple(transcript),
         provider=last_meta.get("provider"),
         model=last_meta.get("model"),
+        usage=total_usage,
     )
 
 

@@ -90,6 +90,7 @@ def _container(tmp_path: Path, *, concurrency: int = 1, api: bool = False):
     return build_container(
         Settings(
             db_path=tmp_path / "workflow-runtime-safety.db",
+            api_port=0,
             agent_max_concurrent_tasks=concurrency,
             api_token="operator-secret" if api else None,
             operator_key="operator-secret" if api else None,
