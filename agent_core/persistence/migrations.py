@@ -503,6 +503,88 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ALTER TABLE plans ADD COLUMN delegation_allowed INTEGER NOT NULL DEFAULT 1",
         ),
     ),
+    Migration(
+        version=11,
+        name="multi_agent_durable_state",
+        sql=(
+            # One versioned row per coordination mission. Updates use
+            # compare-and-swap on ``version`` so two writers cannot both win.
+            """
+            CREATE TABLE IF NOT EXISTS coordination_missions (
+                mission_id TEXT PRIMARY KEY,
+                trace_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+                state_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            # Append-only checkpoints. Each stores a sha256 of its payload so a
+            # corrupted or tampered checkpoint is detected before resume.
+            """
+            CREATE TABLE IF NOT EXISTS coordination_checkpoints (
+                checkpoint_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL REFERENCES coordination_missions(mission_id),
+                seq INTEGER NOT NULL CHECK (seq >= 1),
+                mission_version INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (mission_id, seq)
+            )
+            """,
+            # Shared memory namespaces: a namespace names a set of memory
+            # records that several agents may read; ownership stays in
+            # MemoryService.
+            """
+            CREATE TABLE IF NOT EXISTS shared_memory_namespaces (
+                namespace TEXT PRIMARY KEY,
+                owner_agent_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS shared_memory_entries (
+                namespace TEXT NOT NULL REFERENCES shared_memory_namespaces(namespace),
+                memory_id TEXT NOT NULL,
+                written_by TEXT NOT NULL,
+                trace_id TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (namespace, memory_id)
+            )
+            """,
+            # Content-addressed artifacts: metadata only; bytes live in the
+            # artifact store backend keyed by sha256.
+            """
+            CREATE TABLE IF NOT EXISTS coordination_artifacts (
+                artifact_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                media_type TEXT NOT NULL,
+                produced_by TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_coordination_artifacts_mission "
+            "ON coordination_artifacts(mission_id)",
+            # Budget reservations for supervisor-level delegation budgets, kept
+            # separate from provider_budget_ledger (which is per provider call).
+            """
+            CREATE TABLE IF NOT EXISTS coordination_budget_reservations (
+                reservation_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL,
+                dimension TEXT NOT NULL,
+                amount REAL NOT NULL CHECK (amount >= 0),
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_coordination_budget_mission "
+            "ON coordination_budget_reservations(mission_id)",
+        ),
+    ),
 )
 
 

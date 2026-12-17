@@ -23,6 +23,7 @@ emits id-only events to the EventBus.  Payloads and outputs are never logged.
 from __future__ import annotations
 
 import concurrent.futures
+import sqlite3
 import threading
 import time
 import uuid
@@ -31,7 +32,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..errors import DelegationError, ValidationError
+from ..errors import ConflictError, DelegationError, ValidationError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from .bus import AgentMessageBus
@@ -48,6 +49,13 @@ from .contracts import (
     PreExecutionError,
     TerminalDelegationError,
     is_terminal_state,
+)
+from .durable import (
+    Mission,
+    MissionStatus,
+    MissionStore,
+    result_from_dict,
+    result_to_dict,
 )
 from .registry import CapabilityRegistry
 
@@ -168,6 +176,24 @@ class _RunContext:
         return self.deadline - time.monotonic()
 
 
+def _unknown_outcome(step: DelegatedStep, coord_id: str) -> DelegationResult:
+    """Record a non-idempotent step that was started before a restart and never finished.
+
+    It is not re-executed: its external effect may or may not have happened.
+    """
+    return DelegationResult(
+        step_id=step.step_id,
+        agent_id="none",
+        succeeded=False,
+        error="outcome unknown after restart; step was not re-executed",
+        error_code="unknown_outcome",
+        state=DelegationState.FAILED,
+        side_effects_possible=True,
+        attempts=0,
+        coordination_id=coord_id,
+    )
+
+
 class SupervisorAgent:
     """Coordinates specialized agents with capacity, verification, and safe recovery."""
 
@@ -183,6 +209,7 @@ class SupervisorAgent:
         events: EventBus | None = None,
         limits: CoordinationLimits | None = None,
         history_limit: int = 100,
+        mission_store: MissionStore | None = None,
     ) -> None:
         if not supervisor_id.strip():
             raise ValidationError("supervisor_id must be non-empty")
@@ -196,6 +223,7 @@ class SupervisorAgent:
         self._events = events
         self._recent: deque[CoordinationReport] = deque(maxlen=max(1, history_limit))
         self._recent_lock = threading.Lock()
+        self._missions = mission_store
 
     # ------------------------------------------------------------ validation
     def _validate_graph(self, steps: Sequence[DelegatedStep]) -> None:
@@ -263,8 +291,16 @@ class SupervisorAgent:
         cancel_event: threading.Event | None = None,
         trace_id: str | None = None,
         coordination_id: str | None = None,
+        resume_mission_id: str | None = None,
     ) -> CoordinationReport:
-        """Run a validated step graph with bounded parallelism, deadlines, and safe recovery."""
+        """Run a validated step graph with bounded parallelism, deadlines, and safe recovery.
+
+        With a configured mission store, every step is committed as *started*
+        before it runs and as finished when it completes. ``resume_mission_id``
+        continues an interrupted mission: finished steps are not re-run, and a
+        non-idempotent step that was started but never finished is recorded as
+        ``unknown_outcome`` instead of being executed again.
+        """
         step_list = list(steps)
         self._validate_graph(step_list)
         budget = (
@@ -274,7 +310,25 @@ class SupervisorAgent:
             raise ValidationError(
                 f"deadline_seconds must be in (0, {self.limits.max_deadline_seconds}]"
             )
-        coord_id = coordination_id or f"coord_{uuid.uuid4().hex[:12]}"
+        if resume_mission_id is not None and self._missions is None:
+            raise ValidationError("resume requires a configured mission store")
+        coord_id = resume_mission_id or coordination_id or f"coord_{uuid.uuid4().hex[:12]}"
+        mission: Mission | None = None
+        preloaded: dict[str, DelegationResult] = {}
+        started: set[str] = set()
+        if self._missions is not None:
+            if resume_mission_id is not None:
+                mission, preloaded, started = self._load_mission(resume_mission_id, step_list)
+            else:
+                mission = self._create_mission(coord_id, trace_id or coord_id, step_list)
+            for step in step_list:
+                if (
+                    step.step_id in started
+                    and step.step_id not in preloaded
+                    and not step.idempotent
+                ):
+                    preloaded[step.step_id] = _unknown_outcome(step, coord_id)
+        mission_box: list[Mission | None] = [mission]
         ctx = _RunContext(
             coordination_id=coord_id,
             trace_id=trace_id,
@@ -300,8 +354,26 @@ class SupervisorAgent:
         )
 
         states: dict[str, _StepState] = {s.step_id: _StepState() for s in step_list}
-        results: dict[str, DelegationResult] = {}
-        pending: list[DelegatedStep] = list(step_list)
+        results: dict[str, DelegationResult] = dict(preloaded)
+        pending: list[DelegatedStep] = [s for s in step_list if s.step_id not in results]
+        committed_keys: set[str] = set(results)
+        store = self._missions
+
+        def persist(status: str | None = None) -> None:
+            """Commit state and checkpoint for the mission, if one is configured."""
+            current = mission_box[0]
+            if store is None or current is None:
+                return
+            mission_box[0] = store.commit_progress(
+                current.mission_id,
+                expected_version=current.version,
+                state=self._mission_state(step_list, results, started),
+                status=status,
+            )
+
+        if resume_mission_id is not None:
+            persist()  # record any synthesized unknown_outcome results immediately
+            committed_keys = set(results)
         ready: deque[DelegatedStep] = deque()
         running: dict[concurrent.futures.Future[DelegationResult], tuple[DelegatedStep, float]] = {}
         pool = concurrent.futures.ThreadPoolExecutor(
@@ -311,12 +383,18 @@ class SupervisorAgent:
         try:
             while True:
                 self._promote(pending, ready, results, ctx)
+                if set(results) != committed_keys:
+                    persist()
+                    committed_keys = set(results)
                 if ctx.cancelled() or ctx.remaining() <= 0:
                     break
                 while ready and len(running) < self._max_workers:
                     step = ready.popleft()
                     step_limit = step.deadline_seconds or self.limits.max_deadline_seconds
                     step_deadline = time.monotonic() + min(step_limit, max(0.0, ctx.remaining()))
+                    # Intent is durable before any worker can cause an external effect.
+                    started.add(step.step_id)
+                    persist()
                     fut = pool.submit(self._run_step, ctx, step, states[step.step_id], executor)
                     running[fut] = (step, step_deadline)
                 if not running:
@@ -331,12 +409,16 @@ class SupervisorAgent:
                 for fut in done:
                     step, _ = running.pop(fut)
                     results[step.step_id] = self._collect(fut, step, states[step.step_id], ctx)
+                    persist()
+                    committed_keys = set(results)
                 now = time.monotonic()
                 for fut, (step, step_deadline) in list(running.items()):
                     if now >= step_deadline:
                         running.pop(fut)
                         fut.cancel()
                         results[step.step_id] = self._timed_out(step, states[step.step_id], ctx)
+                        persist()
+                        committed_keys = set(results)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -379,9 +461,62 @@ class SupervisorAgent:
                 "duration_seconds": report.duration_seconds,
             },
         )
+        persist(status=MissionStatus.COMPLETED if report.succeeded else MissionStatus.FAILED)
         with self._recent_lock:
             self._recent.append(report)
         return report
+
+    # ----------------------------------------------------------- durability
+    @staticmethod
+    def _mission_state(
+        step_list: Sequence[DelegatedStep],
+        results: Mapping[str, DelegationResult],
+        started: set[str],
+    ) -> dict[str, Any]:
+        return {
+            "step_ids": [s.step_id for s in step_list],
+            "results": {sid: result_to_dict(r) for sid, r in results.items()},
+            "started": sorted(started),
+        }
+
+    def _create_mission(
+        self, coord_id: str, trace_id: str, step_list: Sequence[DelegatedStep]
+    ) -> Mission:
+        store = self._missions
+        assert store is not None
+        try:
+            return store.create(
+                trace_id=trace_id,
+                state=self._mission_state(step_list, {}, set()),
+                mission_id=coord_id,
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError(
+                "a mission with this id already exists", details={"mission_id": coord_id}
+            ) from exc
+
+    def _load_mission(
+        self, mission_id: str, step_list: Sequence[DelegatedStep]
+    ) -> tuple[Mission, dict[str, DelegationResult], set[str]]:
+        store = self._missions
+        assert store is not None
+        mission = store.get(mission_id)
+        if mission.status in MissionStatus.TERMINAL:
+            raise ConflictError(
+                "mission has already finished",
+                details={"mission_id": mission_id, "status": mission.status},
+            )
+        if mission.state.get("step_ids") != [s.step_id for s in step_list]:
+            raise ValidationError(
+                "steps do not match the stored mission",
+                details={"mission_id": mission_id},
+            )
+        checkpoint = store.latest_checkpoint(mission_id)  # verifies the checksum
+        state = checkpoint.payload["state"] if checkpoint is not None else mission.state
+        preloaded = {
+            sid: result_from_dict(data) for sid, data in dict(state.get("results", {})).items()
+        }
+        return mission, preloaded, set(state.get("started", []))
 
     def recent_reports(self) -> tuple[CoordinationReport, ...]:
         """Bounded, in-process history of finished coordination runs (ids and outcomes)."""
