@@ -952,7 +952,7 @@ class DagPlanExecutor:
             raise _PreflightError(
                 "multi-agent supervisor is not configured", code="delegation_unavailable"
             )
-        supervisor.registry.sync_from_agent_service(self._agents)
+        supervisor.sync_workers(self._agents)
         captured: dict[str, _StepOutcome] = {}
 
         def _worker(profile: Any, step_id: str, payload: Any) -> str:

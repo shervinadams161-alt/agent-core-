@@ -7,7 +7,9 @@ does not introduce a second approval system.
 
 Outcomes:
 
-* ``ALLOW``   -- an approval was granted and is now consumed (single use).
+* ``ALLOW``   -- an approval was granted. It is NOT consumed by the check. The
+  supervisor calls :meth:`DelegationApprovalGate.commit` immediately before the
+  worker runs, so a dispatch that fails before the worker starts keeps the approval.
 * ``PENDING`` -- an approval request exists and is awaiting a decision. The
   step is parked as WAITING; resuming the mission later re-checks it.
 * ``DENIED``  -- the latest approval was rejected, expired, cancelled, or was
@@ -79,9 +81,21 @@ class DelegationApprovalGate:
         if status is ApprovalStatus.PENDING:
             return GateOutcome(GateDecision.PENDING, "awaiting approval", latest.id)
         if status is ApprovalStatus.APPROVED:
-            try:
-                self._approvals.consume(latest.id, actor=self._requester)
-            except (ConflictError, ApprovalExpiredError) as exc:
-                return GateOutcome(GateDecision.DENIED, f"approval unusable: {exc}", latest.id)
             return GateOutcome(GateDecision.ALLOW, "approved", latest.id)
         return GateOutcome(GateDecision.DENIED, f"approval {status.value}", latest.id)
+
+    def release(self, approval_id: str) -> bool:
+        """Restore an approval consumed for a dispatch whose worker never started."""
+        return self._approvals.release_unused(approval_id, actor=self._requester)
+
+    def commit(self, approval_id: str) -> GateOutcome:
+        """Consume an approved approval at the dispatch commit point (single use).
+
+        Called only when the worker is about to run. If the approval expired,
+        was cancelled, or was already consumed, the step must not run.
+        """
+        try:
+            self._approvals.consume(approval_id, actor=self._requester)
+        except (ConflictError, ApprovalExpiredError) as exc:
+            return GateOutcome(GateDecision.DENIED, f"approval unusable: {exc}", approval_id)
+        return GateOutcome(GateDecision.ALLOW, "approval consumed", approval_id)

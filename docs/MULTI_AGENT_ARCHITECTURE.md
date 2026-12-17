@@ -224,7 +224,12 @@ is built on the existing `ApprovalService` and bound to a real task and session:
 * No approval yet: an approval is requested, and the step is parked as `WAITING`
   (`approval_pending`). Nothing is dispatched. The mission stays `ACTIVE`, and its
   dependents are parked as `dependency_waiting`.
-* Approved: the approval is consumed (single use), and the step is dispatched.
+* Approved: the check does not spend the approval. The approval is consumed (single use)
+  at the commit point, immediately before the worker runs. If the attempt fails before the
+  worker starts (policy denial, rejection, `PreExecutionError`, clarification or handoff
+  request), the consumption is reversed (`ApprovalService.release_unused`) so a later
+  dispatch can use it. A release is refused after expiry, and the approval then stays
+  consumed. A worker that started may have had side effects, so its approval is not released.
 * Rejected, expired, cancelled, or already consumed: the step fails (`approval_denied`).
 * No gate configured: the step fails closed (`approval_gate_missing`).
 
@@ -345,7 +350,11 @@ latency, and queue saturation. Worker utilisation is visible through
 * Operator-only API (`POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`).
 * Every delegated tool call goes through the agent's own `allowed_tools` (checked by
   `coordinate_runtime` before a task is created).
-* Routes can be default-deny. The default bus is permissive for backward compatibility.
+* Routes are default-deny in the application bootstrap (`AgentMessageBus(default_deny=True)`).
+  A supervisor->worker route is granted only when an agent is loaded from the agent service
+  (`SupervisorAgent.sync_workers`), which is the operator registration path. Hand-registering
+  a profile does not grant a route. Workers never gain routes to each other. A bare
+  `AgentMessageBus()` built outside bootstrap keeps the permissive default for backward compatibility.
   The container's supervisor does not grant routes, so it does not enforce route
   authorization by default.
 * Credential-shaped data is rejected before any worker sees it, including data nested
@@ -371,7 +380,7 @@ role-based team templates.
 | `max_workers` | `SupervisorAgent(...)` | 4 |
 | `cooldown_seconds`, `unhealthy_threshold` | `CapabilityRegistry(...)` | 30 s, 3 |
 | `max_concurrent` | `AgentProfile` (manual) or service sync | 2 (manual), 1 (service) |
-| `default_deny`, `history_limit`, `dedupe_limit` | `AgentMessageBus(...)` | `False`, 10 000, 50 000 |
+| `default_deny`, `history_limit`, `dedupe_limit` | `AgentMessageBus(...)` | `False` (bootstrap passes `True`), 10 000, 50 000 |
 | `max_delegation_depth`, `require_result_verification`, `allowed_roles` | `DelegationPolicy` | 3, `True`, all roles |
 
 Values are constructor arguments. The API does not expose them as environment

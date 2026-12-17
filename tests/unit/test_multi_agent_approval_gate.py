@@ -161,3 +161,56 @@ def test_decisions_are_auditable_on_the_approval_record(
     )
     assert decided.decided_by == "operator-audit"
     assert decided.decision_reason == "reviewed"
+
+
+# -------------------------------------------- consumption happens at dispatch only
+
+
+def _approve_gated(container: Container, gate, mission_id: str) -> str:
+    approval = container.approvals.latest_for_task_tool(
+        gate._task_id,
+        "delegate:deploy",
+        arguments={"mission_id": mission_id, "step_id": "gated"},
+    )
+    assert approval is not None
+    container.approvals.decide(approval.id, approve=True, actor="operator-1")
+    return approval.id
+
+
+def test_checking_an_approval_does_not_consume_it(container: Container) -> None:
+    gate = _gate(container)
+    sup = _sup(container)
+    sup.coordinate(_steps(), Recorder(), coordination_id="gate-check", approval_gate=gate)
+    approval_id = _approve_gated(container, gate, "gate-check")
+
+    outcome = gate.check(_steps()[0], mission_id="gate-check")
+
+    assert outcome.decision.value == "allow"
+    # The check alone must not spend the approval; only the dispatch does.
+    assert container.approvals.get(approval_id).status is ApprovalStatus.APPROVED
+
+
+def test_dispatch_failure_before_the_worker_runs_keeps_the_approval(
+    container: Container,
+) -> None:
+    from agent_core.multi_agent.contracts import PreExecutionError
+
+    gate = _gate(container)
+    sup = _sup(container)
+    sup.coordinate(_steps(), Recorder(), coordination_id="gate-prefail", approval_gate=gate)
+    approval_id = _approve_gated(container, gate, "gate-prefail")
+
+    def unavailable(agent, step_id, payload) -> str:
+        raise PreExecutionError("worker not reachable")
+
+    report = sup.coordinate(
+        _steps(),
+        unavailable,
+        resume_mission_id="gate-prefail",
+        approval_gate=gate,
+    )
+
+    assert report.results["gated"].side_effects_possible is False
+    # Nothing ran, so the approval is restored rather than spent on a dispatch that failed.
+    assert container.approvals.get(approval_id).status is ApprovalStatus.APPROVED
+    assert sup._missions.get("gate-prefail").status == MissionStatus.FAILED

@@ -176,6 +176,28 @@ class ApprovalService:
         return [self._expire_if_needed(a) for a in approvals]
 
     # -- atomic state transitions --------------------------------------------
+    def release_unused(self, approval_id: str, *, actor: str = "runtime") -> bool:
+        """Return a consumed approval to APPROVED because its worker never started.
+
+        Only the runtime calls this, when a worker reports (before any side effect)
+        that it did not run. It is refused once the approval has expired, so an
+        expired approval stays consumed. Returns True iff this call restored it.
+        """
+        approval = self.get(approval_id)
+        if approval.status is not ApprovalStatus.CONSUMED:
+            return False
+        now = self._clock.now()
+        if now >= approval.expires_at:
+            return False
+        return self._transition(
+            approval,
+            from_status=ApprovalStatus.CONSUMED,
+            to_status=ApprovalStatus.APPROVED,
+            decided_at=format_iso(approval.decided_at) if approval.decided_at else None,
+            decided_by=approval.decided_by,
+            decision_reason=f"released by {actor}: worker did not start",
+        )
+
     def _transition(
         self,
         approval: Approval,

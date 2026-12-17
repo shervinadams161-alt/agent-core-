@@ -203,7 +203,16 @@ class _Attempt:
 class _StepState:
     """Coordinator-visible state of one step, shared with its worker thread."""
 
-    __slots__ = ("abandoned", "agent_id", "attempted", "attempts", "handoff_to", "started")
+    __slots__ = (
+        "abandoned",
+        "agent_id",
+        "approval_committed",
+        "approval_id",
+        "attempted",
+        "attempts",
+        "handoff_to",
+        "started",
+    )
 
     def __init__(self) -> None:
         self.started = threading.Event()
@@ -213,6 +222,10 @@ class _StepState:
         self.attempts = 0
         #: Capability requested by a worker's HandoffRequested, consumed by the next attempt.
         self.handoff_to: str | None = None
+        #: Approval granted for this step (checked, not yet consumed).
+        self.approval_id: str | None = None
+        #: True once the approval was consumed at the dispatch commit point.
+        self.approval_committed = False
 
 
 @dataclass(slots=True)
@@ -223,6 +236,7 @@ class _RunContext:
     deadline: float
     cancel_event: threading.Event | None
     usage: _BudgetUsage | None = None
+    approval_gate: DelegationApprovalGate | None = None
 
     def cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
@@ -412,6 +426,7 @@ class SupervisorAgent:
             deadline=time.monotonic() + budget,
             cancel_event=cancel_event,
             usage=usage,
+            approval_gate=approval_gate,
         )
         started_at = time.monotonic()
         team = self.plan_team(step_list)
@@ -655,6 +670,7 @@ class SupervisorAgent:
             )
         outcome = gate.check(step, mission_id=ctx.coordination_id)
         if outcome.decision is GateDecision.ALLOW:
+            st.approval_id = outcome.approval_id
             return None
         if outcome.decision is GateDecision.PENDING:
             return self._result(
@@ -675,6 +691,28 @@ class SupervisorAgent:
             error=outcome.reason,
             side_effects=False,
         )
+
+    def sync_workers(self, agent_service: Any) -> None:
+        """Load workers from the agent service and authorize delegation to them.
+
+        Agents enter the roster only through the agent service (an operator
+        registration), so this is the one place a supervisor->worker route is
+        granted on a default-deny bus. Hand-registering a profile in the registry
+        does not grant a route. Workers never gain routes to each other.
+        """
+        self.registry.sync_from_agent_service(agent_service)
+        if not self.bus.default_deny:
+            return
+        for row in self.registry.snapshot():
+            self.bus.allow_route(self.supervisor_id, row["agent_id"])
+
+    def _release_approval(self, ctx: _RunContext, step: DelegatedStep, st: _StepState) -> None:
+        """Undo this attempt's approval consumption: the worker reported no side effects."""
+        if not (step.requires_approval and st.approval_committed):
+            return
+        if ctx.approval_gate is not None and st.approval_id is not None:
+            ctx.approval_gate.release(st.approval_id)
+        st.approval_committed = False
 
     def _metric(self, name: str, amount: float = 1.0, **labels: str) -> None:
         if self._metrics is not None:
@@ -1043,6 +1081,30 @@ class SupervisorAgent:
                     )
                 )
 
+            # ---- Commit point.  An approval is consumed only here, immediately before
+            # the worker runs. Any failure above leaves it approved for a later attempt.
+            if step.requires_approval and not st.approval_committed:
+                committed = (
+                    ctx.approval_gate.commit(st.approval_id)
+                    if ctx.approval_gate is not None and st.approval_id is not None
+                    else None
+                )
+                if committed is None or committed.decision is not GateDecision.ALLOW:
+                    reason = committed.reason if committed else "no approval to commit"
+                    self._transition(record, DelegationState.FAILED, ctx, code="approval_denied")
+                    return _Attempt(
+                        final=self._result(
+                            step,
+                            st,
+                            ctx,
+                            state=DelegationState.FAILED,
+                            code="approval_denied",
+                            error=reason,
+                            side_effects=False,
+                        )
+                    )
+                st.approval_committed = True
+
             # ---- Phase B: execution.  From here on, external effects are possible.
             self._transition(record, DelegationState.RUNNING, ctx)
             record.side_effects_possible = True
@@ -1052,6 +1114,7 @@ class SupervisorAgent:
                 output = executor(candidate, step.step_id, step.payload)
             except PreExecutionError as exc:
                 record.side_effects_possible = False
+                self._release_approval(ctx, step, st)
                 if not st.abandoned.is_set():
                     self.registry.record_failure(agent_id)
                 self._transition(record, DelegationState.FAILED, ctx, code="worker_unavailable")
@@ -1061,6 +1124,7 @@ class SupervisorAgent:
             except ClarificationRequested as exc:
                 # Parked before any side effect: no failover, answer comes on resume.
                 record.side_effects_possible = False
+                self._release_approval(ctx, step, st)
                 self._transition(record, DelegationState.WAITING, ctx, code="clarification")
                 st.started.clear()
                 return _Attempt(
@@ -1076,6 +1140,7 @@ class SupervisorAgent:
                 )
             except HandoffRequested as exc:
                 record.side_effects_possible = False
+                self._release_approval(ctx, step, st)
                 self._transition(record, DelegationState.FAILED, ctx, code="handoff")
                 excluded.add(agent_id)
                 st.started.clear()
@@ -1312,7 +1377,7 @@ class SupervisorAgent:
         """
         from ..models import TaskStatus
 
-        self.registry.sync_from_agent_service(agent_service)
+        self.sync_workers(agent_service)
         coord_id = coordination_id or f"coord_{uuid.uuid4().hex[:12]}"
 
         def _runtime_executor(

@@ -519,7 +519,8 @@ def build_container(
         recover_on_start=False,
     )
     capability_registry = CapabilityRegistry()
-    agent_bus = AgentMessageBus(events=events)
+    # Default-deny: a sender may reach only the workers the supervisor registers.
+    agent_bus = AgentMessageBus(events=events, default_deny=True)
     supervisor = SupervisorAgent(
         "supervisor",
         capability_registry,

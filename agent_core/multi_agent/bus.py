@@ -75,6 +75,11 @@ class AgentMessageBus:
         with self._lock:
             self._allowed_routes.get(sender_id, set()).discard(recipient_id)
 
+    @property
+    def default_deny(self) -> bool:
+        """True when unlisted sender->recipient pairs are refused from the start."""
+        return self._default_deny
+
     def is_route_allowed(self, sender_id: str, recipient_id: str) -> bool:
         with self._lock:
             if not self._restrict_routes:
