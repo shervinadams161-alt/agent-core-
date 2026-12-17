@@ -161,6 +161,7 @@ class TestAuditCategories:
             "tasks",
             "budget",
             "planning",
+            "artifacts",
         }
         for category, event_types in AUDIT_CATEGORIES.items():
             assert event_types, category

@@ -648,6 +648,80 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=13,
+        name="shared_memory_and_artifact_security",
+        # Additive only. Shared memory gains namespace kinds, member roles and a
+        # namespace-unique active key (versions live in memory_records). Artifacts gain
+        # names, versions, task association, expiry and soft deletion, plus grant, pin
+        # and lineage tables.
+        sql=(
+            "ALTER TABLE shared_memory_namespaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'team' "
+            "CHECK (kind IN ('team', 'mission', 'task', 'private'))",
+            "ALTER TABLE shared_memory_namespaces ADD COLUMN scope_id TEXT",
+            "ALTER TABLE shared_memory_members ADD COLUMN role TEXT NOT NULL DEFAULT 'writer' "
+            "CHECK (role IN ('reader', 'writer', 'admin'))",
+            "ALTER TABLE shared_memory_entries ADD COLUMN key TEXT",
+            "ALTER TABLE shared_memory_entries ADD COLUMN status TEXT NOT NULL DEFAULT 'active' "
+            "CHECK (status IN ('active', 'deleted'))",
+            # Backfill legacy rows before the unique index exists. Owners become admins
+            # (the column default is writer); each binding takes its record's key.
+            "UPDATE shared_memory_members SET role = 'admin' WHERE EXISTS (SELECT 1 FROM "
+            "shared_memory_namespaces n WHERE n.namespace = shared_memory_members.namespace "
+            "AND n.owner_agent_id = shared_memory_members.agent_id)",
+            "UPDATE shared_memory_entries SET key = (SELECT m.key FROM memories m "
+            "WHERE m.id = shared_memory_entries.memory_id)",
+            "CREATE UNIQUE INDEX ux_shared_memory_active_key "
+            "ON shared_memory_entries(namespace, key) "
+            "WHERE status = 'active' AND key IS NOT NULL",
+            "ALTER TABLE coordination_artifacts ADD COLUMN name TEXT",
+            "ALTER TABLE coordination_artifacts ADD COLUMN version INTEGER NOT NULL DEFAULT 1 "
+            "CHECK (version >= 1)",
+            "ALTER TABLE coordination_artifacts ADD COLUMN task_id TEXT",
+            "ALTER TABLE coordination_artifacts ADD COLUMN status TEXT NOT NULL DEFAULT 'active' "
+            "CHECK (status IN ('active', 'deleted'))",
+            "ALTER TABLE coordination_artifacts ADD COLUMN expires_at TEXT",
+            "ALTER TABLE coordination_artifacts ADD COLUMN deleted_at TEXT",
+            "ALTER TABLE coordination_artifacts ADD COLUMN storage_backend TEXT NOT NULL "
+            "DEFAULT 'local'",
+            "CREATE UNIQUE INDEX ux_coordination_artifacts_version ON "
+            "coordination_artifacts(mission_id, name, version) WHERE name IS NOT NULL",
+            "CREATE INDEX ix_coordination_artifacts_task ON coordination_artifacts(task_id)",
+            "CREATE INDEX ix_coordination_artifacts_sha ON coordination_artifacts(sha256)",
+            # Read access granted to one agent by the artifact's owner or an operator.
+            """
+            CREATE TABLE artifact_grants (
+                artifact_id TEXT NOT NULL REFERENCES coordination_artifacts(artifact_id)
+                    ON DELETE CASCADE,
+                agent_id TEXT NOT NULL,
+                granted_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (artifact_id, agent_id)
+            )
+            """,
+            # A pin is a live reference (task result, checkpoint, memory). Pinned
+            # artifacts are never purged.
+            """
+            CREATE TABLE artifact_pins (
+                artifact_id TEXT NOT NULL REFERENCES coordination_artifacts(artifact_id),
+                holder_kind TEXT NOT NULL,
+                holder_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (artifact_id, holder_kind, holder_id)
+            )
+            """,
+            # child was derived from parent. A parent with children is not purged.
+            """
+            CREATE TABLE artifact_lineage (
+                child_id TEXT NOT NULL REFERENCES coordination_artifacts(artifact_id)
+                    ON DELETE CASCADE,
+                parent_id TEXT NOT NULL REFERENCES coordination_artifacts(artifact_id),
+                PRIMARY KEY (child_id, parent_id)
+            )
+            """,
+            "CREATE INDEX ix_artifact_lineage_parent ON artifact_lineage(parent_id)",
+        ),
+    ),
 )
 
 

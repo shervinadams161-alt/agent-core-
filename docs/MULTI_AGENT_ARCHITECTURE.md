@@ -31,8 +31,8 @@ supervisor or rewrites the objective.
 | `supervisor.py` | `SupervisorAgent`: graph validation, `plan_team`, `coordinate` (dependency-aware scheduler with deadlines, cancellation, budgets, approval holds, clarification and handoff, durable checkpoints, and resume), `coordinate_runtime` (canonical runtime path), bounded recent-report history. |
 | `durable.py` | `MissionStore`: one versioned row per mission with compare-and-swap updates, append-only checkpoints with sha256 integrity, and result (de)serialisation. Tables from migration 11. |
 | `approval_gate.py` | `DelegationApprovalGate`: maps a gated step onto the existing `ApprovalService` (single-use, expiring, atomically decided). |
-| `artifacts.py` | `ArtifactStore`: content-addressed text artifacts on the local filesystem, digest-verified on read. |
-| `shared_memory.py` | `SharedMemoryHub`: namespaces with member lists, layered over `MemoryService` `SHARED` records, with writer attribution. |
+| `artifacts.py` | `ArtifactStore`: access-controlled, content-addressed artifacts behind a `BlobBackend` (local filesystem), with versions, grants, pins, lineage, expiry, purge, and digest-verified reads. |
+| `shared_memory.py` | `SharedMemoryHub`: namespaces with role-based membership, layered over `MemoryService` `SHARED` records, with one active entry per key, CAS updates, and audit events. |
 | `consensus.py` | `compare_evidence` and `evaluate_consensus`: pure, deterministic evidence comparison and weighted voting. |
 
 ## Coordination lifecycle
@@ -171,27 +171,38 @@ unchanged here.
 The supervisor never reads an agent's private memory. Cross-agent message payloads
 must not contain memory-scoped keys (see the secret scan above).
 
-**Shared memory (library-level).** `SharedMemoryHub` provides namespaces. A namespace
-has an owner and a member list. Only members may publish or read through the hub.
-Records are stored as `MemoryService` `SHARED` records, and the real publisher is kept
-in `written_by`. Writes go through `MemoryService` and keep its versioning, conflict
-policy, TTL, and retention. Two limits are documented on purpose:
+**Shared memory (library-level).** `SharedMemoryHub` provides namespaces with explicit
+membership and a role per member (`reader`, `writer`, `admin`). Full details are in
+[ARTIFACTS_AND_SHARED_MEMORY.md](ARTIFACTS_AND_SHARED_MEMORY.md). In short:
 
-* A `SHARED` record published through a namespace is readable only by that namespace's
-  members. `MemoryService` enforces this on `get` and `search` through an injected gate
-  (`namespace_read_gate`, wired in bootstrap). A `SHARED` record with no namespace binding
-  keeps the generic rule and is readable by any agent. Code that builds a `MemoryService`
-  without the gate has no namespace enforcement.
-* A key collision is resolved per writing agent, because `MemoryService` keys records by
-  `(agent, scope, key)`. Two agents using the same key do not supersede each other.
+* Only members may read or publish. Publishing needs `writer` or `admin`. Deleting needs
+  `admin`, or `writer` for an entry the caller wrote. Membership changes need `admin`.
+* A namespace-bound `SHARED` record is readable by an agent only if the agent is a member of
+  every namespace it is bound to. `MemoryService` enforces this on `get` and `search` through
+  `namespace_read_gate`, which bootstrap wires in. Knowing a memory id is not enough.
+* One active entry per key per namespace. Publishing to an existing key is a versioned update
+  with compare-and-swap on `expected_version`, or a `ConflictError` when `on_conflict="error"`.
+* A generic `SHARED` record with no namespace binding keeps the global shared scope that
+  existed before. Any agent may read it by id. This is a documented exception, not a
+  namespace. Team data should be published through a namespace.
 
-**Artifacts (library-level).** `ArtifactStore` stores text artifacts (`text/plain`,
-`text/markdown`, `application/json`) up to 256 KB. Bytes are kept under their sha256,
-and metadata is kept in `coordination_artifacts`. Reads re-hash the bytes, and a
-mismatch raises `ArtifactIntegrityError`. Artifacts are a transfer form for evidence.
-The supervisor does not attach them to worker payloads automatically.
+**Artifacts (library-level).** `ArtifactStore` keeps metadata in `coordination_artifacts` and
+bytes behind a `BlobBackend` interface. The shipped backend is the local filesystem
+(`LocalBlobBackend`). No remote or distributed backend is implemented. Every read, search,
+grant, pin, and delete takes an explicit actor. Access comes from ownership or an explicit
+grant. Reads re-hash the bytes and raise `ArtifactIntegrityError` on a mismatch.
 
-Neither the shared-memory hub nor the artifact store is exposed over HTTP.
+The supervisor integrates with the artifact store when one is configured. A successful
+step's text output is stored as an artifact (`name` and `task_id` set to the step id) and
+pinned to the coordination. Its id is attached to the step result as `artifact_ids`. A
+dependent step receives `artifact_refs` in its payload. The supervisor grants the chosen
+worker read access just before dispatch, and a failed grant rejects that candidate. The
+worker then reads through the store, which checks the grant. Outputs above the size cap stay
+inline and no artifact is created.
+
+Neither the shared-memory hub nor the artifact store is exposed over HTTP. Both are wired
+into the container (`container.artifacts`, `container.shared_memory`), and the supervisor uses
+the artifact store.
 
 ## Budgets and cost
 

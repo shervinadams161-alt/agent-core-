@@ -41,7 +41,7 @@ def test_put_then_read_round_trips_and_records_digest(db):
     )
     assert record.size_bytes == len(b"finding: 42")
     assert len(record.sha256) == 64
-    assert store.read(record.artifact_id) == b"finding: 42"
+    assert store.read(record.artifact_id, actor=MemoryActor.agent("w1")) == b"finding: 42"
 
 
 def test_identical_content_shares_one_blob_but_keeps_separate_records(db):
@@ -76,22 +76,24 @@ def test_tampered_blob_is_detected_on_read(db):
     record = store.put(
         mission_id="m1", content=b"original", media_type="text/plain", produced_by="w1"
     )
-    path = store._path_for(record.sha256)
+    path = store._backend._path_for(record.sha256)
     path.write_bytes(b"replaced")
     with pytest.raises(ArtifactIntegrityError):
-        store.read(record.artifact_id)
+        store.read(record.artifact_id, actor=MemoryActor.agent("w1"))
 
 
 def test_unknown_artifact_is_not_found(db):
     with pytest.raises(NotFoundError):
-        ArtifactStore(db, tempfile.mkdtemp()).read("art_missing")
+        ArtifactStore(db, tempfile.mkdtemp()).read("art_missing", actor=MemoryActor.operator())
 
 
 def test_list_for_mission_is_scoped(db):
     store = ArtifactStore(db, tempfile.mkdtemp())
     store.put(mission_id="m1", content=b"a", media_type="text/plain", produced_by="w1")
     store.put(mission_id="m2", content=b"b", media_type="text/plain", produced_by="w1")
-    assert [r.mission_id for r in store.list_for_mission("m1")] == ["m1"]
+    assert [r.mission_id for r in store.list_for_mission("m1", actor=MemoryActor.operator())] == [
+        "m1"
+    ]
 
 
 # -------------------------------------------------------------- shared memory

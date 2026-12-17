@@ -327,6 +327,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/REMEDIATION_PLAN.md`](docs/REMEDIATION_PLAN.md) | remediation plan, executed changes and verification |
 | [`docs/PLANNING_ENGINE.md`](docs/PLANNING_ENGINE.md) | multi-step planning engine: verified DAG plans, deterministic verifier, bounded repair, gates, API |
 | [`docs/MULTI_AGENT_ARCHITECTURE.md`](docs/MULTI_AGENT_ARCHITECTURE.md) | multi-agent coordination: lifecycle, selection, capacity, failure rules, verification, limits and known gaps |
+| [`docs/ARTIFACTS_AND_SHARED_MEMORY.md`](docs/ARTIFACTS_AND_SHARED_MEMORY.md) | namespaced shared memory and the artifact store: storage contracts, access model, lifecycle, migration 13, acceptance matrix and limits |
 | [`docs/MULTI_AGENT_RUNTIME.md`](docs/MULTI_AGENT_RUNTIME.md) | how the supervisor is wired to AgentService, TaskService, SequentialRuntime, planning, and the API |
 | [`docs/BUDGET_ACCOUNTING.md`](docs/BUDGET_ACCOUNTING.md) | scoped token and cost accounting: exact decimal cost, versioned pricing, separate input and output limits, reserve/commit/release/reconcile, usage-source labelling, Supervisor budget gate |
 | [`docs/MULTI_AGENT_DECISIONS.md`](docs/MULTI_AGENT_DECISIONS.md) | evidence validation, correlated voting, conflicts, research rounds, and verdicts for coordinated missions (library-level) |
@@ -353,6 +354,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 - [Reasoning Engine](docs/REASONING_ENGINE.md)
 - [Memory Architecture](docs/MEMORY_ARCHITECTURE.md)
 - [Multi-Agent Architecture](docs/MULTI_AGENT_ARCHITECTURE.md)
+- [Artifacts and Shared Memory](docs/ARTIFACTS_AND_SHARED_MEMORY.md)
 - [Multi-Agent Decisions](docs/MULTI_AGENT_DECISIONS.md)
 - [Budget Accounting](docs/BUDGET_ACCOUNTING.md)
 - [Orchestration Architecture](docs/ORCHESTRATION_ARCHITECTURE.md)

@@ -55,6 +55,9 @@ class Settings:
     worker_batch_size: int = 10
     # ---- Phase 3: memory and session expiry ----
     memory_max_records_per_agent: int = 500
+    # ---- Mission 3: artifact store (local backend only) ----
+    artifact_root: str = "var/artifacts"
+    artifact_max_bytes: int = 262144
     memory_max_tokens: int = 1024
     memory_retrieval_limit: int = 8
     session_ttl_seconds: int = 0
@@ -163,6 +166,8 @@ class Settings:
             worker_poll_interval_seconds=_float("AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS", "1"),
             worker_batch_size=_int("AGENT_CORE_WORKER_BATCH_SIZE", "10"),
             memory_max_records_per_agent=_int("AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT", "500"),
+            artifact_root=source.get("AGENT_CORE_ARTIFACT_ROOT", "var/artifacts"),
+            artifact_max_bytes=_int("AGENT_CORE_ARTIFACT_MAX_BYTES", "262144"),
             memory_max_tokens=_int("AGENT_CORE_MEMORY_MAX_TOKENS", "1024"),
             memory_retrieval_limit=_int("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT", "8"),
             session_ttl_seconds=_int("AGENT_CORE_SESSION_TTL_SECONDS", "0"),
@@ -284,6 +289,10 @@ class Settings:
             raise ConfigError("AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS must be in (0, 60]")
         if not (1 <= self.worker_batch_size <= 100):
             raise ConfigError("AGENT_CORE_WORKER_BATCH_SIZE must be 1..100")
+        if not (1 <= self.artifact_max_bytes <= 64 * 1024 * 1024):
+            raise ConfigError("AGENT_CORE_ARTIFACT_MAX_BYTES must be 1..67108864")
+        if not self.artifact_root.strip():
+            raise ConfigError("AGENT_CORE_ARTIFACT_ROOT must be non-empty")
         if not (1 <= self.memory_max_records_per_agent <= 100_000):
             raise ConfigError("AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT must be 1..100000")
         if not (0 <= self.memory_max_tokens <= 32000):

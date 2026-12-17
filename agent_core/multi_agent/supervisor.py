@@ -33,12 +33,20 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..errors import ConflictError, DelegationError, NotFoundError, ValidationError
+from ..errors import (
+    ConflictError,
+    DelegationError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
+from ..memory.permissions import MemoryActor
 from ..observability.metrics import MetricsRegistry
 from ..providers.intelligence import scope_key
 from .approval_gate import DelegationApprovalGate, GateDecision
+from .artifacts import ArtifactStore
 from .bus import AgentMessageBus
 from .contracts import (
     DEFAULT_OUTPUT_CONTRACT,
@@ -254,6 +262,8 @@ class _RunContext:
     cancel_event: threading.Event | None
     usage: _BudgetUsage | None = None
     approval_gate: DelegationApprovalGate | None = None
+    #: step_id -> artifact ids readable by that step (from its completed dependencies).
+    artifact_inputs: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
@@ -344,6 +354,7 @@ class SupervisorAgent:
         history_limit: int = 100,
         mission_store: MissionStore | None = None,
         metrics: MetricsRegistry | None = None,
+        artifacts: ArtifactStore | None = None,
     ) -> None:
         if not supervisor_id.strip():
             raise ValidationError("supervisor_id must be non-empty")
@@ -359,6 +370,7 @@ class SupervisorAgent:
         self._recent_lock = threading.Lock()
         self._missions = mission_store
         self._metrics = metrics
+        self._artifacts = artifacts
 
     # ------------------------------------------------------------ validation
     def _validate_graph(self, steps: Sequence[DelegatedStep]) -> None:
@@ -581,6 +593,7 @@ class SupervisorAgent:
                     # Intent is durable before any worker can cause an external effect.
                     started.add(step.step_id)
                     persist()
+                    ctx.artifact_inputs[step.step_id] = self._input_artifacts(step, results)
                     fut = pool.submit(self._run_step, ctx, step, states[step.step_id], executor)
                     running[fut] = (step, step_deadline)
                 if not running:
@@ -597,6 +610,7 @@ class SupervisorAgent:
                 for fut in done:
                     step, _ = running.pop(fut)
                     results[step.step_id] = self._collect(fut, step, states[step.step_id], ctx)
+                    results[step.step_id] = self._register_output(results[step.step_id], ctx)
                     if results[step.step_id].state == DelegationState.WAITING:
                         started.discard(step.step_id)
                     persist()
@@ -1357,7 +1371,9 @@ class SupervisorAgent:
             t0 = time.monotonic()
             report: SpecialistReport | None = None
             try:
-                report, output = _split_output(executor(candidate, step.step_id, step.payload))
+                report, output = _split_output(
+                    executor(candidate, step.step_id, self._executor_payload(step, ctx))
+                )
             except PreExecutionError as exc:
                 record.side_effects_possible = False
                 self._release_approval(ctx, step, st)
@@ -1528,12 +1544,79 @@ class SupervisorAgent:
     # ------------------------------------------------------------ messaging / events
     def _delegation_payload(self, step: DelegatedStep, ctx: _RunContext) -> dict[str, Any]:
         # Framework keys come last so a step payload cannot spoof routing identity.
-        return {
+        payload: dict[str, Any] = {
             **dict(step.payload),
             "step_id": step.step_id,
             "capability": step.required_capability,
             "coordination_id": ctx.coordination_id,
         }
+        refs = ctx.artifact_inputs.get(step.step_id, ())
+        if refs:
+            # References only. The worker reads each one through the store, which checks access.
+            payload["artifact_refs"] = list(refs)
+        return payload
+
+    def _executor_payload(self, step: DelegatedStep, ctx: _RunContext) -> Mapping[str, Any]:
+        """The step payload, plus ``artifact_refs`` only when the step has inputs."""
+        refs = ctx.artifact_inputs.get(step.step_id, ())
+        if not refs:
+            return step.payload
+        return {**dict(step.payload), "artifact_refs": list(refs)}
+
+    # ------------------------------------------------------------ artifacts
+    def _input_artifacts(
+        self, step: DelegatedStep, results: Mapping[str, DelegationResult]
+    ) -> tuple[str, ...]:
+        """Artifact ids produced by this step's completed dependencies."""
+        if self._artifacts is None:
+            return ()
+        refs: list[str] = []
+        for dep in step.depends_on:
+            dep_result = results.get(dep)
+            if dep_result is not None and dep_result.succeeded:
+                refs.extend(dep_result.artifact_ids)
+        return tuple(dict.fromkeys(refs))
+
+    def _register_output(self, result: DelegationResult, ctx: _RunContext) -> DelegationResult:
+        """Store a successful step's output as an artifact and attach its reference.
+
+        The artifact is pinned to the coordination, so it survives retention while the
+        result that references it exists. If the output cannot be stored (too large,
+        or the store refuses it), no artifact is fabricated: the output stays inline.
+        """
+        if self._artifacts is None or not result.succeeded or not result.output:
+            return result
+        try:
+            record = self._artifacts.put(
+                mission_id=ctx.coordination_id,
+                content=result.output.encode("utf-8"),
+                media_type="text/plain",
+                produced_by=result.agent_id,
+                name=result.step_id,
+                task_id=result.step_id,
+            )
+            self._artifacts.pin(
+                record.artifact_id,
+                holder_kind="coordination",
+                holder_id=ctx.coordination_id,
+                actor=MemoryActor.operator(),
+            )
+        except ValidationError:
+            return result
+        return replace(result, artifact_ids=(*result.artifact_ids, record.artifact_id))
+
+    def _share_artifacts(self, refs: Sequence[str], agent_id: str) -> None:
+        """Grant the chosen worker read access to its inputs. Failure rejects this candidate."""
+        if self._artifacts is None:
+            return
+        for ref in refs:
+            try:
+                self._artifacts.grant(ref, agent_id=agent_id, actor=MemoryActor.operator())
+            except (NotFoundError, PermissionDeniedError, ConflictError) as exc:
+                raise DelegationError(
+                    "an input artifact is unavailable to this worker",
+                    details={"artifact_id": ref, "agent_id": agent_id},
+                ) from exc
 
     def _delegation_message(
         self,
@@ -1542,6 +1625,7 @@ class SupervisorAgent:
         record: DelegationRecord,
         candidate: AgentProfile,
     ) -> AgentMessage:
+        self._share_artifacts(ctx.artifact_inputs.get(step.step_id, ()), candidate.agent_id)
         payload = self._delegation_payload(step, ctx)
         payload["delegation_id"] = record.delegation_id
         return AgentMessage(

@@ -29,7 +29,8 @@ from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsol
 from .memory.service import MemoryService
 from .memory.store import MemoryStore
 from .multi_agent import AgentMessageBus, CapabilityRegistry, MissionStore, SupervisorAgent
-from .multi_agent.shared_memory import namespace_read_gate
+from .multi_agent.artifacts import ArtifactStore
+from .multi_agent.shared_memory import SharedMemoryHub, namespace_read_gate
 from .observability.diagnostics import Diagnostics
 from .observability.evaluation import SystemEvaluator
 from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
@@ -136,6 +137,9 @@ class Container:
     capability_registry: CapabilityRegistry | None = None
     agent_bus: AgentMessageBus | None = None
     supervisor: SupervisorAgent | None = None
+    # ---- Mission 3: shared memory and artifact store ----
+    artifacts: ArtifactStore | None = None
+    shared_memory: SharedMemoryHub | None = None
     workflow_store: SqliteWorkflowStore | None = None
     workflow_engine: WorkflowEngine | None = None
     plan_store: SqlitePlanStore | None = None
@@ -378,6 +382,7 @@ def build_container(
         max_records_per_agent=settings.memory_max_records_per_agent,
         shared_read_gate=namespace_read_gate(db),
     )
+    shared_memory = SharedMemoryHub(db, memories, events=events)
     # Memory tools need the service, so they are registered here rather than
     # in the default registry; a caller-supplied registry gets them too.
     for tool in (MemoryRememberTool(memories), MemoryRecallTool(memories)):
@@ -521,6 +526,12 @@ def build_container(
     capability_registry = CapabilityRegistry()
     # Default-deny: a sender may reach only the workers the supervisor registers.
     agent_bus = AgentMessageBus(events=events, default_deny=True)
+    artifact_store = ArtifactStore(
+        db,
+        settings.artifact_root,
+        max_bytes=settings.artifact_max_bytes,
+        events=events,
+    )
     supervisor = SupervisorAgent(
         "supervisor",
         capability_registry,
@@ -528,6 +539,7 @@ def build_container(
         events=events,
         mission_store=MissionStore(db),
         metrics=metrics,
+        artifacts=artifact_store,
     )
     planning_limits = PlanningLimits(
         max_steps=20,
@@ -593,6 +605,8 @@ def build_container(
         settings=settings,
         db=db,
         uow=uow,
+        artifacts=artifact_store,
+        shared_memory=shared_memory,
         registry=tool_registry,
         tool_governance=tool_governance,
         extensions=extensions,

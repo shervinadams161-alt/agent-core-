@@ -302,6 +302,19 @@ class MissionStore:
                     or current["updated_at"] >= updated_before
                 ):
                     continue  # changed since selection; leave it for a later pass
+                # A pinned artifact, or one another mission derives from, is a live
+                # reference. Keep the whole mission rather than break it.
+                referenced = conn.execute(
+                    "SELECT 1 FROM coordination_artifacts a WHERE a.mission_id = ? AND ("
+                    " EXISTS (SELECT 1 FROM artifact_pins p WHERE p.artifact_id = a.artifact_id)"
+                    " OR EXISTS (SELECT 1 FROM artifact_lineage l"
+                    "   JOIN coordination_artifacts c ON c.artifact_id = l.child_id"
+                    "   WHERE l.parent_id = a.artifact_id AND c.mission_id <> a.mission_id)"
+                    ") LIMIT 1",
+                    (mission_id,),
+                ).fetchone()
+                if referenced is not None:
+                    continue
                 digests.update(
                     r["sha256"]
                     for r in conn.execute(
@@ -373,6 +386,7 @@ def result_to_dict(result: DelegationResult) -> dict[str, Any]:
         "attempted_agents": list(result.attempted_agents),
         "duration_seconds": result.duration_seconds,
         "report": result.report.to_dict() if result.report is not None else None,
+        "artifact_ids": list(result.artifact_ids),
     }
 
 
@@ -395,6 +409,7 @@ def result_from_dict(data: dict[str, Any]) -> DelegationResult:
         report=(
             SpecialistReport.from_dict(data["report"]) if data.get("report") is not None else None
         ),
+        artifact_ids=tuple(str(a) for a in data.get("artifact_ids", ())),
     )
 
 

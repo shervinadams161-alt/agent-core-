@@ -8,6 +8,7 @@ import tempfile
 import pytest
 
 from agent_core.errors import NotFoundError, ValidationError
+from agent_core.memory.permissions import MemoryActor
 from agent_core.multi_agent.artifacts import ArtifactStore
 from agent_core.multi_agent.durable import MissionStatus, MissionStore
 from agent_core.persistence.database import SqliteDatabase
@@ -115,11 +116,11 @@ def test_artifacts_of_pruned_mission_are_removed_but_shared_blob_is_kept(db, sto
 
     assert report.artifacts_deleted == 2
     assert report.blobs_deleted == 1  # "unique" is unreferenced; "same" is still held by "keep"
-    assert artifacts.read(kept.artifact_id) == b"same"
+    assert artifacts.read(kept.artifact_id, actor=MemoryActor.operator()) == b"same"
     with pytest.raises(NotFoundError):
-        artifacts.metadata(gone.artifact_id)
+        artifacts.metadata(gone.artifact_id, actor=MemoryActor.operator())
     with pytest.raises(NotFoundError):
-        artifacts.metadata(only_old.artifact_id)
+        artifacts.metadata(only_old.artifact_id, actor=MemoryActor.operator())
 
 
 def test_prune_is_idempotent(store, clock):

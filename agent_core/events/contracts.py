@@ -58,6 +58,21 @@ class EventType:
     MEMORY_EXPIRED = "memory.expired"
     MEMORY_EVICTED = "memory.evicted"
     MEMORY_ACCESS_DENIED = "memory.access_denied"
+    SHARED_MEMORY_NAMESPACE_CREATED = "shared_memory.namespace_created"
+    SHARED_MEMORY_PUBLISHED = "shared_memory.published"
+    SHARED_MEMORY_CONFLICT_RESOLVED = "shared_memory.conflict_resolved"
+    SHARED_MEMORY_DELETED = "shared_memory.deleted"
+    SHARED_MEMORY_EXPIRED = "shared_memory.expired"
+    SHARED_MEMORY_MEMBER_CHANGED = "shared_memory.member_changed"
+    SHARED_MEMORY_ACCESS_DENIED = "shared_memory.access_denied"
+    ARTIFACT_REGISTERED = "artifact.registered"
+    ARTIFACT_GRANTED = "artifact.granted"
+    ARTIFACT_REVOKED = "artifact.revoked"
+    ARTIFACT_PINNED = "artifact.pinned"
+    ARTIFACT_UNPINNED = "artifact.unpinned"
+    ARTIFACT_DELETED = "artifact.deleted"
+    ARTIFACT_PURGED = "artifact.purged"
+    ARTIFACT_ACCESS_DENIED = "artifact.access_denied"
     # ---- Phase 3: tool governance and extensions ----
     TOOL_ENABLED = "tool.enabled"
     TOOL_DISABLED = "tool.disabled"
@@ -167,6 +182,23 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.MEMORY_EXPIRED,
         EventType.MEMORY_EVICTED,
         EventType.MEMORY_ACCESS_DENIED,
+        EventType.SHARED_MEMORY_NAMESPACE_CREATED,
+        EventType.SHARED_MEMORY_PUBLISHED,
+        EventType.SHARED_MEMORY_CONFLICT_RESOLVED,
+        EventType.SHARED_MEMORY_DELETED,
+        EventType.SHARED_MEMORY_EXPIRED,
+        EventType.SHARED_MEMORY_MEMBER_CHANGED,
+        EventType.SHARED_MEMORY_ACCESS_DENIED,
+    ),
+    "artifacts": (
+        EventType.ARTIFACT_REGISTERED,
+        EventType.ARTIFACT_GRANTED,
+        EventType.ARTIFACT_REVOKED,
+        EventType.ARTIFACT_PINNED,
+        EventType.ARTIFACT_UNPINNED,
+        EventType.ARTIFACT_DELETED,
+        EventType.ARTIFACT_PURGED,
+        EventType.ARTIFACT_ACCESS_DENIED,
     ),
     "sessions": (
         EventType.SESSION_CREATED,

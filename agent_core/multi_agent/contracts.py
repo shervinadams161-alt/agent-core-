@@ -458,6 +458,9 @@ class DelegationResult:
     duration_seconds: float = 0.0
     #: Structured conclusion when the worker returned one (``None`` for plain text).
     report: SpecialistReport | None = None
+    #: Ids of artifacts registered for this step's output. References only; content
+    #: stays in the artifact store and is shared with dependents by grant, not copy.
+    artifact_ids: tuple[str, ...] = ()
 
 
 def replace_result(result: DelegationResult, **changes: Any) -> DelegationResult:
