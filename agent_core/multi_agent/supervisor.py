@@ -1,46 +1,88 @@
-"""Supervisor Agent for role-based delegation, verification, and failure recovery."""
+"""Supervisor agent: dependency-aware, capacity-bounded, deadline-enforced delegation.
+
+Responsibilities, in order of execution for one ``coordinate`` call:
+
+1. Validate the step graph (unique ids, known dependencies, no cycles, bounded size).
+2. Schedule steps whose dependencies succeeded; skip steps whose dependencies failed.
+3. For each step, select eligible workers (capability, tool grant, role, health),
+   reserve a real capacity slot, and send a DELEGATION message.
+4. Honour worker acceptance or rejection.  Execute under the step and run deadlines.
+5. Verify output with the step's :class:`OutputContract` and the legacy verifier.
+6. Fail over only when it is safe:
+
+   * before the worker started (``PreExecutionError``, refused/rejected, policy denial);
+   * after a verification failure, and only for steps marked ``idempotent``.
+
+   Once a worker has started a non-idempotent step, an error or timeout is terminal:
+   the outcome is reported with ``side_effects_possible=True`` and never repeated.
+
+The supervisor records every transition on :class:`DelegationRecord` objects and
+emits id-only events to the EventBus.  Payloads and outputs are never logged.
+"""
 
 from __future__ import annotations
 
 import concurrent.futures
+import threading
+import time
+import uuid
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..errors import DelegationError
+from ..errors import DelegationError, ValidationError
 from ..events.bus import EventBus
+from ..events.contracts import Event, EventType
 from .bus import AgentMessageBus
 from .contracts import (
+    DEFAULT_OUTPUT_CONTRACT,
     AgentMessage,
     AgentProfile,
+    DelegatedStep,
     DelegationPolicy,
+    DelegationRecord,
     DelegationResult,
+    DelegationState,
     MessageType,
+    PreExecutionError,
+    TerminalDelegationError,
+    is_terminal_state,
 )
 from .registry import CapabilityRegistry
 
 WorkerExecutor = Callable[[AgentProfile, str, Mapping[str, Any]], str]
 ResultVerifier = Callable[[str, str], bool]
 
+__all__ = [
+    "CoordinationLimits",
+    "CoordinationReport",
+    "DelegatedStep",
+    "PreExecutionError",
+    "SupervisorAgent",
+    "TeamPlan",
+    "TerminalDelegationError",
+]
 
-class TerminalDelegationError(DelegationError):
-    """The selected worker reached a terminal outcome; do not fail over.
-
-    Once a worker has started a task (and potentially caused external effects)
-    the supervisor must not repeat it on another agent.  The executor keeps
-    the captured outcome and the DAG scheduler surfaces that failure.
-    """
+_PROBE_RECIPIENT = "__delegation_probe__"
 
 
 @dataclass(frozen=True, slots=True)
-class DelegatedStep:
-    step_id: str
-    required_capability: str
-    payload: Mapping[str, Any] = field(default_factory=dict)
-    #: Optional tool grant a worker must hold in addition to the capability.
-    #: The capability registry models both as capabilities, so filtering here
-    #: prevents a supervisor from choosing an agent that will fail preflight.
-    required_tool: str | None = None
+class CoordinationLimits:
+    """Operational bounds for one coordination run."""
+
+    max_steps: int = 16
+    max_attempts_per_step: int = 3
+    default_deadline_seconds: float = 300.0
+    max_deadline_seconds: float = 3600.0
+
+    def __post_init__(self) -> None:
+        if self.max_steps < 1:
+            raise ValidationError("max_steps must be >= 1")
+        if self.max_attempts_per_step < 1:
+            raise ValidationError("max_attempts_per_step must be >= 1")
+        if not 0 < self.default_deadline_seconds <= self.max_deadline_seconds:
+            raise ValidationError("deadlines must satisfy 0 < default <= max")
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,14 +91,85 @@ class CoordinationReport:
     succeeded: bool
     results: Mapping[str, DelegationResult]
     failed_steps: tuple[str, ...]
+    coordination_id: str = ""
+    cancelled_steps: tuple[str, ...] = ()
+    expired_steps: tuple[str, ...] = ()
+    #: Steps where a worker may have produced an external effect that was not confirmed.
+    side_effect_steps: tuple[str, ...] = ()
+    duration_seconds: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class TeamPlan:
+    """Deterministic analysis of how much parallelism a step graph can use."""
+
+    waves: tuple[tuple[str, ...], ...]
+    width: int
+    critical_path_length: int
+    eligible_agents: int
+    recommended_workers: int
+    parallelize: bool
+    notes: tuple[str, ...] = field(default_factory=tuple)
 
 
 def _default_verifier(step_id: str, output: str) -> bool:
-    return bool(output and output.strip())
+    return isinstance(output, str) and bool(output.strip())
+
+
+def _waves(steps: Sequence[DelegatedStep]) -> tuple[tuple[str, ...], ...]:
+    remaining: dict[str, set[str]] = {s.step_id: set(s.depends_on) for s in steps}
+    done: set[str] = set()
+    layers: list[tuple[str, ...]] = []
+    while remaining:
+        layer = tuple(sid for sid in remaining if remaining[sid] <= done)
+        if not layer:
+            raise ValidationError("dependency cycle detected among delegated steps")
+        layers.append(layer)
+        done.update(layer)
+        for sid in layer:
+            del remaining[sid]
+    return tuple(layers)
+
+
+@dataclass(slots=True)
+class _Attempt:
+    """Outcome of one reserved attempt: either final, or a reason to try another worker."""
+
+    final: DelegationResult | None = None
+    code: str | None = None
+    error: str | None = None
+
+
+class _StepState:
+    """Coordinator-visible state of one step, shared with its worker thread."""
+
+    __slots__ = ("abandoned", "agent_id", "attempted", "attempts", "started")
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.abandoned = threading.Event()
+        self.agent_id: str | None = None
+        self.attempted: list[str] = []
+        self.attempts = 0
+
+
+@dataclass(slots=True)
+class _RunContext:
+    coordination_id: str
+    trace_id: str | None
+    depth: int
+    deadline: float
+    cancel_event: threading.Event | None
+
+    def cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
 
 
 class SupervisorAgent:
-    """Coordinates specialized agents with isolation, verification, and re-delegation."""
+    """Coordinates specialized agents with capacity, verification, and safe recovery."""
 
     def __init__(
         self,
@@ -68,109 +181,738 @@ class SupervisorAgent:
         verifier: ResultVerifier | None = None,
         max_workers: int = 4,
         events: EventBus | None = None,
+        limits: CoordinationLimits | None = None,
+        history_limit: int = 100,
     ) -> None:
+        if not supervisor_id.strip():
+            raise ValidationError("supervisor_id must be non-empty")
         self.supervisor_id = supervisor_id
         self.registry = registry
         self.bus = bus
         self.policy = policy or DelegationPolicy()
         self.verifier = verifier or _default_verifier
+        self.limits = limits or CoordinationLimits()
         self._max_workers = max(1, max_workers)
         self._events = events
+        self._recent: deque[CoordinationReport] = deque(maxlen=max(1, history_limit))
+        self._recent_lock = threading.Lock()
 
+    # ------------------------------------------------------------ validation
+    def _validate_graph(self, steps: Sequence[DelegatedStep]) -> None:
+        if not steps:
+            raise ValidationError("at least one step is required")
+        if len(steps) > self.limits.max_steps:
+            raise ValidationError(f"{len(steps)} steps exceed max_steps={self.limits.max_steps}")
+        ids = [s.step_id for s in steps]
+        if any(not sid or not sid.strip() for sid in ids):
+            raise ValidationError("step_id must be non-empty")
+        if len(set(ids)) != len(ids):
+            raise ValidationError("step_id values must be unique")
+        known = set(ids)
+        for s in steps:
+            if s.step_id in s.depends_on:
+                raise ValidationError(f"step {s.step_id!r} cannot depend on itself")
+            unknown = [d for d in s.depends_on if d not in known]
+            if unknown:
+                raise ValidationError(f"step {s.step_id!r} depends on unknown steps {unknown}")
+            if s.deadline_seconds is not None and not 0 < s.deadline_seconds <= (
+                self.limits.max_deadline_seconds
+            ):
+                raise ValidationError(f"step {s.step_id!r} deadline_seconds out of range")
+        _waves(steps)  # raises on cycles
+
+    def plan_team(self, steps: Sequence[DelegatedStep]) -> TeamPlan:
+        """Analyse parallelism without executing anything.
+
+        Parallelism is recommended only when the graph has width > 1 *and* more than one
+        eligible agent exists.  A single chain of steps stays sequential.
+        """
+        self._validate_graph(steps)
+        waves = _waves(steps)
+        width = max(len(w) for w in waves)
+        eligible: set[str] = set()
+        for s in steps:
+            for cand in self.registry.select(
+                capability=s.required_capability, tool=s.required_tool
+            ):
+                eligible.add(cand.profile.agent_id)
+        recommended = min(width, self._max_workers, max(1, len(eligible)))
+        notes: list[str] = []
+        if width == 1:
+            notes.append("no independent steps; running sequentially")
+        if len(eligible) <= 1:
+            notes.append("single eligible agent; parallel waves will queue on capacity")
+        return TeamPlan(
+            waves=waves,
+            width=width,
+            critical_path_length=len(waves),
+            eligible_agents=len(eligible),
+            recommended_workers=recommended,
+            parallelize=recommended > 1,
+            notes=tuple(notes),
+        )
+
+    # ------------------------------------------------------------ coordination
     def coordinate(
         self,
         steps: Sequence[DelegatedStep],
         executor: WorkerExecutor,
         *,
         depth: int = 1,
+        deadline_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+        trace_id: str | None = None,
+        coordination_id: str | None = None,
     ) -> CoordinationReport:
-        """Delegate independent steps in parallel with automatic failover to backup agents."""
-        results: dict[str, DelegationResult] = {}
-        failed_steps: list[str] = []
-
-        def _run_step(step: DelegatedStep) -> DelegationResult:
-            candidates = self.registry.discover(required_capability=step.required_capability)
-            if step.required_tool:
-                candidates = [
-                    candidate
-                    for candidate in candidates
-                    if step.required_tool in candidate.capabilities
-                ]
-            if not candidates:
-                return DelegationResult(
-                    step_id=step.step_id,
-                    agent_id="none",
-                    succeeded=False,
-                    error=f"No healthy agent found for capability {step.required_capability!r}",
-                    attempts=0,
-                )
-            last_error = "delegation failed"
-            attempts = 0
-            attempted_agent_id = candidates[0].agent_id
-            for attempt_idx, candidate in enumerate(candidates, start=1):
-                attempts = attempt_idx
-                attempted_agent_id = candidate.agent_id
-                try:
-                    self.policy.validate_delegation(candidate, depth=depth)
-                    req_msg = AgentMessage(
-                        sender_id=self.supervisor_id,
-                        recipient_id=candidate.agent_id,
-                        message_type=MessageType.DELEGATION,
-                        payload={
-                            "step_id": step.step_id,
-                            "capability": step.required_capability,
-                            **dict(step.payload),
-                        },
-                    )
-                    self.bus.send(req_msg)
-                    output = executor(candidate, step.step_id, step.payload)
-                    verified = self.verifier(step.step_id, output)
-                    if self.policy.require_result_verification and not verified:
-                        raise DelegationError(f"Verification failed for step {step.step_id!r}")
-                    res_msg = AgentMessage(
-                        sender_id=candidate.agent_id,
-                        recipient_id=self.supervisor_id,
-                        message_type=MessageType.TASK_RESULT,
-                        payload={"step_id": step.step_id, "verified": verified},
-                    )
-                    self.bus.send(res_msg)
-                    self.registry.record_success(candidate.agent_id)
-                    return DelegationResult(
-                        step_id=step.step_id,
-                        agent_id=candidate.agent_id,
-                        succeeded=True,
-                        output=output,
-                        verified=verified,
-                        attempts=attempt_idx,
-                    )
-                except Exception as exc:
-                    last_error = str(exc) or type(exc).__name__
-                    self.registry.record_failure(candidate.agent_id)
-                    if isinstance(exc, TerminalDelegationError):
-                        break
-            return DelegationResult(
-                step_id=step.step_id,
-                agent_id=attempted_agent_id,
-                succeeded=False,
-                error=last_error,
-                attempts=attempts,
+        """Run a validated step graph with bounded parallelism, deadlines, and safe recovery."""
+        step_list = list(steps)
+        self._validate_graph(step_list)
+        budget = (
+            self.limits.default_deadline_seconds if deadline_seconds is None else deadline_seconds
+        )
+        if not 0 < budget <= self.limits.max_deadline_seconds:
+            raise ValidationError(
+                f"deadline_seconds must be in (0, {self.limits.max_deadline_seconds}]"
             )
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self._max_workers) as pool:
-            futs = {pool.submit(_run_step, s): s for s in steps}
-            for fut, step in futs.items():
-                res = fut.result()
-                results[step.step_id] = res
-                if not res.succeeded:
-                    failed_steps.append(step.step_id)
-
-        return CoordinationReport(
-            supervisor_id=self.supervisor_id,
-            succeeded=len(failed_steps) == 0,
-            results=results,
-            failed_steps=tuple(failed_steps),
+        coord_id = coordination_id or f"coord_{uuid.uuid4().hex[:12]}"
+        ctx = _RunContext(
+            coordination_id=coord_id,
+            trace_id=trace_id,
+            depth=depth,
+            deadline=time.monotonic() + budget,
+            cancel_event=cancel_event,
+        )
+        started_at = time.monotonic()
+        team = self.plan_team(step_list)
+        self._emit(
+            EventType.COORDINATION_STARTED,
+            coord_id,
+            ctx.trace_id,
+            {
+                "supervisor_id": self.supervisor_id,
+                "step_count": len(step_list),
+                "depth": depth,
+                "deadline_seconds": budget,
+                "waves": len(team.waves),
+                "width": team.width,
+                "recommended_workers": team.recommended_workers,
+            },
         )
 
+        states: dict[str, _StepState] = {s.step_id: _StepState() for s in step_list}
+        results: dict[str, DelegationResult] = {}
+        pending: list[DelegatedStep] = list(step_list)
+        ready: deque[DelegatedStep] = deque()
+        running: dict[concurrent.futures.Future[DelegationResult], tuple[DelegatedStep, float]] = {}
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(self._max_workers, len(step_list)),
+            thread_name_prefix=f"supervisor-{coord_id}",
+        )
+        try:
+            while True:
+                self._promote(pending, ready, results, ctx)
+                if ctx.cancelled() or ctx.remaining() <= 0:
+                    break
+                while ready and len(running) < self._max_workers:
+                    step = ready.popleft()
+                    step_limit = step.deadline_seconds or self.limits.max_deadline_seconds
+                    step_deadline = time.monotonic() + min(step_limit, max(0.0, ctx.remaining()))
+                    fut = pool.submit(self._run_step, ctx, step, states[step.step_id], executor)
+                    running[fut] = (step, step_deadline)
+                if not running:
+                    break
+                next_wake = min(min(d for _, d in running.values()), ctx.deadline)
+                timeout = max(0.0, next_wake - time.monotonic())
+                if cancel_event is not None:
+                    timeout = min(timeout, 0.05)
+                done, _ = concurrent.futures.wait(
+                    list(running), timeout=timeout, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for fut in done:
+                    step, _ = running.pop(fut)
+                    results[step.step_id] = self._collect(fut, step, states[step.step_id], ctx)
+                now = time.monotonic()
+                for fut, (step, step_deadline) in list(running.items()):
+                    if now >= step_deadline:
+                        running.pop(fut)
+                        fut.cancel()
+                        results[step.step_id] = self._timed_out(step, states[step.step_id], ctx)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        # Finalise everything that did not complete within the run's limits.
+        for fut, (step, _) in list(running.items()):
+            fut.cancel()
+            results[step.step_id] = self._unfinished(step, states[step.step_id], ctx)
+        for step in pending + list(ready):
+            results[step.step_id] = self._unfinished(step, states[step.step_id], ctx)
+
+        ordered = {s.step_id: results[s.step_id] for s in step_list}
+        failed = tuple(sid for sid, r in ordered.items() if not r.succeeded)
+        report = CoordinationReport(
+            supervisor_id=self.supervisor_id,
+            succeeded=not failed,
+            results=ordered,
+            failed_steps=failed,
+            coordination_id=coord_id,
+            cancelled_steps=tuple(
+                sid for sid, r in ordered.items() if r.state == DelegationState.CANCELLED
+            ),
+            expired_steps=tuple(
+                sid for sid, r in ordered.items() if r.state == DelegationState.EXPIRED
+            ),
+            side_effect_steps=tuple(sid for sid, r in ordered.items() if r.side_effects_possible),
+            duration_seconds=round(time.monotonic() - started_at, 6),
+        )
+        self._emit(
+            EventType.COORDINATION_COMPLETED,
+            coord_id,
+            trace_id,
+            {
+                "supervisor_id": self.supervisor_id,
+                "succeeded": report.succeeded,
+                "step_count": len(step_list),
+                "failed_count": len(failed),
+                "cancelled_count": len(report.cancelled_steps),
+                "expired_count": len(report.expired_steps),
+                "side_effect_count": len(report.side_effect_steps),
+                "duration_seconds": report.duration_seconds,
+            },
+        )
+        with self._recent_lock:
+            self._recent.append(report)
+        return report
+
+    def recent_reports(self) -> tuple[CoordinationReport, ...]:
+        """Bounded, in-process history of finished coordination runs (ids and outcomes)."""
+        with self._recent_lock:
+            return tuple(self._recent)
+
+    def _promote(
+        self,
+        pending: list[DelegatedStep],
+        ready: deque[DelegatedStep],
+        results: dict[str, DelegationResult],
+        ctx: _RunContext,
+    ) -> None:
+        changed = True
+        while changed:
+            changed = False
+            for step in list(pending):
+                if any(dep not in results for dep in step.depends_on):
+                    continue
+                pending.remove(step)
+                changed = True
+                failed_deps = [d for d in step.depends_on if not results[d].succeeded]
+                if failed_deps:
+                    results[step.step_id] = DelegationResult(
+                        step_id=step.step_id,
+                        agent_id="none",
+                        succeeded=False,
+                        error=f"dependencies failed: {failed_deps}",
+                        error_code="dependency_failed",
+                        state=DelegationState.FAILED,
+                        attempts=0,
+                        coordination_id=ctx.coordination_id,
+                    )
+                else:
+                    ready.append(step)
+
+    def _collect(
+        self,
+        fut: concurrent.futures.Future[DelegationResult],
+        step: DelegatedStep,
+        st: _StepState,
+        ctx: _RunContext,
+    ) -> DelegationResult:
+        try:
+            return fut.result()
+        except Exception as exc:  # defensive: _run_step converts its own failures
+            return self._result(
+                step,
+                st,
+                ctx,
+                state=DelegationState.FAILED,
+                code="internal_error",
+                error=str(exc) or type(exc).__name__,
+                side_effects=st.started.is_set(),
+            )
+
+    def _timed_out(self, step: DelegatedStep, st: _StepState, ctx: _RunContext) -> DelegationResult:
+        st.abandoned.set()
+        started = st.started.is_set()
+        return self._result(
+            step,
+            st,
+            ctx,
+            state=DelegationState.EXPIRED,
+            code="worker_timeout" if started else "step_deadline_exceeded",
+            error="step deadline exceeded",
+            side_effects=started,
+        )
+
+    def _unfinished(
+        self, step: DelegatedStep, st: _StepState, ctx: _RunContext
+    ) -> DelegationResult:
+        st.abandoned.set()
+        started = st.started.is_set()
+        if ctx.cancelled():
+            return self._result(
+                step,
+                st,
+                ctx,
+                state=DelegationState.CANCELLED,
+                code="cancelled_after_start" if started else "cancelled",
+                error="coordination cancelled",
+                side_effects=started,
+            )
+        return self._result(
+            step,
+            st,
+            ctx,
+            state=DelegationState.EXPIRED,
+            code="worker_timeout" if started else "deadline_exceeded",
+            error="coordination deadline exceeded",
+            side_effects=started,
+        )
+
+    def _result(
+        self,
+        step: DelegatedStep,
+        st: _StepState,
+        ctx: _RunContext,
+        *,
+        state: DelegationState,
+        code: str | None,
+        error: str | None,
+        side_effects: bool,
+        output: str = "",
+        verified: bool = False,
+        duration: float = 0.0,
+    ) -> DelegationResult:
+        succeeded = state == DelegationState.SUCCEEDED
+        return DelegationResult(
+            step_id=step.step_id,
+            agent_id=st.agent_id or "none",
+            succeeded=succeeded,
+            output=output,
+            verified=verified,
+            error=None if succeeded else error,
+            attempts=st.attempts,
+            state=state,
+            error_code=None if succeeded else code,
+            side_effects_possible=side_effects,
+            coordination_id=ctx.coordination_id,
+            attempted_agents=tuple(st.attempted),
+            duration_seconds=round(duration, 6),
+        )
+
+    # ------------------------------------------------------------ step execution
+    def _run_step(
+        self,
+        ctx: _RunContext,
+        step: DelegatedStep,
+        st: _StepState,
+        executor: WorkerExecutor,
+    ) -> DelegationResult:
+        try:
+            return self._run_step_inner(ctx, step, st, executor)
+        except Exception as exc:  # never let a worker-thread bug escape silently
+            return self._result(
+                step,
+                st,
+                ctx,
+                state=DelegationState.FAILED,
+                code="internal_error",
+                error=str(exc) or type(exc).__name__,
+                side_effects=st.started.is_set(),
+            )
+
+    def _run_step_inner(
+        self,
+        ctx: _RunContext,
+        step: DelegatedStep,
+        st: _StepState,
+        executor: WorkerExecutor,
+    ) -> DelegationResult:
+        if not step.required_capability.strip():
+            return self._result(
+                step,
+                st,
+                ctx,
+                state=DelegationState.FAILED,
+                code="invalid_step",
+                error="required_capability is empty",
+                side_effects=False,
+            )
+        try:
+            AgentMessage(
+                sender_id=self.supervisor_id,
+                recipient_id=_PROBE_RECIPIENT,
+                message_type=MessageType.DELEGATION,
+                payload=self._delegation_payload(step, ctx),
+            )
+        except (DelegationError, ValidationError) as exc:
+            return self._result(
+                step,
+                st,
+                ctx,
+                state=DelegationState.FAILED,
+                code="invalid_payload",
+                error=str(exc),
+                side_effects=False,
+            )
+
+        excluded: set[str] = set()
+        last_code = "no_candidate"
+        last_error = f"No healthy agent found for capability {step.required_capability!r}"
+        while st.attempts < self.limits.max_attempts_per_step:
+            if ctx.cancelled():
+                return self._result(
+                    step,
+                    st,
+                    ctx,
+                    state=DelegationState.CANCELLED,
+                    code="cancelled",
+                    error="coordination cancelled",
+                    side_effects=False,
+                )
+            if ctx.remaining() <= 0 or st.abandoned.is_set():
+                return self._result(
+                    step,
+                    st,
+                    ctx,
+                    state=DelegationState.EXPIRED,
+                    code="deadline_exceeded",
+                    error="coordination deadline exceeded",
+                    side_effects=False,
+                )
+            candidates = self.registry.select(
+                capability=step.required_capability,
+                tool=step.required_tool,
+                role=step.required_role,
+                exclude=sorted(excluded),
+            )
+            if not candidates:
+                return self._result(
+                    step,
+                    st,
+                    ctx,
+                    state=DelegationState.FAILED,
+                    code=last_code,
+                    error=last_error,
+                    side_effects=st.started.is_set(),
+                )
+            agent_id = self.registry.reserve_any(
+                [c.profile.agent_id for c in candidates], timeout=max(0.0, ctx.remaining())
+            )
+            if agent_id is None:
+                if ctx.remaining() <= 0:
+                    return self._result(
+                        step,
+                        st,
+                        ctx,
+                        state=DelegationState.EXPIRED,
+                        code="deadline_exceeded",
+                        error="timed out waiting for worker capacity",
+                        side_effects=False,
+                    )
+                return self._result(
+                    step,
+                    st,
+                    ctx,
+                    state=DelegationState.FAILED,
+                    code="capacity_exhausted",
+                    error="no worker capacity became available",
+                    side_effects=False,
+                )
+            st.attempts += 1
+            st.agent_id = agent_id
+            st.attempted.append(agent_id)
+            outcome = self._attempt(ctx, step, st, agent_id, excluded, executor)
+            if outcome.final is not None:
+                return outcome.final
+            last_code = outcome.code or last_code
+            last_error = outcome.error or last_error
+        return self._result(
+            step,
+            st,
+            ctx,
+            state=DelegationState.FAILED,
+            code="attempts_exhausted",
+            error=f"{last_code}: {last_error}",
+            side_effects=st.started.is_set(),
+        )
+
+    def _attempt(
+        self,
+        ctx: _RunContext,
+        step: DelegatedStep,
+        st: _StepState,
+        agent_id: str,
+        excluded: set[str],
+        executor: WorkerExecutor,
+    ) -> _Attempt:
+        """One reserved attempt.  The capacity slot is always released in ``finally``."""
+        try:
+            candidate = self.registry.get(agent_id)
+            record = DelegationRecord(
+                delegation_id=f"dlg_{uuid.uuid4().hex[:12]}",
+                coordination_id=ctx.coordination_id,
+                step_id=step.step_id,
+                agent_id=agent_id,
+                attempt=st.attempts,
+            )
+            self._transition(record, DelegationState.READY, ctx)
+            self._transition(record, DelegationState.ASSIGNED, ctx)
+
+            # ---- Phase A: pre-execution.  Failure here is always safe to fail over.
+            try:
+                self.policy.validate_delegation(candidate, depth=ctx.depth)
+                reply = self.bus.send(self._delegation_message(step, ctx, record, candidate))
+            except DelegationError as exc:
+                return self._failover(record, ctx, excluded, agent_id, "policy_denied", str(exc))
+            if reply is not None and reply.message_type == MessageType.REJECTION:
+                reason = str(reply.payload.get("reason") or "rejected by worker")[:200]
+                self._transition(record, DelegationState.REJECTED, ctx, code="rejected")
+                excluded.add(agent_id)
+                return _Attempt(code="rejected", error=reason)
+            self._transition(record, DelegationState.ACCEPTED, ctx)
+            if ctx.cancelled() or st.abandoned.is_set():
+                self._transition(record, DelegationState.CANCELLED, ctx, code="cancelled")
+                return _Attempt(
+                    final=self._result(
+                        step,
+                        st,
+                        ctx,
+                        state=DelegationState.CANCELLED,
+                        code="cancelled",
+                        error="coordination cancelled before execution",
+                        side_effects=False,
+                    )
+                )
+
+            # ---- Phase B: execution.  From here on, external effects are possible.
+            self._transition(record, DelegationState.RUNNING, ctx)
+            record.side_effects_possible = True
+            st.started.set()
+            t0 = time.monotonic()
+            try:
+                output = executor(candidate, step.step_id, step.payload)
+            except PreExecutionError as exc:
+                record.side_effects_possible = False
+                if not st.abandoned.is_set():
+                    self.registry.record_failure(agent_id)
+                self._transition(record, DelegationState.FAILED, ctx, code="worker_unavailable")
+                excluded.add(agent_id)
+                st.started.clear()
+                return _Attempt(code="worker_unavailable", error=str(exc))
+            except TerminalDelegationError as exc:
+                return self._terminal(record, step, st, ctx, agent_id, "worker_terminal", str(exc))
+            except Exception as exc:
+                # Unclassified: the worker may have acted.  Never fail over.
+                return self._terminal(
+                    record,
+                    step,
+                    st,
+                    ctx,
+                    agent_id,
+                    "worker_error",
+                    str(exc) or type(exc).__name__,
+                )
+            latency = time.monotonic() - t0
+
+            # ---- Phase C: verification.
+            verified, reason = self._verify(step, output)
+            if not verified:
+                self._emit(
+                    EventType.DELEGATION_VERIFICATION_FAILED,
+                    record.delegation_id,
+                    ctx.trace_id,
+                    {
+                        "coordination_id": ctx.coordination_id,
+                        "step_id": step.step_id,
+                        "agent_id": agent_id,
+                        "reason_code": "verification_failed",
+                    },
+                )
+                self._transition(record, DelegationState.FAILED, ctx, code="verification_failed")
+                if step.idempotent and st.attempts < self.limits.max_attempts_per_step:
+                    excluded.add(agent_id)
+                    self._reassigned(ctx, step, agent_id, "verification_failed")
+                    return _Attempt(code="verification_failed", error=reason)
+                return _Attempt(
+                    final=self._result(
+                        step,
+                        st,
+                        ctx,
+                        state=DelegationState.FAILED,
+                        code="verification_failed",
+                        error=reason,
+                        side_effects=True,
+                        output="",
+                        verified=False,
+                    )
+                )
+
+            self._transition(record, DelegationState.SUCCEEDED, ctx)
+            if not st.abandoned.is_set():
+                self.registry.record_success(agent_id, latency_seconds=latency)
+            return _Attempt(
+                final=self._result(
+                    step,
+                    st,
+                    ctx,
+                    state=DelegationState.SUCCEEDED,
+                    code=None,
+                    error=None,
+                    side_effects=True,
+                    output=output,
+                    verified=True,
+                    duration=latency,
+                )
+            )
+        finally:
+            self.registry.release(agent_id)
+
+    def _verify(self, step: DelegatedStep, output: object) -> tuple[bool, str]:
+        if not self.policy.require_result_verification:
+            return True, ""
+        try:
+            legacy_ok = bool(self.verifier(step.step_id, output))  # type: ignore[arg-type]
+        except Exception as exc:
+            return False, f"verifier raised: {exc}"
+        if not legacy_ok:
+            return False, "verifier rejected output"
+        contract = step.output_contract or DEFAULT_OUTPUT_CONTRACT
+        reason = contract.check(output)
+        if reason is not None:
+            return False, reason
+        return True, ""
+
+    def _failover(
+        self,
+        record: DelegationRecord,
+        ctx: _RunContext,
+        excluded: set[str],
+        agent_id: str,
+        code: str,
+        error: str,
+    ) -> _Attempt:
+        self._transition(record, DelegationState.FAILED, ctx, code=code)
+        excluded.add(agent_id)
+        return _Attempt(code=code, error=error)
+
+    def _terminal(
+        self,
+        record: DelegationRecord,
+        step: DelegatedStep,
+        st: _StepState,
+        ctx: _RunContext,
+        agent_id: str,
+        code: str,
+        error: str,
+    ) -> _Attempt:
+        record.side_effects_possible = True
+        if not st.abandoned.is_set():
+            self.registry.record_failure(agent_id)
+        self._transition(record, DelegationState.FAILED, ctx, code=code)
+        return _Attempt(
+            final=self._result(
+                step,
+                st,
+                ctx,
+                state=DelegationState.FAILED,
+                code=code,
+                error=error,
+                side_effects=True,
+            )
+        )
+
+    def _reassigned(
+        self, ctx: _RunContext, step: DelegatedStep, from_agent: str, reason: str
+    ) -> None:
+        self._emit(
+            EventType.DELEGATION_REASSIGNED,
+            ctx.coordination_id,
+            ctx.trace_id,
+            {"step_id": step.step_id, "from_agent_id": from_agent, "reason_code": reason},
+        )
+
+    # ------------------------------------------------------------ messaging / events
+    def _delegation_payload(self, step: DelegatedStep, ctx: _RunContext) -> dict[str, Any]:
+        # Framework keys come last so a step payload cannot spoof routing identity.
+        return {
+            **dict(step.payload),
+            "step_id": step.step_id,
+            "capability": step.required_capability,
+            "coordination_id": ctx.coordination_id,
+        }
+
+    def _delegation_message(
+        self,
+        step: DelegatedStep,
+        ctx: _RunContext,
+        record: DelegationRecord,
+        candidate: AgentProfile,
+    ) -> AgentMessage:
+        payload = self._delegation_payload(step, ctx)
+        payload["delegation_id"] = record.delegation_id
+        return AgentMessage(
+            sender_id=self.supervisor_id,
+            recipient_id=candidate.agent_id,
+            message_type=MessageType.DELEGATION,
+            payload=payload,
+            correlation_id=record.delegation_id,
+            trace_id=ctx.trace_id,
+        )
+
+    def _transition(
+        self,
+        record: DelegationRecord,
+        state: DelegationState,
+        ctx: _RunContext,
+        *,
+        code: str | None = None,
+    ) -> None:
+        record.transition(state)
+        if code is not None:
+            record.error_code = code
+        self._emit(
+            EventType.DELEGATION_STATE_CHANGED,
+            record.delegation_id,
+            ctx.trace_id,
+            {
+                "coordination_id": record.coordination_id,
+                "step_id": record.step_id,
+                "agent_id": record.agent_id,
+                "attempt": record.attempt,
+                "state": state.value,
+                "error_code": code,
+                "terminal": is_terminal_state(state),
+            },
+        )
+
+    def _emit(
+        self,
+        event_type: str,
+        aggregate_id: str,
+        trace_id: str | None,
+        payload: dict[str, Any],
+    ) -> None:
+        if self._events is None:
+            return
+        self._events.emit(
+            Event(
+                event_type=event_type,
+                aggregate_type="coordination",
+                aggregate_id=aggregate_id,
+                trace_id=trace_id,
+                payload=payload,
+            )
+        )
+
+    # ------------------------------------------------------------ runtime integration
     def coordinate_runtime(
         self,
         steps: Sequence[DelegatedStep],
@@ -180,42 +922,86 @@ class SupervisorAgent:
         task_service: Any,
         runtime: Any,
         depth: int = 1,
+        deadline_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+        trace_id: str | None = None,
+        coordination_id: str | None = None,
     ) -> CoordinationReport:
-        """Delegate steps through canonical AgentService, TaskService, and SequentialRuntime."""
+        """Delegate steps through canonical AgentService, TaskService, and SequentialRuntime.
+
+        Failover boundaries:
+
+        * Before ``runtime.execute`` is called, any failure is a ``PreExecutionError``
+          (no task has run), so another worker may be tried.
+        * Once the task has been handed to the runtime, every outcome other than
+          ``SUCCEEDED`` is terminal for that step.
+        """
         from ..models import TaskStatus
 
         self.registry.sync_from_agent_service(agent_service)
+        coord_id = coordination_id or f"coord_{uuid.uuid4().hex[:12]}"
 
         def _runtime_executor(
             profile: AgentProfile, step_id: str, payload: Mapping[str, Any]
         ) -> str:
             tool_name = str(payload.get("tool") or "").strip()
             if not tool_name:
-                raise DelegationError(f"Delegated step {step_id!r} must declare 'tool' in payload")
-            ag = agent_service.get(profile.agent_id)
+                raise PreExecutionError(
+                    f"Delegated step {step_id!r} must declare 'tool' in payload"
+                )
+            try:
+                ag = agent_service.get(profile.agent_id)
+            except Exception as exc:
+                raise PreExecutionError(f"agent {profile.agent_id!r} unavailable") from exc
             if tool_name not in ag.allowed_tools:
-                raise DelegationError(
+                raise PreExecutionError(
                     f"Agent {profile.agent_id!r} is not authorized to execute tool {tool_name!r}"
                 )
-            session = session_service.create(
-                agent_id=profile.agent_id,
-                title=f"delegated:{step_id}",
-                metadata={"supervisor_id": self.supervisor_id, "step_id": step_id},
-            )
-            arguments = dict(payload.get("arguments") or {})
-            task = task_service.create(
-                agent_id=profile.agent_id,
-                session_id=session.id,
-                title=f"Delegated step {step_id}",
-                input={"steps": [{"id": step_id, "tool": tool_name, "arguments": arguments}]},
-                metadata={"supervisor_id": self.supervisor_id, "delegated_step_id": step_id},
-            )
-            task_service.enqueue(task.id)
-            executed = runtime.execute(task.id).task
+            try:
+                session = session_service.create(
+                    agent_id=profile.agent_id,
+                    title=f"delegated:{step_id}",
+                    metadata={
+                        "supervisor_id": self.supervisor_id,
+                        "step_id": step_id,
+                        "coordination_id": coord_id,
+                    },
+                )
+                arguments = dict(payload.get("arguments") or {})
+                task = task_service.create(
+                    agent_id=profile.agent_id,
+                    session_id=session.id,
+                    title=f"Delegated step {step_id}",
+                    input={"steps": [{"id": step_id, "tool": tool_name, "arguments": arguments}]},
+                    metadata={
+                        "supervisor_id": self.supervisor_id,
+                        "delegated_step_id": step_id,
+                        "coordination_id": coord_id,
+                    },
+                )
+                task_service.enqueue(task.id)
+            except Exception as exc:
+                raise PreExecutionError(f"could not materialise delegated task: {exc}") from exc
+
+            # Point of no return: the task exists and may run.
+            try:
+                executed = runtime.execute(task.id).task
+            except Exception as exc:
+                raise TerminalDelegationError(
+                    f"delegated task {task.id} raised during execution: {exc}"
+                ) from exc
             if executed.status != TaskStatus.SUCCEEDED:
-                raise DelegationError(
-                    f"Delegated task {task.id} failed with status {executed.status.value}"
+                raise TerminalDelegationError(
+                    f"Delegated task {task.id} ended with status {executed.status.value}"
                 )
             return str(executed.result or "succeeded")
 
-        return self.coordinate(steps, _runtime_executor, depth=depth)
+        return self.coordinate(
+            steps,
+            _runtime_executor,
+            depth=depth,
+            deadline_seconds=deadline_seconds,
+            cancel_event=cancel_event,
+            trace_id=trace_id,
+            coordination_id=coord_id,
+        )

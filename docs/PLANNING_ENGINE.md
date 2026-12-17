@@ -334,3 +334,20 @@ ninth audit category (`AUDIT_CATEGORIES`).
   resource constraints serialize conflicting steps even inside a batch;
 * a plan's step list is immutable once persisted; every change is a new
   revision.
+
+## Delegated step semantics (multi-agent)
+
+When a plan step names a capability, `DagPlanExecutor` delegates it through
+`SupervisorAgent.coordinate` as a single-step graph. The plan's remaining deadline
+is passed as the delegation deadline. The following outcomes are distinguished:
+
+* A preflight failure that is retryable (nothing was materialised) fails over to
+  another worker. This is a `PreExecutionError`.
+* A worker that started and then failed is terminal for that step. The step is
+  never re-run on another agent.
+* A delegation that expired while its worker may still be running is recorded with
+  error code `unknown_outcome`, not `delegation_failed`.
+* A step waiting for approval is not counted as a failure.
+
+The delegation semantics are described in
+[`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md#failure-and-recovery-rules).

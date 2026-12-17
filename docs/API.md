@@ -10,7 +10,7 @@ served at `GET /v1/docs`.
 |---|---|
 | `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
-| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
 If no token is configured the server refuses to bind any non-loopback address
 (`ConfigError`). Tokens are compared in constant time and never logged or
@@ -1072,6 +1072,80 @@ still non-terminal, cancels the task first (its pending approvals, proposals
 and not-started steps are cancelled by the canonical task service).  A
 terminal plan → `409`.  → `200 {"plan": {...}}`.
 
+## Multi-agent coordination
+
+### `POST /v1/supervisor/coordinate` — operator only
+
+Body:
+
+```json
+{
+  "steps": [
+    {
+      "step_id": "research",
+      "required_capability": "echo",
+      "payload": {"tool": "echo", "arguments": {"message": "hi"}},
+      "depends_on": [],
+      "idempotent": false,
+      "required_tool": null,
+      "required_role": null,
+      "deadline_seconds": 60,
+      "output_contract": {"json_object_keys": []}
+    }
+  ],
+  "deadline_seconds": 300
+}
+```
+
+* `steps` — 1..`max_steps` (default 16) objects. `step_id` defaults to `step_<n>`
+  and must be unique. `required_capability` is mandatory. `payload` must be an
+  object; it is scanned recursively for credential-like keys and values and must
+  fit in 64 KiB. `depends_on` may reference only other steps in the same request.
+  Cycles and unknown dependencies are rejected with `400` before any worker runs.
+* `deadline_seconds` — run-level limit (0 < x ≤ 3600; default 300). Steps still
+  pending when it expires are reported as `expired`/`cancelled`.
+* Unknown or wrongly-typed fields fail with `400 validation_error`.
+
+Response: `200` when every step succeeded, `409` otherwise. Both carry:
+
+```json
+{
+  "coordination_id": "coord_…",
+  "supervisor_id": "supervisor",
+  "succeeded": false,
+  "failed_steps": ["leak"],
+  "cancelled_steps": [],
+  "expired_steps": [],
+  "side_effect_steps": [],
+  "duration_seconds": 0.01,
+  "results": {
+    "leak": {
+      "agent_id": "none",
+      "state": "failed",
+      "succeeded": false,
+      "verified": false,
+      "attempts": 0,
+      "error_code": "invalid_payload",
+      "error": "…",
+      "side_effects_possible": false
+    }
+  }
+}
+```
+
+`results` never includes worker output or prompts. `side_effects_possible: true`
+means a worker may have acted and the outcome is not confirmed; such steps are
+never re-run automatically.
+
+### `GET /v1/supervisor/roster` — operator only
+
+Returns `{"agents": [...]}`: `agent_id`, `role`, `health`, `capabilities`,
+`max_concurrent`, `in_flight`, `successes`, `failures`, `mean_latency_seconds`.
+Prompts, memory, and credentials are not included.
+
+Both routes use the `supervisor:coordinate` scope for scoped tokens and the
+operator key for operator access.
+
 ## Deep Integration Endpoints
 
 | Method | Path | Auth | Description |
@@ -1093,7 +1167,8 @@ terminal plan → `409`.  → `200 {"plan": {...}}`.
 | `POST` | `/v1/workflows` | Bearer | Execute a tool-step workflow via `TaskService` |
 | `GET` | `/v1/workflows` | Bearer | List persisted workflows (paginated) |
 | `POST` | `/v1/workflows/{workflow_id}/cancel` | Bearer | Request cancellation of an active workflow |
-| `POST` | `/v1/supervisor/coordinate` | Operator | Delegate steps via `SupervisorAgent` |
+| `POST` | `/v1/supervisor/coordinate` | Operator | Delegate a dependency graph of steps via `SupervisorAgent` (see [Multi-agent coordination](#multi-agent-coordination)) |
+| `GET` | `/v1/supervisor/roster` | Operator | Non-sensitive worker roster: health, capabilities, capacity, success/failure counts |
 | `GET` | `/v1/evaluation/report` | Bearer | Run behavioral `SystemEvaluator` report |
 | `POST` | `/v1/budget/reset` | Operator | Clear the provider budget ledger (`{"confirm": true}`) |
 

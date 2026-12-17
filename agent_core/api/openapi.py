@@ -782,6 +782,13 @@ ROUTES: tuple[RouteSpec, ...] = (
     ),
     _route(
         "GET",
+        "/v1/supervisor/roster",
+        "operator-only: non-sensitive roster of registered workers, health, and capacity",
+        "multi-agent",
+        auth="operator",
+    ),
+    _route(
+        "GET",
         "/v1/evaluation/report",
         "run behavioral system evaluation over persisted runtime state",
         "observability",

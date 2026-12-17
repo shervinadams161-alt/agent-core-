@@ -71,6 +71,7 @@ class AuthorizationPolicy:
         ("POST", "/v1/workflows/{workflow_id}/cancel"): "workflow:run",
         # Supervisor
         ("POST", "/v1/supervisor/coordinate"): "supervisor:coordinate",
+        ("GET", "/v1/supervisor/roster"): "supervisor:coordinate",
         # Memory
         ("GET", "/v1/memories"): "memory:read",
         ("GET", "/v1/memories/{memory_id}"): "memory:read",

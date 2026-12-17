@@ -80,8 +80,11 @@ The **deep-integration layer** adds a bounded reasoning engine
 evaluate → replan within configured limits), a persisted workflow engine
 (`agent_core/workflow/`: DAG steps with cooperative timeout/cancellation and
 crash recovery), an operator-triggered multi-agent supervisor
-(`agent_core/multi_agent/`: capability discovery, route-authorized message
-bus, delegated steps verified and failed over; `POST /v1/supervisor/coordinate`),
+(`agent_core/multi_agent/`: capability discovery with capacity reservation and
+health cooldowns, route-authorized idempotent message bus, dependency-ordered
+delegated steps with output contracts, deadlines, and failover only before a
+worker starts or for idempotent steps; `POST /v1/supervisor/coordinate`,
+`GET /v1/supervisor/roster`; see `docs/MULTI_AGENT_ARCHITECTURE.md`),
 scoped HMAC-SHA256 per-agent tokens with an explicit route→scope policy
 (`POST /v1/tokens`), hybrid memory retrieval (BM25 plus a local
 feature-hashing embedding), and a persistent provider budget ledger.
@@ -193,7 +196,7 @@ agent_core/
                    reasoning-orchestration bridge
   workflow/        DAG workflow spec, persisted workflow engine (cooperative timeout/cancel,
                    crash recovery), task-backed dispatch
-  multi_agent/     capability registry, route-authorized agent message bus, supervisor
+  multi_agent/     capability registry (capacity, health), route-authorized idempotent message bus, supervisor
   lifecycle/       explicit state machines for agents, sessions, tasks
   bootstrap.py     composition root (dependency injection)
   config.py        typed env configuration with safe defaults and validation
@@ -318,6 +321,9 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/TECHNICAL_RESEARCH.md`](docs/TECHNICAL_RESEARCH.md) | technical research behind the remediation decisions |
 | [`docs/REMEDIATION_PLAN.md`](docs/REMEDIATION_PLAN.md) | remediation plan, executed changes and verification |
 | [`docs/PLANNING_ENGINE.md`](docs/PLANNING_ENGINE.md) | multi-step planning engine: verified DAG plans, deterministic verifier, bounded repair, gates, API |
+| [`docs/MULTI_AGENT_ARCHITECTURE.md`](docs/MULTI_AGENT_ARCHITECTURE.md) | multi-agent coordination: lifecycle, selection, capacity, failure rules, verification, limits and known gaps |
+| [`docs/MULTI_AGENT_RUNTIME.md`](docs/MULTI_AGENT_RUNTIME.md) | how the supervisor is wired to AgentService, TaskService, SequentialRuntime, planning, and the API |
+| [`docs/MULTI_AGENT_RESEARCH.md`](docs/MULTI_AGENT_RESEARCH.md) | research sources, selected and rejected patterns, and their implications for Agent Core |
 | [`docs/ADVANCED_ARCHITECTURE.md`](docs/ADVANCED_ARCHITECTURE.md) | integrated architecture map, reliability invariants, crash windows, and external-research traceability |
 
 ## Constraints honored

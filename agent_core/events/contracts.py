@@ -89,6 +89,13 @@ class EventType:
     PLAN_STEP_BLOCKED = "plan.step_blocked"
     PLAN_EVALUATED = "plan.evaluated"
     PLAN_REPLANNED = "plan.replanned"
+    # ---- Multi-agent coordination (ids and states only; never payloads) ----
+    AGENT_MESSAGE_DELIVERED = "agent.message_delivered"
+    COORDINATION_STARTED = "coordination.started"
+    COORDINATION_COMPLETED = "coordination.completed"
+    DELEGATION_STATE_CHANGED = "delegation.state_changed"
+    DELEGATION_REASSIGNED = "delegation.reassigned"
+    DELEGATION_VERIFICATION_FAILED = "delegation.verification_failed"
 
 
 #: The agent lifecycle, as a stream of named phases.  ``created`` is the

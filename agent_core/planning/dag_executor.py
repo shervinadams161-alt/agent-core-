@@ -31,7 +31,6 @@ from ..errors import (
     AgentCoreError,
     BudgetExceededError,
     ConflictError,
-    DelegationError,
     NotFoundError,
     PlanInvalidError,
 )
@@ -40,6 +39,7 @@ from ..events.contracts import Event, EventType
 from ..models import AgentStatus, ApprovalStatus, TaskStatus
 from ..multi_agent.supervisor import (
     DelegatedStep,
+    PreExecutionError,
     SupervisorAgent,
     TerminalDelegationError,
 )
@@ -978,7 +978,8 @@ class DagPlanExecutor:
                 )
             except _PreflightError as exc:
                 if exc.retryable:
-                    raise DelegationError(str(exc)) from exc
+                    # Nothing was materialised: failover to another worker is safe.
+                    raise PreExecutionError(str(exc)) from exc
                 captured["outcome"] = _StepOutcome(
                     step.id,
                     replace(
@@ -1014,6 +1015,15 @@ class DagPlanExecutor:
                 )
             return json.dumps({"ok": True})
 
+        deadline_seconds: float | None = None
+        if plan.deadline_at is not None:
+            remaining = (plan.deadline_at - self._clock.now()).total_seconds()
+            if remaining <= 0:
+                raise BudgetExceededError(
+                    "plan deadline exceeded",
+                    details={"reason": "plan_deadline", "plan_id": plan.id},
+                )
+            deadline_seconds = min(remaining, supervisor.limits.max_deadline_seconds)
         report = supervisor.coordinate(
             [
                 DelegatedStep(
@@ -1025,6 +1035,8 @@ class DagPlanExecutor:
             ],
             _worker,
             depth=1,
+            deadline_seconds=deadline_seconds,
+            trace_id=trace_id,
         )
         if "outcome" in captured:
             outcome = captured["outcome"]
@@ -1044,10 +1056,15 @@ class DagPlanExecutor:
             return outcome
         failure = report.results.get(step.id)
         message = failure.error if failure is not None else "no worker available"
+        # An expired or cancelled worker may still be running: the outcome is unknown,
+        # so the step must not be treated as a clean failure eligible for re-run.
+        code = "delegation_failed"
+        if failure is not None and failure.side_effects_possible:
+            code = "unknown_outcome"
         failed = replace(
             run,
             status=StepRunStatus.FAILED,
-            error={"code": "delegation_failed", "message": message},
+            error={"code": code, "message": message},
             ended_at=self._clock.now(),
             updated_at=self._clock.now(),
         )

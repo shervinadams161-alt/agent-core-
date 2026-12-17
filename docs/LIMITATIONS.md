@@ -125,9 +125,12 @@ close in a later phase.
 
 - **Autonomous multi-agent orchestration** — delegation is explicit and
   bounded: `SupervisorAgent` (`POST /v1/supervisor/coordinate`, operator key)
-  delegates declared steps to healthy capable agents through their own session
-  and canonical task, with a depth limit, result verification and failover;
-  `AgentMessageBus` is route-authorized and audited. Agents do not share
+  runs a declared, dependency-ordered step graph on capacity-reserved healthy
+  capable agents through their own session and canonical task, with a depth
+  limit, deadlines, output contracts, and failover only where it cannot repeat
+  an external effect; `AgentMessageBus` is route-authorized, idempotent, and
+  audited. See [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md) for
+  what is and is not implemented. Agents do not share
   private state or plan jointly.
 - **Autonomous planning loops** — a model task calls the model **once**. Tool
   results are recorded in the transcript for a *subsequent* task in the same

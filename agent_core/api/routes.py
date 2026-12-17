@@ -174,6 +174,64 @@ def _page(
     return parse_page(request, default=default, maximum=maximum)
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _parse_delegated_step(raw: Any, index: int) -> Any:
+    """Strictly validate one API step; the supervisor re-validates the graph."""
+    from ..multi_agent import AgentRole, DelegatedStep, OutputContract
+
+    if not isinstance(raw, dict):
+        raise ValidationError(f"steps[{index}] must be an object")
+    step_id = raw.get("step_id", f"step_{index}")
+    if not isinstance(step_id, str) or not step_id.strip():
+        raise ValidationError(f"steps[{index}].step_id must be a non-empty string")
+    capability = raw.get("required_capability")
+    if not isinstance(capability, str) or not capability.strip():
+        raise ValidationError(f"steps[{index}].required_capability must be a non-empty string")
+    payload = raw.get("payload", {})
+    if not isinstance(payload, dict):
+        raise ValidationError(f"steps[{index}].payload must be an object")
+    depends_on = raw.get("depends_on", [])
+    if not isinstance(depends_on, list) or not all(isinstance(d, str) for d in depends_on):
+        raise ValidationError(f"steps[{index}].depends_on must be a list of step ids")
+    tool = raw.get("required_tool")
+    if tool is not None and not isinstance(tool, str):
+        raise ValidationError(f"steps[{index}].required_tool must be a string")
+    idempotent = raw.get("idempotent", False)
+    if not isinstance(idempotent, bool):
+        raise ValidationError(f"steps[{index}].idempotent must be a boolean")
+    step_deadline = raw.get("deadline_seconds")
+    if step_deadline is not None and not _is_number(step_deadline):
+        raise ValidationError(f"steps[{index}].deadline_seconds must be a number")
+    role_raw = raw.get("required_role")
+    try:
+        role = AgentRole(role_raw) if role_raw is not None else None
+    except ValueError as exc:
+        raise ValidationError(f"steps[{index}].required_role is not a known role") from exc
+    contract_raw = raw.get("output_contract")
+    contract = None
+    if contract_raw is not None:
+        if not isinstance(contract_raw, dict):
+            raise ValidationError(f"steps[{index}].output_contract must be an object")
+        keys = contract_raw.get("json_object_keys", [])
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            raise ValidationError(f"steps[{index}].output_contract.json_object_keys is invalid")
+        contract = OutputContract(json_object_keys=tuple(keys))
+    return DelegatedStep(
+        step_id=step_id,
+        required_capability=capability,
+        payload=payload,
+        required_tool=tool,
+        depends_on=tuple(depends_on),
+        idempotent=idempotent,
+        output_contract=contract,
+        deadline_seconds=float(step_deadline) if step_deadline is not None else None,
+        required_role=role,
+    )
+
+
 def json_response(body: Any, *, status: int = 200) -> Response:
     return Response(status=status, body=body)
 
@@ -1927,45 +1985,61 @@ def build_router(container: Container) -> Router:
     def supervisor_coordinate(request: Request) -> Response:
         require_operator(container, request)
         supervisor = _require_service(container.supervisor, "supervisor")
-        from ..multi_agent import DelegatedStep
-
         body = request.json()
         raw_steps = body.get("steps")
         if not isinstance(raw_steps, list) or not raw_steps:
             raise ValidationError("steps must be a non-empty list")
-        dsteps = [
-            DelegatedStep(
-                step_id=str(s.get("step_id") or f"step_{i}"),
-                required_capability=str(s.get("required_capability") or ""),
-                payload=dict(s.get("payload") or {}),
+        if len(raw_steps) > supervisor.limits.max_steps:
+            raise ValidationError(
+                f"steps may contain at most {supervisor.limits.max_steps} entries",
+                details={"max_steps": supervisor.limits.max_steps},
             )
-            for i, s in enumerate(raw_steps, start=1)
-        ]
+        dsteps = [_parse_delegated_step(s, i) for i, s in enumerate(raw_steps, 1)]
+        deadline = body.get("deadline_seconds")
+        if deadline is not None and not _is_number(deadline):
+            raise ValidationError("deadline_seconds must be a number")
+        # Build the graph once so a malformed request fails before any worker runs.
+        supervisor.plan_team(dsteps)
         rep = supervisor.coordinate_runtime(
             dsteps,
             agent_service=container.agents,
             session_service=container.sessions,
             task_service=container.tasks,
             runtime=container.runtime,
+            deadline_seconds=float(deadline) if deadline is not None else None,
+            trace_id=request.header("x-trace-id"),
         )
         return json_response(
             {
+                "coordination_id": rep.coordination_id,
                 "supervisor_id": rep.supervisor_id,
                 "succeeded": rep.succeeded,
                 "failed_steps": list(rep.failed_steps),
+                "cancelled_steps": list(rep.cancelled_steps),
+                "expired_steps": list(rep.expired_steps),
+                "side_effect_steps": list(rep.side_effect_steps),
+                "duration_seconds": rep.duration_seconds,
                 "results": {
                     k: {
                         "agent_id": v.agent_id,
+                        "state": v.state.value if v.state is not None else None,
                         "succeeded": v.succeeded,
                         "verified": v.verified,
                         "attempts": v.attempts,
+                        "error_code": v.error_code,
                         "error": v.error,
+                        "side_effects_possible": v.side_effects_possible,
                     }
                     for k, v in rep.results.items()
                 },
             },
             status=200 if rep.succeeded else 409,
         )
+
+    def supervisor_roster(request: Request) -> Response:
+        require_operator(container, request)
+        supervisor = _require_service(container.supervisor, "supervisor")
+        return json_response({"agents": supervisor.registry.snapshot()})
 
     def evaluation_report(request: Request) -> Response:
         system_evaluator = _require_service(container.system_evaluator, "system_evaluator")
@@ -2088,6 +2162,7 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/workflows", list_workflows)
     router.add("POST", "/v1/workflows/{workflow_id}/cancel", cancel_workflow)
     router.add("POST", "/v1/supervisor/coordinate", supervisor_coordinate)
+    router.add("GET", "/v1/supervisor/roster", supervisor_roster)
     router.add("GET", "/v1/evaluation/report", evaluation_report)
     router.add("POST", "/v1/budget/reset", reset_budget)
     return router

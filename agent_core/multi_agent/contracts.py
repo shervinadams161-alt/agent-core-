@@ -1,10 +1,16 @@
-"""Typed contracts and delegation policies for Multi-Agent Coordination."""
+"""Typed contracts, lifecycle states, and delegation policies for Multi-Agent Coordination.
+
+Everything in this module is pure data plus validation.  No I/O, no threads.
+"""
 
 from __future__ import annotations
 
+import json
+import re
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
@@ -16,24 +22,161 @@ class AgentRole(StrEnum):
     SUPERVISOR = "supervisor"
     PLANNER = "planner"
     RESEARCHER = "researcher"
+    ANALYST = "analyst"
+    ARCHITECT = "architect"
+    DEVELOPER = "developer"
+    CODE_REVIEWER = "code_reviewer"
+    TESTER = "tester"
+    DEBUGGER = "debugger"
+    DOCUMENTATION = "documentation"
+    SECURITY_REVIEWER = "security_reviewer"
+    DATA_ANALYST = "data_analyst"
     EXECUTOR = "executor"
     VERIFIER = "verifier"
     SPECIALIST = "specialist"
 
 
 class MessageType(StrEnum):
+    # Original message types (kept stable for existing callers).
     TASK_REQUEST = "task_request"
     TASK_RESULT = "task_result"
     DELEGATION = "delegation"
     STATUS_UPDATE = "status_update"
     VERIFICATION = "verification"
     ERROR = "error"
+    # Coordination protocol additions.
+    ACCEPTANCE = "acceptance"
+    REJECTION = "rejection"
+    PROGRESS = "progress"
+    CLARIFICATION_REQUEST = "clarification_request"
+    CANCELLATION = "cancellation"
+    HANDOFF = "handoff"
+    COORDINATION = "coordination"
 
 
 class AgentHealth(StrEnum):
     HEALTHY = "healthy"
     DEGRADED = "degraded"
     UNHEALTHY = "unhealthy"
+
+
+class DelegationState(StrEnum):
+    """Lifecycle of one delegation attempt (one step bound to one worker)."""
+
+    CREATED = "created"
+    READY = "ready"
+    ASSIGNED = "assigned"
+    ACCEPTED = "accepted"
+    RUNNING = "running"
+    WAITING = "waiting"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+    REJECTED = "rejected"
+
+
+_TERMINAL_STATES = frozenset(
+    {
+        DelegationState.SUCCEEDED,
+        DelegationState.FAILED,
+        DelegationState.CANCELLED,
+        DelegationState.EXPIRED,
+        DelegationState.REJECTED,
+    }
+)
+
+_ALLOWED_TRANSITIONS: dict[DelegationState, frozenset[DelegationState]] = {
+    DelegationState.CREATED: frozenset(
+        {DelegationState.READY, DelegationState.CANCELLED, DelegationState.FAILED}
+    ),
+    DelegationState.READY: frozenset(
+        {
+            DelegationState.ASSIGNED,
+            DelegationState.CANCELLED,
+            DelegationState.EXPIRED,
+            DelegationState.FAILED,
+        }
+    ),
+    DelegationState.ASSIGNED: frozenset(
+        {
+            DelegationState.ACCEPTED,
+            DelegationState.REJECTED,
+            DelegationState.CANCELLED,
+            DelegationState.EXPIRED,
+            DelegationState.FAILED,
+        }
+    ),
+    DelegationState.ACCEPTED: frozenset(
+        {
+            DelegationState.RUNNING,
+            DelegationState.CANCELLED,
+            DelegationState.EXPIRED,
+            DelegationState.FAILED,
+        }
+    ),
+    DelegationState.RUNNING: frozenset(
+        {
+            DelegationState.WAITING,
+            DelegationState.SUCCEEDED,
+            DelegationState.FAILED,
+            DelegationState.CANCELLED,
+            DelegationState.EXPIRED,
+        }
+    ),
+    DelegationState.WAITING: frozenset(
+        {
+            DelegationState.RUNNING,
+            DelegationState.SUCCEEDED,
+            DelegationState.FAILED,
+            DelegationState.CANCELLED,
+            DelegationState.EXPIRED,
+        }
+    ),
+}
+
+
+def is_terminal_state(state: DelegationState) -> bool:
+    return state in _TERMINAL_STATES
+
+
+@dataclass(slots=True)
+class DelegationRecord:
+    """Mutable record for one delegation attempt with explicit, validated transitions.
+
+    Records are owned by a single coordinator thread at a time; the supervisor
+    serialises access.  Illegal transitions raise :class:`DelegationError` so a
+    lifecycle bug cannot silently mark work as succeeded.
+    """
+
+    delegation_id: str
+    coordination_id: str
+    step_id: str
+    agent_id: str
+    attempt: int
+    state: DelegationState = DelegationState.CREATED
+    error_code: str | None = None
+    side_effects_possible: bool = False
+    history: list[tuple[DelegationState, str]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.history.append((self.state, _now_iso()))
+
+    def transition(self, new_state: DelegationState) -> None:
+        if new_state not in _ALLOWED_TRANSITIONS.get(self.state, frozenset()):
+            raise DelegationError(
+                f"illegal delegation transition {self.state.value} -> {new_state.value}"
+            )
+        self.state = new_state
+        self.history.append((new_state, _now_iso()))
+
+    @property
+    def terminal(self) -> bool:
+        return is_terminal_state(self.state)
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +191,78 @@ class AgentProfile:
     def __post_init__(self) -> None:
         if not self.agent_id or not self.agent_id.strip():
             raise ValidationError("agent_id must be non-empty")
+        if self.max_concurrent < 1:
+            raise ValidationError("max_concurrent must be >= 1")
         object.__setattr__(self, "capabilities", frozenset(self.capabilities))
         object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+
+
+#: Upper bound on the serialised payload of a single cross-agent message.
+MAX_MESSAGE_PAYLOAD_BYTES = 64 * 1024
+_MAX_PAYLOAD_DEPTH = 12
+
+#: Key names that must never cross an agent boundary, at any nesting level.
+_SENSITIVE_KEY_EXACT = frozenset(
+    {"api_key", "apikey", "secret", "password", "private_token", "bearer_token"}
+)
+_SENSITIVE_KEY_FRAGMENTS = (
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "access_token",
+    "refresh_token",
+    "bearer",
+    "authorization",
+    "private_memory",
+    "credential",
+)
+#: Values that look like credentials, regardless of key name.
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.lower()
+    if lowered in _SENSITIVE_KEY_EXACT:
+        return True
+    return any(fragment in lowered for fragment in _SENSITIVE_KEY_FRAGMENTS)
+
+
+def _scan_payload(value: Any, *, path: str, depth: int) -> None:
+    """Recursively reject sensitive keys and credential-shaped strings."""
+    if depth > _MAX_PAYLOAD_DEPTH:
+        raise ValidationError(f"payload nesting exceeds {_MAX_PAYLOAD_DEPTH} levels at {path}")
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValidationError(f"payload keys must be strings (at {path})")
+            if _is_sensitive_key(k):
+                raise DelegationError(f"Cross-agent message cannot carry sensitive key {k!r}")
+            _scan_payload(v, path=f"{path}.{k}", depth=depth + 1)
+    elif isinstance(value, list | tuple | set | frozenset):
+        for i, item in enumerate(value):
+            _scan_payload(item, path=f"{path}[{i}]", depth=depth + 1)
+    elif isinstance(value, str):
+        for pattern in _SECRET_VALUE_PATTERNS:
+            if pattern.search(value):
+                raise DelegationError(
+                    f"Cross-agent message contains a credential-like value at {path}"
+                )
+
+
+def _freeze_json(value: Any) -> Any:
+    """Return an immutable, JSON-only deep copy of ``value`` (dict/list/str/num/bool/None)."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(k): _freeze_json(v) for k, v in value.items()})
+    if isinstance(value, list | tuple):
+        return tuple(_freeze_json(v) for v in value)
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    raise ValidationError(f"payload value of type {type(value).__name__} is not JSON-serialisable")
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +273,10 @@ class AgentMessage:
     payload: Mapping[str, Any]
     correlation_id: str = field(default_factory=lambda: f"msg_{uuid.uuid4().hex[:12]}")
     shared_memory_scope: str | None = None
+    message_id: str = field(default_factory=lambda: f"m_{uuid.uuid4().hex}")
+    trace_id: str | None = None
+    parent_task_id: str | None = None
+    created_at: str = field(default_factory=_now_iso)
 
     def __post_init__(self) -> None:
         if not self.sender_id or not self.recipient_id:
@@ -68,12 +285,97 @@ class AgentMessage:
             raise ValidationError("sender_id and recipient_id must be distinct")
         if not isinstance(self.payload, Mapping):
             raise ValidationError("payload must be a mapping")
-        # Prevent accidental credential or private memory leakage across agent boundaries
-        forbidden_keys = {"api_key", "secret", "password", "private_token", "bearer_token"}
-        for k in self.payload:
-            if str(k).lower() in forbidden_keys:
-                raise DelegationError(f"Cross-agent message cannot carry sensitive key {k!r}")
-        object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
+        if not self.message_id or not self.correlation_id:
+            raise ValidationError("message_id and correlation_id must be non-empty")
+        # Nested secret scan first: a sensitive key anywhere in the tree is a policy error.
+        _scan_payload(self.payload, path="payload", depth=0)
+        try:
+            encoded = json.dumps(self.payload, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"payload must be JSON-serialisable: {exc}") from exc
+        if len(encoded.encode("utf-8")) > MAX_MESSAGE_PAYLOAD_BYTES:
+            raise ValidationError(
+                f"payload exceeds {MAX_MESSAGE_PAYLOAD_BYTES} bytes; pass an artifact reference"
+            )
+        object.__setattr__(self, "payload", _freeze_json(dict(self.payload)))
+
+
+@dataclass(frozen=True, slots=True)
+class OutputContract:
+    """Deterministic, task-specific acceptance criteria for a worker's output."""
+
+    min_chars: int = 1
+    max_chars: int = 200_000
+    required_substrings: tuple[str, ...] = ()
+    #: When non-empty, the output must be a JSON object containing these keys.
+    json_object_keys: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.min_chars < 0 or self.max_chars < max(1, self.min_chars):
+            raise ValidationError("invalid OutputContract bounds")
+
+    def check(self, output: object) -> str | None:
+        """Return ``None`` when ``output`` satisfies the contract, else a reason string."""
+        if not isinstance(output, str):
+            return "output is not a string"
+        text = output.strip()
+        if len(text) < self.min_chars:
+            return f"output shorter than {self.min_chars} characters"
+        if len(output) > self.max_chars:
+            return f"output longer than {self.max_chars} characters"
+        for needle in self.required_substrings:
+            if needle not in output:
+                return f"output missing required content {needle!r}"
+        if self.json_object_keys:
+            try:
+                parsed = json.loads(output)
+            except (TypeError, ValueError):
+                return "output is not valid JSON"
+            if not isinstance(parsed, dict):
+                return "output JSON is not an object"
+            missing = [k for k in self.json_object_keys if k not in parsed]
+            if missing:
+                return f"output JSON missing keys {sorted(missing)}"
+        return None
+
+
+DEFAULT_OUTPUT_CONTRACT = OutputContract()
+
+
+@dataclass(frozen=True, slots=True)
+class DelegatedStep:
+    step_id: str
+    required_capability: str
+    payload: Mapping[str, Any] = field(default_factory=dict)
+    #: Optional tool grant a worker must hold in addition to the capability.
+    #: The capability registry models both as capabilities, so filtering here
+    #: prevents a supervisor from choosing an agent that will fail preflight.
+    required_tool: str | None = None
+    #: Steps that must succeed before this one starts (dependency-aware execution).
+    depends_on: tuple[str, ...] = ()
+    #: Only idempotent steps may be re-executed on another worker after the first
+    #: worker has started.  Non-idempotent steps are never failed over after start.
+    idempotent: bool = False
+    output_contract: OutputContract | None = None
+    #: Optional per-step wall-clock limit, clamped by the coordination deadline.
+    deadline_seconds: float | None = None
+    #: Optional role filter; capability and tool grants are always enforced too.
+    required_role: AgentRole | None = None
+
+
+class PreExecutionError(DelegationError):
+    """The worker is unavailable or refused before doing any work.
+
+    Failover after this error is safe because no external effect can have occurred.
+    """
+
+
+class TerminalDelegationError(DelegationError):
+    """The worker reached a terminal outcome; do not fail over.
+
+    Once a worker has started a task (and potentially caused external effects)
+    the supervisor must not repeat it on another agent.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,3 +411,17 @@ class DelegationResult:
     verified: bool = False
     error: str | None = None
     attempts: int = 1
+    #: Terminal lifecycle state of the step (SUCCEEDED / FAILED / CANCELLED / EXPIRED).
+    state: DelegationState | None = None
+    #: Machine-readable failure code (``None`` on success).
+    error_code: str | None = None
+    #: True when a worker may have produced an external effect that was not confirmed.
+    side_effects_possible: bool = False
+    coordination_id: str | None = None
+    #: Agents that were attempted, in order.
+    attempted_agents: tuple[str, ...] = ()
+    duration_seconds: float = 0.0
+
+
+def replace_result(result: DelegationResult, **changes: Any) -> DelegationResult:
+    return replace(result, **changes)
