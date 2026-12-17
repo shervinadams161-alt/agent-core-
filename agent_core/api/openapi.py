@@ -794,6 +794,30 @@ ROUTES: tuple[RouteSpec, ...] = (
         "observability",
     ),
     _route(
+        "GET",
+        "/v1/budget/report",
+        "operator only: scoped usage and cost report (exact decimal cost; provider-reported "
+        "and estimated usage counted separately; unknown pricing never costed)",
+        "observability",
+        auth="operator",
+    ),
+    _route(
+        "PUT",
+        "/v1/budget/scopes/{scope_key}",
+        "operator only: create or replace a hard budget limit for one scope "
+        "(agent, task, role, supervisor, coordination, mission, provider); audited",
+        "observability",
+        auth="operator",
+        body=(
+            B("reason", "string", "why the limit changed (required)", required=True),
+            B("max_total_tokens", "integer", "cap on total tokens; null = unlimited"),
+            B("max_input_tokens", "integer", "cap on input tokens; null = unlimited"),
+            B("max_output_tokens", "integer", "cap on output tokens; null = unlimited"),
+            B("max_cost_usd", "string", "cap on cost as a decimal string; null = unlimited"),
+            B("warn_fraction", "number", "warn at this fraction of the cap (0 < x <= 1)"),
+        ),
+    ),
+    _route(
         "POST",
         "/v1/budget/reset",
         "operator only: clear provider budget usage and reservations (requires confirm)",

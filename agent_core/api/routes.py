@@ -2132,6 +2132,50 @@ def build_router(container: Container) -> Router:
             }
         )
 
+    def put_budget_scope(request: Request) -> Response:
+        """Create or replace the hard limit for one budget scope (operator only).
+
+        The change is audited with the operator's reason.  Limits are enforced
+        atomically by the ledger at every reservation.
+        """
+        require_operator(container, request)
+        if container.budget_ledger is None:
+            raise NotFoundError("budget ledger is not configured")
+        from ..providers.intelligence import ScopeLimit
+
+        body = request.json()
+        reason = _body_str(body, "reason", default="") or ""
+        if not reason.strip():
+            raise ValidationError(
+                "reason is required to change a budget limit", details={"field": "reason"}
+            )
+        try:
+            limit = ScopeLimit(
+                scope_key=request.params["scope_key"],
+                max_total_tokens=body.get("max_total_tokens"),
+                max_input_tokens=body.get("max_input_tokens"),
+                max_output_tokens=body.get("max_output_tokens"),
+                max_cost_usd=body.get("max_cost_usd"),
+                warn_fraction=body.get("warn_fraction", 0.8),
+            )
+        except (ValueError, TypeError) as exc:
+            raise ValidationError(str(exc), details={"field": "scope_limit"}) from exc
+        saved = container.budget_ledger.set_scope_limit(
+            limit, actor=_request_actor(request), reason=reason.strip()
+        )
+        return json_response({"limit": saved.to_dict()})
+
+    def budget_report(request: Request) -> Response:
+        """Operator-only usage report: exact decimal cost, scopes, and usage sources.
+
+        Provider-reported usage and locally estimated usage are counted separately
+        (``usage_sources``), and unknown pricing is never converted into a cost.
+        """
+        require_operator(container, request)
+        if container.budget_ledger is None:
+            raise NotFoundError("budget ledger is not configured")
+        return json_response(container.budget_ledger.report())
+
     def reset_budget(request: Request) -> Response:
         require_operator(container, request)
         if container.budget_ledger is None:
@@ -2188,6 +2232,8 @@ def build_router(container: Container) -> Router:
     router.add("POST", "/v1/supervisor/coordinate", supervisor_coordinate)
     router.add("GET", "/v1/supervisor/roster", supervisor_roster)
     router.add("GET", "/v1/evaluation/report", evaluation_report)
+    router.add("GET", "/v1/budget/report", budget_report)
+    router.add("PUT", "/v1/budget/scopes/{scope_key}", put_budget_scope)
     router.add("POST", "/v1/budget/reset", reset_budget)
     return router
 

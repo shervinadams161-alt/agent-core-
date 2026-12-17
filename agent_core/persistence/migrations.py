@@ -579,6 +579,75 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ON coordination_artifacts(mission_id)",
         ),
     ),
+    Migration(
+        version=12,
+        name="scoped_budget_accounting",
+        # Additive only: legacy REAL cost columns stay readable.  New exact cost
+        # values are kept as decimal TEXT alongside them.  Rows written before this
+        # migration have NULL/0 defaults and are read as "split unknown".
+        sql=(
+            "ALTER TABLE provider_budget_ledger ADD COLUMN reserved_input_tokens "
+            "INTEGER NOT NULL DEFAULT 0 CHECK (reserved_input_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN reserved_output_tokens "
+            "INTEGER NOT NULL DEFAULT 0 CHECK (reserved_output_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN reserved_split_known "
+            "INTEGER NOT NULL DEFAULT 0 CHECK (reserved_split_known IN (0, 1))",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN reserved_cost_text TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN estimated_cost_text TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN actual_input_tokens INTEGER "
+            "CHECK (actual_input_tokens IS NULL OR actual_input_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN actual_output_tokens INTEGER "
+            "CHECK (actual_output_tokens IS NULL OR actual_output_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN actual_cost_text TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN cached_input_tokens "
+            "INTEGER NOT NULL DEFAULT 0 CHECK (cached_input_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN usage_source TEXT "
+            "CHECK (usage_source IS NULL OR usage_source IN ('provider', 'estimated', 'unknown'))",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN pricing_version TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN pricing_status TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN overrun INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN cost_known INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN provider TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN model TEXT",
+            # Budget scopes attached to each reservation (agent, task, role, ...).
+            """
+            CREATE TABLE IF NOT EXISTS provider_budget_scopes (
+                reservation_id TEXT NOT NULL,
+                scope_key TEXT NOT NULL,
+                PRIMARY KEY (reservation_id, scope_key)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_provider_budget_scopes_key "
+            "ON provider_budget_scopes(scope_key)",
+            # Per-scope hard limits; any NULL dimension is unlimited.
+            """
+            CREATE TABLE IF NOT EXISTS budget_scope_limits (
+                scope_key TEXT PRIMARY KEY,
+                max_total_tokens INTEGER CHECK (max_total_tokens IS NULL OR max_total_tokens >= 0),
+                max_input_tokens INTEGER CHECK (max_input_tokens IS NULL OR max_input_tokens >= 0),
+                max_output_tokens INTEGER CHECK (
+                    max_output_tokens IS NULL OR max_output_tokens >= 0
+                ),
+                max_cost_text TEXT,
+                warn_fraction REAL NOT NULL CHECK (warn_fraction > 0 AND warn_fraction <= 1),
+                updated_at TEXT NOT NULL
+            )
+            """,
+            # Append-only trail of limit changes, reallocations, resets and ignored
+            # conflicting settlements.
+            """
+            CREATE TABLE IF NOT EXISTS budget_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at TEXT NOT NULL,
+                action TEXT NOT NULL,
+                scope_key TEXT,
+                actor TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                detail_json TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
 )
 
 

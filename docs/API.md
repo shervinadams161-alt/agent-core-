@@ -825,6 +825,42 @@ event log — the same events the runtime emits, not a second store.
   `aggregate_type=task&aggregate_id=tsk_…`).
 * Event payloads can contain tool arguments, approval arguments and memory
   content, which is why the endpoint requires the operator key.
+### `PUT /v1/budget/scopes/{scope_key}` — operator only
+
+Header `X-Operator-Key` required. `scope_key` is `kind:identifier`, for example
+`agent:research-1` or `task:t42`. Body:
+
+- `reason` (string, required): why the limit changed. Stored in the audit trail.
+- `max_total_tokens`, `max_input_tokens`, `max_output_tokens` (integer or `null`):
+  hard caps. `null` means unlimited for that dimension.
+- `max_cost_usd` (decimal string or `null`): hard cap, stored exactly.
+- `warn_fraction` (number, 0 < x ≤ 1, default 0.8): warnings start at this fraction.
+
+At least one dimension must be bounded. Invalid values return `400`. The limit is
+enforced atomically on the next reservation. A call that would exceed it is refused
+before any provider call, with `details` naming `scope_key`, `dimension`, `limit`,
+`used`, `requested` and `remaining`.
+
+→ `200 {"limit": {…}}`.
+
+### `GET /v1/budget/report` — operator only
+
+Header `X-Operator-Key` required. Read-only. Returns:
+
+- `global`: configured limit and the full ledger snapshot (decimal strings for money).
+- `scopes`: one entry per scope with a limit or recorded usage (`agent`, `task`,
+  `role`, `supervisor`, `coordination`, `mission`, `provider`), with used, reserved,
+  remaining, `exhausted`, and any `warning`.
+- `by_provider_model`: settled usage grouped by provider, model and pricing version.
+  Estimated and provider-reported costs are kept in separate fields.
+- `usage_sources`: counts of `provider`, `estimated` and `unknown` usage. Estimates
+  are never presented as provider-confirmed.
+- `warnings`: limits at or above their warning fraction, before any refusal.
+- `failed_or_cancelled`: released and uncertain reservations.
+
+Unknown pricing shows as `unknown_cost_requests`; it is never converted to a zero
+cost.
+
 ### `POST /v1/budget/reset` — operator only
 
 Header `X-Operator-Key` required. Body `{"confirm": true}` (missing or false → `400`,
@@ -1175,6 +1211,8 @@ operator key for operator access.
 | `POST` | `/v1/supervisor/coordinate` | Operator | Delegate a dependency graph of steps via `SupervisorAgent` (see [Multi-agent coordination](#multi-agent-coordination)) |
 | `GET` | `/v1/supervisor/roster` | Operator | Non-sensitive worker roster: health, capabilities, capacity, success/failure counts |
 | `GET` | `/v1/evaluation/report` | Bearer | Run behavioral `SystemEvaluator` report |
+| `PUT` | `/v1/budget/scopes/{scope_key}` | Operator | Create or replace a hard budget limit for one scope (`agent:`, `task:`, `role:`, `supervisor:`, `coordination:`, `mission:`, `provider:`); requires `reason`; audited |
+| `GET` | `/v1/budget/report` | Operator | Scoped budget and cost report: exact decimal cost, per scope and per provider/model, provider-reported vs estimated vs unknown usage, warnings and exhaustion |
 | `POST` | `/v1/budget/reset` | Operator | Clear the provider budget ledger (`{"confirm": true}`) |
 
 Token-authenticated requests: `POST /v1/tokens` is the only way to obtain a

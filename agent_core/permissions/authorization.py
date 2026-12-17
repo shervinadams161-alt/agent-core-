@@ -96,6 +96,8 @@ class AuthorizationPolicy:
         ("GET", "/v1/metrics/prometheus"): "operator:admin",
         ("GET", "/v1/diagnostics"): "operator:admin",
         ("POST", "/v1/budget/reset"): "operator:admin",
+        ("GET", "/v1/budget/report"): "operator:admin",
+        ("PUT", "/v1/budget/scopes/{scope_key}"): "operator:admin",
         ("GET", "/v1/queue"): "operator:admin",
         ("GET", "/v1/worker"): "operator:admin",
         ("POST", "/v1/worker/start"): "operator:admin",

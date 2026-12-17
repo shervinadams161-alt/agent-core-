@@ -80,6 +80,8 @@ class TestRouteTable:
             ("POST", "/v1/tokens"),
             ("POST", "/v1/supervisor/coordinate"),
             ("GET", "/v1/supervisor/roster"),
+            ("GET", "/v1/budget/report"),
+            ("PUT", "/v1/budget/scopes/{scope_key}"),
             ("POST", "/v1/budget/reset"),
         }
 

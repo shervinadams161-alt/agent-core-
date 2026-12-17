@@ -37,6 +37,7 @@ from ..errors import ConflictError, DelegationError, NotFoundError, ValidationEr
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..observability.metrics import MetricsRegistry
+from ..providers.intelligence import scope_key
 from .approval_gate import DelegationApprovalGate, GateDecision
 from .bus import AgentMessageBus
 from .contracts import (
@@ -170,6 +171,9 @@ class CoordinationReport:
     decision: DecisionRecord | None = None
     #: Results of follow-up research rounds (kept apart from ``results``).
     research_results: tuple[DelegationResult, ...] = ()
+    #: Structured budget-exhaustion explanation when the coordination was blocked
+    #: before any model call (see ``BudgetLedger.check_admission``); otherwise None.
+    budget_exhaustion: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +292,39 @@ def _unknown_outcome(step: DelegatedStep, coord_id: str) -> DelegationResult:
         attempts=0,
         coordination_id=coord_id,
     )
+
+
+def _supervisor_budget_scopes(supervisor_id: str, coordination_id: str) -> tuple[str, ...]:
+    keys: list[str] = []
+    for kind, identifier in (("supervisor", supervisor_id), ("coordination", coordination_id)):
+        try:
+            keys.append(scope_key(kind, identifier))
+        except ValueError:
+            continue
+    return tuple(keys)
+
+
+def _budget_exhaustion_explanation(
+    exhaustion: Mapping[str, Any], scopes: Sequence[str], step_ids: Sequence[str]
+) -> dict[str, Any]:
+    """Structured, JSON-safe explanation the Supervisor reports when it blocks work."""
+    scope = str(exhaustion.get("scope_key", "unknown"))
+    dimension = str(exhaustion.get("dimension", "unknown"))
+    return {
+        "blocked": True,
+        "reason": "budget_exhausted",
+        "scope_key": scope,
+        "dimension": dimension,
+        "limit": exhaustion.get("limit"),
+        "used": exhaustion.get("used"),
+        "remaining": exhaustion.get("remaining", 0),
+        "checked_scopes": list(scopes),
+        "blocked_steps": list(step_ids),
+        "message": (
+            f"Budget exhausted for {scope} ({dimension}): no model call was made. "
+            "Raise the limit or reallocate budget before retrying."
+        ),
+    }
 
 
 class SupervisorAgent:
@@ -1575,8 +1612,15 @@ class SupervisorAgent:
         cancel_event: threading.Event | None = None,
         trace_id: str | None = None,
         coordination_id: str | None = None,
+        budget_ledger: Any | None = None,
     ) -> CoordinationReport:
         """Delegate steps through canonical AgentService, TaskService, and SequentialRuntime.
+
+        When ``budget_ledger`` is given the Supervisor checks the supervisor and
+        coordination budget scopes before delegating anything.  If one is exhausted,
+        no step runs, no model is called, and the report carries a structured
+        ``budget_exhaustion`` explanation.  Each step is checked again just before
+        it runs, so a budget that runs out mid-coordination also stops the next step.
 
         Failover boundaries:
 
@@ -1589,6 +1633,20 @@ class SupervisorAgent:
 
         self.sync_workers(agent_service)
         coord_id = coordination_id or f"coord_{uuid.uuid4().hex[:12]}"
+        budget_scopes = _supervisor_budget_scopes(self.supervisor_id, coord_id)
+        if budget_ledger is not None:
+            exhaustion = budget_ledger.check_admission(budget_scopes)
+            if exhaustion is not None:
+                return CoordinationReport(
+                    supervisor_id=self.supervisor_id,
+                    succeeded=False,
+                    results={},
+                    failed_steps=tuple(step.step_id for step in steps),
+                    coordination_id=coord_id,
+                    budget_exhaustion=_budget_exhaustion_explanation(
+                        exhaustion, budget_scopes, [step.step_id for step in steps]
+                    ),
+                )
 
         def _runtime_executor(
             profile: AgentProfile, step_id: str, payload: Mapping[str, Any]
@@ -1631,6 +1689,18 @@ class SupervisorAgent:
                 task_service.enqueue(task.id)
             except Exception as exc:
                 raise PreExecutionError(f"could not materialise delegated task: {exc}") from exc
+
+            if budget_ledger is not None:
+                # Re-check before the task can run; the router's reservation is the
+                # authority, this gate keeps the Supervisor from starting work it knows
+                # cannot be paid for.  Nothing has run yet, so this is pre-execution.
+                exhaustion = budget_ledger.check_admission(budget_scopes)
+                if exhaustion is not None:
+                    raise PreExecutionError(
+                        "budget exhausted for "
+                        f"{exhaustion.get('scope_key')} ({exhaustion.get('dimension')}); "
+                        "no model call was made"
+                    )
 
             # Point of no return: the task exists and may run.
             try:
