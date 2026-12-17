@@ -84,6 +84,21 @@ _LANDING_HTML = """<!doctype html>
 """
 
 
+_PLAN_CREATE_KEYS = frozenset(
+    {
+        "goal",
+        "steps",
+        "strategy",
+        "rationale",
+        "agent_id",
+        "session_id",
+        "provider",
+        "model",
+    }
+)
+_PLAN_REVISE_KEYS = frozenset({"feedback", "steps", "strategy", "rationale", "provider", "model"})
+
+
 def _body_str(body: dict[str, Any], key: str, *, default: str | None = None) -> str | None:
     value = body.get(key, default)
     if value is None:
@@ -996,6 +1011,18 @@ def build_router(container: Container) -> Router:
                 resource_type="workflow",
                 resource_id=aggregate_id,
             )
+        elif aggregate_type == "plan":
+            planning = _require_service(container.planning, "planning")
+            try:
+                plan = planning.get_plan(aggregate_id)
+            except NotFoundError:
+                raise _resource_not_found() from None
+            _enforce_owner(
+                request,
+                plan.owner_agent_id,
+                resource_type="plan",
+                resource_id=aggregate_id,
+            )
         elif aggregate_type == "memory":
             try:
                 container.memories.get(
@@ -1605,6 +1632,178 @@ def build_router(container: Container) -> Router:
             status=202,
         )
 
+    # -- multi-step planning engine ---------------------------------------------
+    def _plan_not_found() -> NotFoundError:
+        return NotFoundError("plan not found", details={"resource_type": "plan"})
+
+    def _owned_plan(request: Request, plan_id: str) -> Any:
+        planning = _require_service(container.planning, "planning")
+        try:
+            plan = planning.get_plan(plan_id)
+        except NotFoundError:
+            raise _plan_not_found() from None
+        _enforce_owner(request, plan.owner_agent_id, resource_type="plan", resource_id=plan_id)
+        return plan
+
+    def _plan_owner(request: Request, requested_agent_id: str | None) -> str | None:
+        if request.agent_identity is not None:
+            if requested_agent_id is not None:
+                _enforce_owner(
+                    request,
+                    requested_agent_id,
+                    resource_type="agent",
+                    resource_id=requested_agent_id,
+                )
+            return request.agent_identity.agent_id
+        return requested_agent_id
+
+    def _plan_body(request: Request) -> dict[str, Any]:
+        body = request.json()
+        unknown = sorted(set(body) - _PLAN_CREATE_KEYS)
+        if unknown:
+            raise ValidationError(
+                f"request body has unknown keys: {unknown}",
+                details={"unknown": unknown},
+            )
+        return body
+
+    def _plan_strategy(body: dict[str, Any]) -> str:
+        value = _body_str(body, "strategy", default="auto")
+        if value not in {"auto", "deterministic", "model"}:
+            raise ValidationError(
+                f"unknown planning strategy: {value}",
+                details={"field": "strategy", "allowed": ["auto", "deterministic", "model"]},
+            )
+        return value
+
+    def _plan_steps(body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        raw = body.get("steps")
+        if raw is None:
+            return None
+        if not isinstance(raw, list):
+            raise ValidationError("steps must be an array", details={"field": "steps"})
+        for index, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ValidationError(
+                    f"steps[{index}] must be an object", details={"field": "steps", "index": index}
+                )
+        return raw
+
+    def create_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = _plan_body(request)
+        goal = _body_str(body, "goal")
+        if not goal or not goal.strip():
+            raise ValidationError("goal is required", details={"field": "goal"})
+        strategy = _plan_strategy(body)
+        steps = _plan_steps(body)
+        agent_id = _body_str(body, "agent_id")
+        session_id = _body_str(body, "session_id")
+        owner = _plan_owner(request, agent_id)
+        if agent_id:
+            _owned_agent(request, agent_id)
+        if session_id:
+            session = _owned_session(request, session_id)
+            if agent_id and session.agent_id != agent_id:
+                raise _resource_not_found()
+        if (agent_id is None) != (session_id is None):
+            raise ValidationError(
+                "agent_id and session_id must be supplied together",
+                details={"fields": ["agent_id", "session_id"]},
+            )
+        plan = planning.create_plan(
+            goal,
+            steps=steps,
+            strategy=strategy,
+            rationale=_body_str(body, "rationale"),
+            agent_id=agent_id,
+            session_id=session_id,
+            owner_agent_id=owner,
+            provider=_body_str(body, "provider"),
+            model=_body_str(body, "model"),
+            trace_id=_trace_id(request),
+        )
+        return json_response({"plan": plan.to_dict()}, status=201)
+
+    def list_plans(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        page = _page(request)
+        owner = request.agent_identity.agent_id if request.agent_identity is not None else None
+        rows = planning.list_plans(
+            status=request.query_one("status"),
+            owner_agent_id=owner,
+            agent_id=request.query_one("agent_id"),
+            limit=page.fetch,
+            offset=page.offset,
+        )
+        return _paged_rows([plan.to_dict() for plan in rows], "plans", page)
+
+    def get_plan(request: Request) -> Response:
+        plan = _owned_plan(request, request.params["plan_id"])
+        return json_response({"plan": plan.to_dict()})
+
+    def execute_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = request.json()
+        plan = _owned_plan(request, request.params["plan_id"])
+        agent_id = _body_str(body, "agent_id")
+        session_id = _body_str(body, "session_id")
+        if agent_id:
+            _owned_agent(request, agent_id)
+        if session_id:
+            _owned_session(request, session_id)
+        updated, report = planning.execute_plan(
+            plan.id,
+            agent_id=agent_id,
+            session_id=session_id,
+            trace_id=_trace_id(request),
+            actor=_request_actor(request),
+        )
+        payload: dict[str, Any] = {
+            "plan": updated.to_dict(),
+            "task_id": updated.task_id,
+            "task_status": report.task.status.value if report is not None else None,
+            "completed": bool(report.completed) if report is not None else False,
+            "pending_approval_id": (
+                report.pending_approval_id if report is not None else updated.pending_approval_id
+            ),
+            "tool_executions": report.tool_executions if report is not None else [],
+        }
+        return json_response(payload)
+
+    def revise_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = request.json()
+        unknown = sorted(set(body) - _PLAN_REVISE_KEYS)
+        if unknown:
+            raise ValidationError(
+                f"request body has unknown keys: {unknown}", details={"unknown": unknown}
+            )
+        plan = _owned_plan(request, request.params["plan_id"])
+        updated = planning.revise_plan(
+            plan.id,
+            feedback=_body_str(body, "feedback"),
+            steps=_plan_steps(body),
+            strategy=_plan_strategy(body) if "strategy" in body else None,
+            rationale=_body_str(body, "rationale"),
+            provider=_body_str(body, "provider"),
+            model=_body_str(body, "model"),
+            trace_id=_trace_id(request),
+        )
+        return json_response({"plan": updated.to_dict()})
+
+    def cancel_plan(request: Request) -> Response:
+        planning = _require_service(container.planning, "planning")
+        body = request.json()
+        plan = _owned_plan(request, request.params["plan_id"])
+        updated = planning.cancel_plan(
+            plan.id,
+            reason=_body_str(body, "reason"),
+            actor=_request_actor(request),
+            trace_id=_trace_id(request),
+        )
+        return json_response({"plan": updated.to_dict()})
+
     def list_workflows(request: Request) -> Response:
         page = parse_page(request)
         owner_agent = (
@@ -1770,6 +1969,12 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/goals", list_goals)
     router.add("POST", "/v1/goals/{goal_id}/plan", plan_goal)
     router.add("POST", "/v1/workflows", run_workflow)
+    router.add("POST", "/v1/plans", create_plan)
+    router.add("GET", "/v1/plans", list_plans)
+    router.add("GET", "/v1/plans/{plan_id}", get_plan)
+    router.add("POST", "/v1/plans/{plan_id}/execute", execute_plan)
+    router.add("POST", "/v1/plans/{plan_id}/revise", revise_plan)
+    router.add("POST", "/v1/plans/{plan_id}/cancel", cancel_plan)
     router.add("GET", "/v1/workflows", list_workflows)
     router.add("POST", "/v1/workflows/{workflow_id}/cancel", cancel_workflow)
     router.add("POST", "/v1/supervisor/coordinate", supervisor_coordinate)

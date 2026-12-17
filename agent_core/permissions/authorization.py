@@ -54,6 +54,13 @@ class AuthorizationPolicy:
         ("GET", "/v1/goals"): "reasoning:read",
         ("POST", "/v1/goals"): "reasoning:write",
         ("POST", "/v1/goals/{goal_id}/plan"): "reasoning:write",
+        # Multi-step plans
+        ("GET", "/v1/plans"): "reasoning:read",
+        ("GET", "/v1/plans/{plan_id}"): "reasoning:read",
+        ("POST", "/v1/plans"): "reasoning:write",
+        ("POST", "/v1/plans/{plan_id}/execute"): "reasoning:write",
+        ("POST", "/v1/plans/{plan_id}/revise"): "reasoning:write",
+        ("POST", "/v1/plans/{plan_id}/cancel"): "reasoning:write",
         # Workflows
         ("GET", "/v1/workflows"): "workflow:read",
         ("POST", "/v1/workflows"): "workflow:run",
@@ -100,6 +107,8 @@ class AuthorizationPolicy:
             return cls._EXACT[key]
         # Prefix fallback only for sub-paths with explicit resource scopes (never agent:run)
         if route_template.startswith("/v1/goals"):
+            return "reasoning:read" if method.upper() == "GET" else "reasoning:write"
+        if route_template.startswith("/v1/plans"):
             return "reasoning:read" if method.upper() == "GET" else "reasoning:write"
         if route_template.startswith("/v1/workflows"):
             return "workflow:read" if method.upper() == "GET" else "workflow:run"
