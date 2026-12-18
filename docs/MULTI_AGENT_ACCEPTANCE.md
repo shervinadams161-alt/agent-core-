@@ -132,6 +132,7 @@ Commits in this branch and their CI workflow results (`ci` workflow: format and 
 | `0919a29` Mission 4 fixes and Mission 5 groundwork | `50221590200` | success |
 | `8f7e91f` Mission 6 transport | `50222972267` | **failure** (unit tests on 3.11 and 3.12, integration on 3.11) |
 | `5a36553` README link | `50223234787` | success |
+| `bfd3c26` Mission 7 audit | `50224707543` | success (all seven jobs: format and lint, type check, unit 3.11 and 3.12, integration 3.11, vertical slice, dependency surface and secrets) |
 
 **Investigation of the `8f7e91f` failure**
 
@@ -140,7 +141,7 @@ Commits in this branch and their CI workflow results (`ci` workflow: format and 
 - The integration test `test_crash_while_waiting_for_approval_then_approve_after_restart` failed once in the full local run (`assigned` expected, `awaiting_result` observed). It passed 5 of 5 when run alone. The approval decision wakes the background scheduler, so the step can already be dispatched when the test's explicit run arrives. The inference is from the observed state, not from a captured log. The assertion now accepts either dispatched state. This is a timing race in the test, not a product defect.
 - An earlier intermittent integration failure reproduced locally was a real race: an operator `run` and the scheduler both advanced one mission, and the operator's bounded retry was exhausted (HTTP 409 "mission was modified concurrently"). It is fixed by a per-mission in-process lock in `MissionService.run`. The version check still guards across processes.
 
-**Local verification at the final commit** (see the commit message for exact counts): ruff format and check, mypy, unit suite, and integration suite. Each is run in full at the time of the commit; numbers are not restated here to avoid drift.
+**Local verification at `bfd3c26`:** ruff format and check, mypy (144 source files), and the full unit and integration suites all pass (exit 0). This document does not restate pass counts; the CI run above is the authoritative record.
 
 ## 9. Unresolved limitations (final report)
 
