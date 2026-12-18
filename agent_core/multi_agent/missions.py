@@ -534,18 +534,23 @@ class MissionService:
                 "review_policy": review_policy.to_dict(),
                 "trail": [],
             }
-        self._missions.create(trace_id=trace_id, state=state, mission_id=mission_id)
-        now = self._clock()
-        deadline_at = shift(now, deadline_seconds) if deadline_seconds is not None else None
-        with self._db.transaction() as conn:
-            for step in step_list:
-                conn.execute(
-                    "INSERT INTO mission_steps (mission_id, step_id, definition_json) VALUES "
-                    "(?, ?, ?)",
-                    (mission_id, step.step_id, canonical_json(serialize_step(step))),
-                )
-            # Due now: the scheduler advances it without an operator calling run.
-            enqueue(conn, mission_id, now=now, priority=priority, deadline_at=deadline_at)
+        # The mission row, its immutable step definitions, and its schedule row are one
+        # unit of work.  In particular, do not expose an active mission before enqueue:
+        # MissionScheduler._sweep() may otherwise insert the same schedule row first and
+        # make this create fail with a UNIQUE constraint error.
+        with self._db.transaction():
+            self._missions.create(trace_id=trace_id, state=state, mission_id=mission_id)
+            now = self._clock()
+            deadline_at = shift(now, deadline_seconds) if deadline_seconds is not None else None
+            with self._db.transaction() as conn:
+                for step in step_list:
+                    conn.execute(
+                        "INSERT INTO mission_steps (mission_id, step_id, definition_json) VALUES "
+                        "(?, ?, ?)",
+                        (mission_id, step.step_id, canonical_json(serialize_step(step))),
+                    )
+                # Due now: the scheduler advances it without an operator calling run.
+                enqueue(conn, mission_id, now=now, priority=priority, deadline_at=deadline_at)
         if dag is not None or any(step.requires_approval for step in step_list):
             # Generated DAG steps may need a supervisor gate for policy-only approval;
             # sensitive canonical tools instead declare runtime-owned approval.
