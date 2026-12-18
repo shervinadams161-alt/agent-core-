@@ -62,6 +62,7 @@ from .planner import (
 )
 from .replanning import PlanReplanner, ReplanGenerator
 from .spec import (
+    DAG_EXECUTION_MODES,
     EXECUTION_MODES,
     MAX_FEEDBACK_LENGTH,
     MAX_GOAL_LENGTH,
@@ -285,7 +286,7 @@ class PlanningService:
         return PlanVerifier.from_registry(self._registry).verify(
             steps,
             agent=agent,
-            allow_forward_dependencies=execution_mode == "dag",
+            allow_forward_dependencies=execution_mode in DAG_EXECUTION_MODES,
         )
 
     def _verify_targets(
@@ -305,7 +306,7 @@ class PlanningService:
         which prevents a plan from being accepted and then failing only when
         the supervisor tries to place it.
         """
-        if execution_mode != "dag":
+        if execution_mode not in DAG_EXECUTION_MODES:
             delegated = [
                 step.id
                 for step in steps
@@ -396,7 +397,7 @@ class PlanningService:
             agent=agent,
             agent_by_step=overrides,
             skip_agent_check=frozenset(unscoped),
-            allow_forward_dependencies=execution_mode == "dag",
+            allow_forward_dependencies=execution_mode in DAG_EXECUTION_MODES,
         )
         if not target_issues:
             return report
@@ -462,7 +463,7 @@ class PlanningService:
                     "step_count": len(proposal.steps),
                 },
             )
-        if execution_mode != "dag":
+        if execution_mode not in DAG_EXECUTION_MODES:
             delegated = [
                 step.id
                 for step in proposal.steps
@@ -1412,6 +1413,16 @@ class PlanningService:
             )
         if self._executor is None:
             raise ConfigurationError("plan executor is not configured")
+        if plan.execution_mode == "mission":
+            # The mission is the authority for a mission-backed plan: cancel it through
+            # MissionService, and the mission observer mirrors the terminal state back.
+            bridge = self._executor.mission_bridge
+            if bridge is not None:
+                bridge.cancel(plan, actor=actor)
+            refreshed = self._store.get(plan.id)
+            if refreshed is None:
+                raise NotFoundError("plan not found", details={"plan_id": plan.id})
+            return refreshed
         task_updated = self._executor.cancel_task(
             plan, reason=reason, actor=actor, trace_id=trace_id
         )

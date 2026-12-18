@@ -1865,10 +1865,10 @@ def build_router(container: Container) -> Router:
                 details={"fields": ["agent_id", "session_id"]},
             )
         execution_mode = _body_str(body, "execution_mode", default="sequential") or "sequential"
-        if execution_mode not in {"sequential", "dag"}:
+        if execution_mode not in {"sequential", "dag", "mission"}:
             raise ValidationError(
                 f"unknown execution_mode: {execution_mode}",
-                details={"field": "execution_mode", "allowed": ["dag", "sequential"]},
+                details={"field": "execution_mode", "allowed": ["dag", "mission", "sequential"]},
             )
         auto_replan = body.get("auto_replan", False)
         if not isinstance(auto_replan, bool):
@@ -2000,10 +2000,15 @@ def build_router(container: Container) -> Router:
         plan = _owned_plan(request, request.params["plan_id"])
         revision = _query_int(request, "revision")
         runs = planning.step_runs(plan.id, revision=revision)
+        selected = plan.revision if revision is None else revision
+        # The durable mission that executes this revision (null for sequential/dag plans).
+        bridge = container.mission_plan_bridge
+        mission_id = bridge.mission_id(plan.id, selected) if bridge is not None else None
         return json_response(
             {
                 "plan_id": plan.id,
-                "revision": plan.revision if revision is None else revision,
+                "revision": selected,
+                "mission_id": mission_id,
                 "steps": runs,
                 "count": len(runs),
             }

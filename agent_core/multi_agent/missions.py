@@ -24,7 +24,7 @@ from ..persistence.database import SqliteDatabase
 from .approval_gate import DelegationApprovalGate
 from .contracts import AwaitingWorker, DelegatedStep, TerminalDelegationError
 from .decision import DecisionPolicy, parse_report
-from .durable import MissionStatus, MissionStore, StaleMissionVersion, canonical_json
+from .durable import Mission, MissionStatus, MissionStore, StaleMissionVersion, canonical_json
 from .requests import (
     ACCEPTED,
     ANSWERED,
@@ -300,6 +300,9 @@ class MissionService:
         self._artifact_ttl = artifact_ttl_seconds
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+        # Read-model subscribers (for example the plan mirror). Called after every state change
+        # made through this service. They must be idempotent: they re-read the mission row.
+        self._observers: list[Callable[[str], None]] = []
         self._clock = clock
         self._max_active = max_active_missions
         self._max_redispatch = max_redispatch
@@ -437,7 +440,26 @@ class MissionService:
         with self._mission_lock(mission_id):
             report = self._run(mission_id, deadline_seconds=deadline_seconds)
             self._settle(mission_id)
+        self.publish(mission_id)
         return report
+
+    def add_observer(self, observer: Callable[[str], None]) -> None:
+        """Register a read-model subscriber, called with the mission id after each change."""
+        self._observers.append(observer)
+
+    def publish(self, mission_id: str) -> None:
+        """Notify subscribers that the mission row changed. Failures propagate to the caller."""
+        for observer in list(self._observers):
+            observer(mission_id)
+
+    def mission(self, mission_id: str) -> Mission:
+        """The durable mission row (status, version, and state including per-step results)."""
+        return self._missions.get(mission_id)
+
+    def approval_pending(self, mission_id: str, step: DelegatedStep) -> bool:
+        """True while an approval requested for this mission step is still undecided."""
+        gate = self._approval_gate(mission_id)
+        return gate is not None and gate.pending(step, mission_id=mission_id)
 
     def _mission_lock(self, mission_id: str) -> threading.Lock:
         with self._locks_guard:
@@ -531,6 +553,7 @@ class MissionService:
             # A cancelled mission is never due again.
             self._db.execute("DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,))
         self._settle(mission_id)
+        self.publish(mission_id)
         return {
             "mission_id": mission_id,
             "status": MissionStatus.CANCELLED,

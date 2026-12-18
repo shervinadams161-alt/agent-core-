@@ -435,6 +435,7 @@ class MissionScheduler:
             if self._artifacts is not None:
                 # The mission has ended: its temporary artifact grants end with it.
                 self._artifacts.revoke_scope(mission_id, actor=MemoryActor.operator())
+            self._missions.publish(mission_id)
             failed += 1
         self._counters["deadlines_failed"] += failed
         return failed

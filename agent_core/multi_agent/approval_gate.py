@@ -63,6 +63,13 @@ class DelegationApprovalGate:
         self._session_id = session_id
         self._task_id = task_id
 
+    def pending(self, step: DelegatedStep, *, mission_id: str) -> bool:
+        """Read-only: True when the latest approval for this step is still undecided."""
+        tool = f"{TOOL_PREFIX}{step.required_capability}"
+        arguments: dict[str, Any] = {"mission_id": mission_id, "step_id": step.step_id}
+        latest = self._approvals.latest_for_task_tool(self._task_id, tool, arguments=arguments)
+        return latest is not None and latest.status is ApprovalStatus.PENDING
+
     def check(self, step: DelegatedStep, *, mission_id: str) -> GateOutcome:
         tool = f"{TOOL_PREFIX}{step.required_capability}"
         arguments: dict[str, Any] = {"mission_id": mission_id, "step_id": step.step_id}

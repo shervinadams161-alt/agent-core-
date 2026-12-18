@@ -667,7 +667,11 @@ ROUTES: tuple[RouteSpec, ...] = (
             B("session_id", "string", "session the plan is bound to"),
             B("provider", "string", "model provider hint (model strategy)"),
             B("model", "string", "model hint (model strategy)"),
-            B("execution_mode", "string", "sequential | dag (default sequential)"),
+            B(
+                "execution_mode",
+                "string",
+                "sequential | dag | mission (default sequential)",
+            ),
             B("max_concurrent", "integer", "DAG concurrency bound"),
             B("auto_replan", "boolean", "enable bounded automatic replanning"),
             B("max_plan_tokens", "integer", "plan-scoped token ceiling (0 = none)"),
@@ -737,7 +741,7 @@ ROUTES: tuple[RouteSpec, ...] = (
     _route(
         "GET",
         "/v1/plans/{plan_id}/steps",
-        "durable per-step execution state for a plan revision",
+        "durable per-step execution state for a plan revision (mission_id links a mission plan)",
         "planning",
         query=(Q("revision", "Plan revision (default current).", "integer"),),
     ),

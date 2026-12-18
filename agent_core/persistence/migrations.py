@@ -953,6 +953,24 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=19,
+        name="plan_missions",
+        # Links one plan revision to the durable mission that executes it. One mission per
+        # (plan, revision) is the duplicate-execution guard; mission_id is unique so the
+        # reverse lookup from a mission advance is unambiguous.
+        sql=(
+            """
+            CREATE TABLE plan_missions (
+                plan_id TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 1),
+                mission_id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (plan_id, revision)
+            )
+            """,
+        ),
+    ),
 )
 
 

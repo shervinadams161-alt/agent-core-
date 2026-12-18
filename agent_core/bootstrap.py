@@ -55,6 +55,7 @@ from .planning import (
     PlanVerifier,
     SqlitePlanStore,
 )
+from .planning.mission_bridge import MissionPlanBridge
 from .providers.anthropic import DEFAULT_ANTHROPIC_MODELS, AnthropicProvider
 from .providers.base import ModelCapabilities, ModelProvider, ModelSpec
 from .providers.config import (
@@ -154,6 +155,7 @@ class Container:
     workflow_engine: WorkflowEngine | None = None
     plan_store: SqlitePlanStore | None = None
     plan_executor: PlanExecutor | None = None
+    mission_plan_bridge: MissionPlanBridge | None = None
     planning: PlanningService | None = None
     circuit_breaker: CircuitBreaker | None = None
     budget_ledger: BudgetLedger | None = None
@@ -637,7 +639,17 @@ def build_container(
         logger=log,
         registry=tool_registry,
     )
+    mission_plan_bridge = MissionPlanBridge(
+        db=db,
+        store=plan_store,
+        missions=missions,
+        tools=tool_registry,
+        clock=clock,
+    )
     plan_executor.set_dag_executor(dag_executor)
+    plan_executor.set_mission_bridge(mission_plan_bridge)
+    # The mirror is a read model: a mission change re-derives the plan it belongs to.
+    missions.add_observer(mission_plan_bridge.on_mission_changed)
     planning = PlanningService(
         store=plan_store,
         registry=tool_registry,
@@ -730,6 +742,7 @@ def build_container(
         workflow_engine=WorkflowEngine(store=workflow_store, idempotency_store=tool_idempotency),
         plan_store=plan_store,
         plan_executor=plan_executor,
+        mission_plan_bridge=mission_plan_bridge,
         planning=planning,
         circuit_breaker=circuit_breaker,
         budget_ledger=budget_ledger,

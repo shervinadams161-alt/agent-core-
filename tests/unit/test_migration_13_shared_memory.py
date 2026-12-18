@@ -67,7 +67,7 @@ def _insert_legacy(db: SqliteDatabase, *, duplicate_key: bool = False) -> None:
 def test_upgrade_makes_owner_admin_and_backfills_keys(monkeypatch):
     db = _legacy_db(monkeypatch)
     _insert_legacy(db)
-    assert migrations.apply_migrations(db) == 18
+    assert migrations.apply_migrations(db) == 19
     role = db.query_one(
         "SELECT role FROM shared_memory_members WHERE namespace='legacy' AND agent_id='owner'"
     )
