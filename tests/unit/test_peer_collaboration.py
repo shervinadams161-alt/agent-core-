@@ -652,3 +652,51 @@ class TestRestartRecovery:
             assert all(m["sender_id"] != w.agents["C"] for m in body["messages"])
         finally:
             w.close()
+
+
+class TestSharedMemoryReferencesInHandoff:
+    """A handoff may point at shared memory, but only at what the sender may already read."""
+
+    def test_member_reference_is_carried_and_non_member_reference_is_refused(self, world):
+        hub = world.container.shared_memory
+        hub.create_namespace("team-notes", owner_agent_id=world.agents["A"], members=[])
+        entry = hub.publish(
+            "team-notes", writer_agent_id=world.agents["A"], content="rate is 4%", key="rate"
+        )
+        ref = hub.reference("team-notes", entry.memory_id, agent_id=world.agents["A"])
+        conv = world.supervisor_conversation(
+            [world.agents["A"], world.agents["B"], world.agents["C"]]
+        )
+
+        # A is a member, so the reference is valid and travels in the handoff payload.
+        status, body = world.call(
+            "POST",
+            f"/v1/conversations/{conv}/handoffs",
+            token=world.tokens["A"],
+            body={
+                "recipient_id": world.agents["B"],
+                "summary": "use the rate",
+                "correlation_id": "h-mem-1",
+                "memory_refs": [ref],
+            },
+        )
+        assert status == 201, body
+        assert body["message"]["payload"]["memory_refs"] == [ref]
+
+        # B is not a member, so B cannot hand off a reference to the namespace.
+        status, body = world.call(
+            "POST",
+            f"/v1/conversations/{conv}/handoffs",
+            token=world.tokens["B"],
+            body={
+                "recipient_id": world.agents["C"],
+                "summary": "smuggled",
+                "correlation_id": "h-mem-2",
+                "memory_refs": [ref],
+            },
+        )
+        assert status in (403, 404), body
+        status, body = world.call(
+            "GET", f"/v1/conversations/{conv}/messages", token=world.tokens["C"]
+        )
+        assert [m["payload"].get("summary") for m in body["messages"]] == ["use the rate"]
