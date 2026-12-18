@@ -28,6 +28,7 @@ from typing import Any
 from ..errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
+from ..observability.mission_metrics import MissionMetrics
 from ..persistence.database import SqliteDatabase
 from .durable import _now, _parse_stamp, canonical_json
 from .schedule import shift, wake
@@ -96,6 +97,7 @@ class MissionRequestStore:
         clock: Callable[[], str] = _now,
         id_factory: Callable[[], str] = lambda: uuid.uuid4().hex,
         lease_seconds: int = 60,
+        metrics: Any | None = None,
     ) -> None:
         if ttl_seconds <= 0:
             raise ValidationError("request ttl_seconds must be positive")
@@ -108,6 +110,7 @@ class MissionRequestStore:
         self._lease = lease_seconds
         self._max_handoffs = max_handoffs
         self._events = events
+        self._m = MissionMetrics(metrics)
         self._clock = clock
         self._new_id = id_factory
 
@@ -236,6 +239,7 @@ class MissionRequestStore:
                 (*params, row["request_id"], row["version"], *from_states),
             )
             if cursor.rowcount != 1:
+                self._m.conflict("stale_version")
                 raise ConflictError(
                     "request changed concurrently; reload and retry",
                     details={"request_id": row["request_id"]},
@@ -247,6 +251,8 @@ class MissionRequestStore:
             # its mission, and a crash cannot separate the change from the wake.
             wake(conn, row["mission_id"], now)
         updated = self.get(row["request_id"])
+        # Counted after the CAS commit, so only real transitions are recorded.
+        self._m.request_state(row["kind"], to_state)
         self._emit(updated, actor)
         return updated
 
@@ -291,6 +297,7 @@ class MissionRequestStore:
                     ),
                 )
             except sqlite3.IntegrityError as exc:
+                self._m.conflict("correlation_reused")
                 raise ConflictError(
                     "correlation id already used in this mission",
                     details={"correlation_id": cid},
@@ -318,6 +325,8 @@ class MissionRequestStore:
         self, existing: dict[str, Any], kind: str, request_hash: str
     ) -> tuple[dict[str, Any], bool]:
         if existing["kind"] != kind or existing["request_hash"] != request_hash:
+            # Every reused-correlation refusal passes through here, so one count covers all.
+            self._m.conflict("correlation_reused")
             raise ConflictError(
                 "correlation id was already used for a different request",
                 details={"correlation_id": existing["correlation_id"]},

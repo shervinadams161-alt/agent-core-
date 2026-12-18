@@ -30,12 +30,14 @@ import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..clock import format_iso
 from ..errors import ConflictError, ValidationError
+from ..events.contracts import Event, EventType
 from ..memory.permissions import MemoryActor
+from ..observability.mission_metrics import MissionMetrics
 from .durable import MissionStatus, MissionStore, PruneReport, StaleMissionVersion
 from .missions import MissionService
 from .requests import MissionRequestStore
@@ -95,8 +97,11 @@ class MissionScheduler:
         owner: str | None = None,
         logger: Any | None = None,
         distributed: Any | None = None,
+        metrics: Any | None = None,
     ) -> None:
         self._db = db
+        # Bounded mission-path series on the shared registry (None: no series emitted).
+        self._m = MissionMetrics(metrics)
         # Node-loss maintenance (stale nodes, reclaimed deliveries). None in local mode.
         self._distributed = distributed
         self._missions = missions
@@ -144,6 +149,26 @@ class MissionScheduler:
     # ------------------------------------------------------------------ helpers
     def _now(self) -> str:
         return self._clock()
+
+    def _audit_failed(self, mission_id: str, *, reason: str) -> None:
+        """Audit a scheduler-driven mission failure: ids and a bounded reason only."""
+        bus = getattr(self._requests, "_events", None)
+        if bus is None:
+            return
+        bus.emit(
+            Event(
+                event_type=EventType.MISSION_FAILED,
+                aggregate_type="mission",
+                aggregate_id=mission_id,
+                payload={"status": MissionStatus.FAILED, "reason": reason},
+            )
+        )
+
+    def _bump(self, name: str, amount: Any = 1) -> None:
+        """Increment a scheduler counter and mirror it to the shared registry."""
+        amount_int = int(amount)
+        self._counters[name] += amount_int
+        self._m.scheduler_counter(name, amount_int)
 
     def _event(self, name: str, level: str = "info", **fields: Any) -> None:
         if self._log is None:
@@ -204,7 +229,7 @@ class MissionScheduler:
                 if cursor.rowcount != 1:
                     continue  # another scheduler claimed it first
             if takeover:
-                self._counters["takeovers"] += 1
+                self._bump("takeovers", 1)
                 self._store.record_recovery_event(
                     mission_id,
                     action="claim_taken_over",
@@ -295,7 +320,7 @@ class MissionScheduler:
                 return
             report = self._missions.run(mission_id)
             after = self._store.get(mission_id)
-            self._counters["advanced"] += 1
+            self._bump("advanced", 1)
             if after.status in MissionStatus.TERMINAL:
                 self._drop(mission_id, token)
             elif after.status != MissionStatus.ACTIVE:
@@ -335,7 +360,7 @@ class MissionScheduler:
         except StaleMissionVersion:
             # A concurrent writer moved the mission first. That is not a failure: look again
             # at the next due time, and do not count it toward quarantine.
-            self._counters["stale_skipped"] += 1
+            self._bump("stale_skipped", 1)
             self._finish(
                 mission_id,
                 token,
@@ -361,10 +386,10 @@ class MissionScheduler:
     ) -> None:
         code = str(getattr(exc, "code", None) or type(exc).__name__)
         attempts += 1
-        self._counters["failed"] += 1
+        self._bump("failed", 1)
         if attempts >= self._cfg.max_attempts:
             due_at = QUARANTINED_AT
-            self._counters["quarantined"] += 1
+            self._bump("quarantined", 1)
             self._store.record_recovery_event(
                 mission_id,
                 action="scheduler_quarantined",
@@ -373,6 +398,8 @@ class MissionScheduler:
             )
             self._event("scheduler.quarantined", "error", mission_id=mission_id, error_code=code)
         else:
+            # Only a scheduled retry is counted as a retry; a quarantine is terminal.
+            self._m.retry("worker_failed")
             due_at = shift(now, self._backoff(attempts))
             self._event(
                 "scheduler.advance_failed", "warning", mission_id=mission_id, error_code=code
@@ -438,9 +465,12 @@ class MissionScheduler:
             if self._artifacts is not None:
                 # The mission has ended: its temporary artifact grants end with it.
                 self._artifacts.revoke_scope(mission_id, actor=MemoryActor.operator())
+            # Counted and audited only after the deadline transaction has committed.
+            self._m.mission_status(MissionStatus.FAILED)
+            self._audit_failed(mission_id, reason="deadline_exceeded")
             self._missions.publish(mission_id)
             failed += 1
-        self._counters["deadlines_failed"] += failed
+        self._bump("deadlines_failed", failed)
         return failed
 
     def _sweep(self, now: str) -> int:
@@ -477,7 +507,7 @@ class MissionScheduler:
                 step_id=item["step_id"],
                 agent_id=item["agent_id"],
             )
-        self._counters["leases_expired"] += len(expired)
+        self._bump("leases_expired", len(expired))
         return len(expired)
 
     def prune(self, now: str | None = None) -> int:
@@ -497,7 +527,7 @@ class MissionScheduler:
             "artifacts_deleted": report.artifacts_deleted,
             "blobs_deleted": report.blobs_deleted,
         }
-        self._counters["pruned_missions"] += report.missions_deleted
+        self._bump("pruned_missions", report.missions_deleted)
         return report.missions_deleted
 
     def tick(self, *, wait: bool = False) -> TickReport:
@@ -512,7 +542,7 @@ class MissionScheduler:
             report.reservations_quarantined = self._ledger.quarantine_stale_reservations(
                 older_than_seconds=self._cfg.budget_stale_seconds
             )
-            self._counters["reservations_quarantined"] += report.reservations_quarantined
+            self._bump("reservations_quarantined", report.reservations_quarantined)
         report.swept = self._sweep(now)
         if (
             self._cfg.retention_seconds is not None
@@ -607,6 +637,67 @@ class MissionScheduler:
         return {"abandoned": abandoned}
 
     # ------------------------------------------------------------------ observability
+    def report(self, *, window_seconds: float = 86400.0) -> dict[str, Any]:
+        """Read-only operational report built from existing tables and the live queue view.
+
+        Mission outcomes come from ``coordination_missions``; retries and conflicts from
+        ``mission_requests``; worker availability from ``worker_health``. Token and cost
+        attribution is NOT recomputed here: callers take it from the budget ledger's own
+        report, which is the source of truth. Counts are by state only; no identifiers or
+        user content are returned.
+        """
+        from ..clock import format_iso, parse_iso
+
+        # _now() returns an ISO-8601 string; the window is computed on the datetime and
+        # compared as ISO text, which sorts correctly for fixed-width UTC timestamps.
+        since = format_iso(parse_iso(self._now()) - timedelta(seconds=float(window_seconds)))
+        outcomes = {
+            str(r["status"]): int(r["n"])
+            for r in self._db.query_all(
+                "SELECT status, COUNT(*) AS n FROM coordination_missions "
+                "WHERE updated_at >= ? GROUP BY status",
+                (since,),
+            )
+        }
+        total = sum(outcomes.values())
+        finished = sum(outcomes.get(k, 0) for k in ("completed", "failed", "cancelled"))
+        failed = outcomes.get("failed", 0)
+        requests = {
+            (str(r["kind"]), str(r["state"])): int(r["n"])
+            for r in self._db.query_all(
+                "SELECT kind, state, COUNT(*) AS n FROM mission_requests "
+                "WHERE updated_at >= ? GROUP BY kind, state",
+                (since,),
+            )
+        }
+        workers = self._db.query_one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(lease_expiries), 0) AS expiries, "
+            "COALESCE(SUM(heartbeats), 0) AS beats FROM worker_health"
+        )
+        queue = self.status()
+        return {
+            "window_seconds": float(window_seconds),
+            "missions": {
+                "total": total,
+                "by_status": dict(sorted(outcomes.items())),
+                # Success is completed over every mission that reached a terminal state.
+                "success_ratio": (
+                    round(outcomes.get("completed", 0) / finished, 6) if finished else None
+                ),
+                "failure_ratio": round(failed / finished, 6) if finished else None,
+                "needs_reconciliation": outcomes.get("needs_reconciliation", 0),
+            },
+            "requests": {f"{kind}.{state}": n for (kind, state), n in sorted(requests.items())},
+            "workers": {
+                "tracked": int(workers["n"]) if workers else 0,
+                "lease_expiries": int(workers["expiries"]) if workers else 0,
+                "heartbeats": int(workers["beats"]) if workers else 0,
+            },
+            # The live queue view and counters come from status(); not recomputed here.
+            "queue": queue["queue"],
+            "counters": queue["counters"],
+        }
+
     def status(self) -> dict[str, Any]:
         now = self._now()
 

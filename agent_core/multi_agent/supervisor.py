@@ -46,6 +46,7 @@ from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..memory.permissions import MemoryActor
 from ..observability.metrics import MetricsRegistry
+from ..observability.mission_metrics import MissionMetrics
 from ..providers.intelligence import scope_key
 from .approval_gate import DelegationApprovalGate, GateDecision
 from .artifacts import ArtifactIntegrityError, ArtifactStore
@@ -576,6 +577,7 @@ class SupervisorAgent:
         self._recent_lock = threading.Lock()
         self._missions = mission_store
         self._metrics = metrics
+        self._mission_metrics = MissionMetrics(metrics)
         self._artifacts = artifacts
         self._model_router = model_router
         self._assistant = selection_assistant
@@ -814,6 +816,9 @@ class SupervisorAgent:
                 ),
                 status=status,
             )
+            # Emitted only after the CAS commit succeeded, so a stale write never counts.
+            if status is not None:
+                self._mission_transition(current.mission_id, status, trace_id=current.trace_id)
 
         if resume_mission_id is not None:
             self._missions_record(resume_mission_id, "resumed", {"restored_steps": len(results)})
@@ -1053,6 +1058,32 @@ class SupervisorAgent:
             raise ConflictError(
                 "a mission with this id already exists", details={"mission_id": coord_id}
             ) from exc
+
+    def _mission_transition(self, mission_id: str, status: str, *, trace_id: str | None) -> None:
+        """Record a committed mission status change: a bounded metric and an audit event.
+
+        The event carries ids and the status only. Step payloads and outputs never leave
+        the mission store through the audit log.
+        """
+        self._mission_metrics.mission_status(status)
+        event_by_status = {
+            MissionStatus.COMPLETED: EventType.MISSION_COMPLETED,
+            MissionStatus.FAILED: EventType.MISSION_FAILED,
+            MissionStatus.CANCELLED: EventType.MISSION_CANCELLED,
+            MissionStatus.NEEDS_RECONCILIATION: EventType.MISSION_RECONCILIATION_NEEDED,
+        }
+        event_type = event_by_status.get(status)
+        if event_type is None or self._events is None:
+            return
+        self._events.emit(
+            Event(
+                event_type=event_type,
+                aggregate_type="mission",
+                aggregate_id=mission_id,
+                trace_id=trace_id,
+                payload={"status": status},
+            )
+        )
 
     def _missions_record(self, mission_id: str, action: str, detail: dict[str, Any]) -> None:
         store = self._missions
@@ -1994,6 +2025,11 @@ class SupervisorAgent:
                 inventory=rows,
                 policy=ctx.selection_policy,
                 assistant=self._assistant,
+                attribution={
+                    "mission_id": ctx.coordination_id,
+                    "supervisor_id": self.supervisor_id,
+                    "role": step.required_role or "",
+                },
             )
             st.selections.append(decision.to_dict())
             if not decision.ordered_ids:

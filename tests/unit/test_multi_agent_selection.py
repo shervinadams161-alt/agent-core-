@@ -99,7 +99,7 @@ class _FixedAssistant:
         self.answer = answer
         self.calls = 0
 
-    def propose(self, *, step_id, capability, shortlist):  # type: ignore[no-untyped-def]
+    def propose(self, *, step_id, capability, shortlist, attribution=None):  # type: ignore[no-untyped-def]
         self.calls += 1
         return self.answer
 

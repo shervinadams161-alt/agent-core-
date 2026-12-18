@@ -19,7 +19,9 @@ from typing import Any
 from ..agents.service import RegisterAgentRequest
 from ..clock import format_iso
 from ..errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
+from ..events.contracts import Event, EventType
 from ..memory.permissions import MemoryActor
+from ..observability.mission_metrics import MissionMetrics
 from ..persistence.database import SqliteDatabase
 from .approval_gate import DelegationApprovalGate
 from .contracts import AwaitingWorker, DelegatedStep, TerminalDelegationError
@@ -104,7 +106,9 @@ class MissionDispatch:
         max_redispatch: int = 0,
         share: Callable[[Sequence[str], str], list[dict[str, Any]]] | None = None,
         distributed: Any | None = None,
+        metrics: Any | None = None,
     ) -> None:
+        self._m = MissionMetrics(metrics)
         self._mission_id = mission_id
         self._requests = requests
         self._registry = registry
@@ -207,6 +211,7 @@ class MissionDispatch:
                 )
             grant = self._grant_inputs(payload, recipient)
             self._open(step_id, recipient, grant)
+            self._m.retry("lease_lapsed")
             raise AwaitingWorker(recipient, "redispatched")
         if state == CANCELLED:
             raise TerminalDelegationError("assignment cancelled", code="assignment_cancelled")
@@ -305,6 +310,7 @@ class MissionService:
         artifacts: Any | None = None,
         artifact_ttl_seconds: float = 3600.0,
         distributed: Any | None = None,
+        metrics: Any | None = None,
     ) -> None:
         if max_active_missions < 1:
             raise ValidationError("max_active_missions must be positive")
@@ -312,6 +318,7 @@ class MissionService:
             raise ValidationError("max_redispatch must be zero or more")
         if artifact_ttl_seconds <= 0:
             raise ValidationError("artifact_ttl_seconds must be positive")
+        self._m = MissionMetrics(metrics)
         # Artifact grants made for a mission end with it (see _settle).
         self._artifacts = artifacts
         self._artifact_ttl = artifact_ttl_seconds
@@ -371,6 +378,7 @@ class MissionService:
         )
         if active is not None and int(active["n"]) >= self._max_active:
             # Backpressure: refuse rather than queue without bound.
+            self._m.conflict("capacity")
             raise ConflictError(
                 "mission capacity reached; retry after active missions finish",
                 details={"max_active_missions": self._max_active},
@@ -400,7 +408,29 @@ class MissionService:
             enqueue(conn, mission_id, now=now, priority=priority, deadline_at=deadline_at)
         if any(step.requires_approval for step in step_list):
             self._create_gate_context(mission_id)
+        self._m.event("created")
+        self._emit_lifecycle(EventType.MISSION_CREATED, mission_id, trace_id, {"steps": len(ids)})
         return mission_id
+
+    def _emit_lifecycle(
+        self, event_type: str, mission_id: str, trace_id: str | None, payload: dict[str, Any]
+    ) -> None:
+        """Audit a mission lifecycle event on the bus the request store already uses.
+
+        Ids and counts only. Step inputs, outputs, and payloads are never placed on the bus.
+        """
+        bus = getattr(self._requests, "_events", None)
+        if bus is None:
+            return
+        bus.emit(
+            Event(
+                event_type=event_type,
+                aggregate_type="mission",
+                aggregate_id=mission_id,
+                trace_id=trace_id,
+                payload=payload,
+            )
+        )
 
     def _create_gate_context(self, mission_id: str) -> None:
         """Approval-gated steps need a requester, session, and task to attach approvals to."""
@@ -531,6 +561,7 @@ class MissionService:
             max_redispatch=self._max_redispatch,
             share=self._share_for(mission_id),
             distributed=self._distributed,
+            metrics=self._m.registry,
         )
         # The mission row exists from ``create``; every run continues it durably. The background
         # scheduler may advance the same mission at the same moment. Its write wins the CAS and
@@ -577,6 +608,13 @@ class MissionService:
             # A cancelled mission is never due again.
             self._db.execute("DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,))
         self._settle(mission_id)
+        self._m.mission_status(MissionStatus.CANCELLED)
+        self._emit_lifecycle(
+            EventType.MISSION_CANCELLED,
+            mission_id,
+            mission.trace_id,
+            {"requests_cancelled": cancelled},
+        )
         self.publish(mission_id)
         return {
             "mission_id": mission_id,

@@ -114,6 +114,12 @@ class EventType:
     COORDINATION_STARTED = "coordination.started"
     COORDINATION_COMPLETED = "coordination.completed"
     MISSION_REQUEST_CHANGED = "mission.request_changed"
+    # Mission lifecycle (ids, statuses, and counts only; never step payloads or outputs).
+    MISSION_CREATED = "mission.created"
+    MISSION_COMPLETED = "mission.completed"
+    MISSION_FAILED = "mission.failed"
+    MISSION_CANCELLED = "mission.cancelled"
+    MISSION_RECONCILIATION_NEEDED = "mission.reconciliation_needed"
     APPROVAL_STATE_CHANGED = "approval.state_changed"
     DELEGATION_STATE_CHANGED = "delegation.state_changed"
     DELEGATION_REASSIGNED = "delegation.reassigned"
@@ -170,6 +176,13 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.TOOL_DISABLED,
         EventType.EXTENSION_ACTIVATED,
         EventType.EXTENSION_DEACTIVATED,
+    ),
+    "missions": (
+        EventType.MISSION_CREATED,
+        EventType.MISSION_COMPLETED,
+        EventType.MISSION_FAILED,
+        EventType.MISSION_CANCELLED,
+        EventType.MISSION_RECONCILIATION_NEEDED,
     ),
     "approvals": (
         EventType.APPROVAL_REQUESTED,

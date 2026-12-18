@@ -2622,6 +2622,26 @@ def build_router(container: Container) -> Router:
         scheduler = _require_service(container.mission_scheduler, "mission_scheduler")
         return json_response(scheduler.status())
 
+    def mission_report(request: Request) -> Response:
+        require_operator(container, request)
+        scheduler = _require_service(container.mission_scheduler, "mission_scheduler")
+        window = request.query_one("window_seconds") or "86400"
+        try:
+            seconds = float(window)
+        except ValueError as exc:
+            raise ValidationError("window_seconds must be a number") from exc
+        if not 60.0 <= seconds <= 31_536_000.0:
+            raise ValidationError("window_seconds must be between 60 and 31536000")
+        report = scheduler.report(window_seconds=seconds)
+        # The budget ledger is the source of truth for token and cost attribution.
+        # Spend is optional: without a ledger the operational counts remain valid, and the
+        # spend section says so explicitly instead of failing the whole report.
+        if container.budget_ledger is None:
+            report["spend"] = {"available": False, "reason": "budget ledger is not configured"}
+        else:
+            report["spend"] = {"available": True, **container.budget_ledger.report()}
+        return json_response(report)
+
     # -- Peer collaboration: conversations, handoffs, artifact grants ----------
     # Agents collaborate only inside a persisted conversation. Participation, the open state,
     # deadlines, turn budgets, rate limits, and size limits are enforced by AgentMessageBus.
@@ -2905,6 +2925,8 @@ def build_router(container: Container) -> Router:
         )
 
     router.add("POST", "/v1/missions", create_mission)
+    # Literal before parameterised: the router is first-match in insertion order.
+    router.add("GET", "/v1/missions/report", mission_report)
     router.add("GET", "/v1/missions/{mission_id}", get_mission)
     router.add("POST", "/v1/missions/{mission_id}/run", run_mission)
     router.add("POST", "/v1/missions/{mission_id}/cancel", cancel_mission)

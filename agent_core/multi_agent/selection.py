@@ -349,6 +349,7 @@ def choose_team(
     inventory: Sequence[tuple[str, str | None]],
     policy: SelectionPolicy,
     assistant: SelectionAssistant | None = None,
+    attribution: Mapping[str, str] | None = None,
 ) -> SelectionDecision:
     """Rank the eligible candidates for one step and explain the result."""
     excluded = tuple(
@@ -383,7 +384,10 @@ def choose_team(
             proposal: str | None = None
             try:
                 proposal = assistant.propose(
-                    step_id=step_id, capability=capability, shortlist=shortlist
+                    step_id=step_id,
+                    capability=capability,
+                    shortlist=shortlist,
+                    attribution=attribution,
                 )
             except Exception:
                 # The reason is generic on purpose: an error text may carry provider detail.
@@ -424,6 +428,7 @@ class SelectionAssistant(Protocol):
         step_id: str,
         capability: str,
         shortlist: Sequence[ScoredCandidate],
+        attribution: Mapping[str, str] | None = None,
     ) -> str | None: ...
 
 
@@ -450,6 +455,9 @@ def parse_proposal(text: str) -> str | None:
     return value.strip()
 
 
+_ATTRIBUTION_KEYS = frozenset({"mission_id", "supervisor_id", "role"})
+
+
 class RouterSelectionAssistant:
     """A :class:`SelectionAssistant` backed by the existing :class:`ModelRouter`.
 
@@ -474,6 +482,7 @@ class RouterSelectionAssistant:
         step_id: str,
         capability: str,
         shortlist: Sequence[ScoredCandidate],
+        attribution: Mapping[str, str] | None = None,
     ) -> str | None:
         from ..providers.base import ModelMessage, ModelRequest
 
@@ -490,7 +499,13 @@ class RouterSelectionAssistant:
             provider=self._provider,
             model=self._model,
             max_output_tokens=64,
-            metadata={"purpose": "agent_selection", "step_id": step_id},
+            # Attribution keys (mission_id, supervisor_id, role) make the router charge this
+            # spend to the same ledger scopes the supervisor's admission check gates on.
+            metadata={
+                **{k: v for k, v in (attribution or {}).items() if k in _ATTRIBUTION_KEYS},
+                "purpose": "agent_selection",
+                "step_id": step_id,
+            },
         )
         result = self._router.generate(request)
         return parse_proposal(result.response.content)

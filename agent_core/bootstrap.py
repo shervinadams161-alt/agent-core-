@@ -571,6 +571,7 @@ def build_container(
         events=events,
         clock=lambda: format_iso(clock.now()),
         lease_seconds=settings.mission_worker_lease_seconds,
+        metrics=metrics,
     )
     distributed = None
     if settings.distributed_dispatch_enabled:
@@ -599,6 +600,7 @@ def build_container(
         mission_store=mission_store,
         clock=lambda: format_iso(clock.now()),
         distributed=distributed,
+        metrics=metrics,
         max_active_missions=settings.mission_max_active,
         max_redispatch=settings.mission_max_redispatch,
     )
@@ -608,6 +610,7 @@ def build_container(
         requests=mission_requests,
         store=mission_store,
         distributed=distributed,
+        metrics=metrics,
         registry=supervisor.registry,
         budget_ledger=budget_ledger,
         artifact_store=artifact_store,

@@ -826,6 +826,14 @@ ROUTES: tuple[RouteSpec, ...] = (
     ),
     _route(
         "GET",
+        "/v1/missions/report",
+        "operator only: read-only mission outcomes, success and failure ratios, request and "
+        "worker counts, queue state, counters, and budget-ledger spend",
+        "missions",
+        auth="operator",
+    ),
+    _route(
+        "GET",
         "/v1/missions/{mission_id}",
         "operator only: mission status and per-step assignment state",
         "missions",

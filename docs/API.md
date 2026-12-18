@@ -1362,6 +1362,22 @@ Scheduler state for one process: whether it is running, its queue depth, counter
 failed, quarantined, leases expired, takeovers, reservations quarantined, pruned missions),
 the last prune, and worker health per agent. Read-only.
 
+### `GET /v1/missions/report` — operator only
+
+Read-only operational report. Query: optional `window_seconds` (60 to 31536000, default
+86400), which bounds the outcome and request counts by `updated_at`.
+
+Returns `missions` (total, `by_status` for `active`, `completed`, `failed`, `cancelled`,
+`needs_reconciliation`, `success_ratio` and `failure_ratio` over terminal missions only, and
+`needs_reconciliation`), `requests` (counts by `kind.state`), `workers` (tracked workers,
+lease expiries, heartbeats), `queue` and `counters` (the live scheduler view, the same data as
+`GET /v1/mission-scheduler`), and `spend`.
+
+`spend` is the budget ledger's own report, taken unchanged, with `available: true`. When no
+budget ledger is configured it is `{"available": false, "reason": ...}` and the operational
+counts are still returned. Counts describe state only; the report returns no identifiers or
+payloads.
+
 ### `GET /v1/approvals/{approval_id}/history`
 
 Every state change of one approval, from the persisted event log.

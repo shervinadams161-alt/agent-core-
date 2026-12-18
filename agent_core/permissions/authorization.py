@@ -88,6 +88,7 @@ class AuthorizationPolicy:
         ("POST", "/v1/missions/{mission_id}/steps/{step_id}/handoffs"): "mission:work",
         ("POST", "/v1/missions/{mission_id}/steps/{step_id}/heartbeat"): "mission:work",
         ("GET", "/v1/mission-scheduler"): "supervisor:coordinate",
+        ("GET", "/v1/missions/report"): "supervisor:coordinate",
         # Mission 5: approval lifecycle.
         ("GET", "/v1/approvals/{approval_id}/history"): "tasks:read",
         ("POST", "/v1/approvals/{approval_id}/cancel"): "operator:admin",
