@@ -202,6 +202,49 @@ as model intelligence or calibrated confidence.
 - **Production deployment automation / multi-process worker pools** — one
   in-process worker; no leases, heartbeats or distributed queue.
 
+## Mission-backed plan limitations (Mission 1)
+
+Scope: `execution_mode = "mission"` only. `sequential` and `dag` are unchanged.
+
+1. **Opt-in and all-delegated only.** A mission plan must delegate every step. A mixed
+   plan (some steps delegated, some not) is refused, not split. Use `dag` for mixed
+   plans.
+2. **No mid-plan replan.** Dynamic replanning refuses mission plans. `revise` is refused
+   while a plan is `executing`, and a finished plan is terminal.
+3. **Token and cost budgets are not enforced on the mission path.** Only the plan's time
+   limit maps to the mission deadline. `max_tokens` and `max_cost_usd` are stored but
+   not charged against mission execution.
+4. **At-least-once, not exactly-once.** A step can be dispatched more than once after a
+   crash or lease expiry. The mission marks a non-idempotent expired assignment as an
+   uncertain outcome for reconciliation, and it does not re-run it. Exactly-once
+   external effects require a worker-side idempotency key that the external system
+   enforces. The platform does not provide one.
+5. **Crash window in the link write.** The check, mission creation, and link insert
+   share one database transaction, so concurrent starts create one mission. A crash
+   that interrupts the transaction rolls all three back together, so no orphan is left
+   behind.
+6. **Approval expiry is not tested end to end on the mission path.** Approvals use the
+   existing `approval_ttl_seconds`, and an expired approval is treated as denied. This
+   has not been exercised for a mission-plan step.
+7. **The mirror is a read model.** Plan status is rebuilt from the mission on each change.
+   A plan read between a mission write and its observer call can briefly show the older
+   status. Reads after the change are consistent.
+8. **Intermittent test failure, not reproduced.** `test_plain_text_step_output_is_not_evidence_on_a_plan`
+   (decision integration) failed once in a full-suite run and passed on rerun, in
+   isolation (three runs), and in its whole file (three runs). The likely cause is
+   shared worker-capacity or failure-rate state that the selector reads, but this was
+   not confirmed. It is recorded here rather than hidden.
+9. **Worker identity.** A worker is an agent that holds the tool grant and capability
+   the verifier checks, and it reports results with a scoped `mission:work` token issued
+   by the server. The process test uses that path. Worker identity is only as strong as
+   the operator's token issuance; the platform does not verify the worker's host.
+
+Test evidence: unit tests in `tests/unit/test_mission_plan_bridge.py` (11), and
+process-level tests in `tests/integration/test_mission_plan_process.py` (3), which
+SIGKILL a real server, restart it on the same database, and verify the mission and link
+survive, that a worker result is accepted after the restart, and that two processes
+executing one plan create one mission. These are process-tested, not simulated.
+
 ## Provider and routing limitations
 
 - **Three providers** — `mock`, `anthropic` and `gemini`. Other vendors are

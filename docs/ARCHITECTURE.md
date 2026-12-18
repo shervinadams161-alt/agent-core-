@@ -379,6 +379,38 @@ levels existed backfill to the conservative level).
 - A configuration write (`AgentRepository.update_config`) is column-scoped:
   it never touches `status`, which stays compare-and-set.
 
+### Mission-backed plan execution (Mission 1)
+
+A plan with `execution_mode = "mission"` runs as one durable mission. The layering
+is:
+
+```
+plan API ──► PlanExecutor ──► MissionPlanBridge ──► MissionService.create / run
+                                    ▲                        │
+                                    │ observer (after each   ▼
+                                    │ state change)     MissionScheduler
+                                    └──── mirror ◄──── (the only advancer)
+```
+
+Rules that the code enforces:
+
+* **One advancer.** Only `MissionScheduler` advances a mission after its first
+  start. The bridge calls `MissionService.run` once to start it. It never runs a
+  step, and it has no timer of its own.
+* **One state machine per execution.** The mission row is the authority. The plan's
+  step runs and plan status are a read model, rebuilt from the mission each time it
+  changes. They are written only through the store's compare-and-set.
+* **One link.** `plan_missions` (migration 19) maps `(plan_id, revision)` to exactly
+  one mission. The check, the mission creation, and the link insert run in one
+  `BEGIN IMMEDIATE` transaction, so concurrent starts in one process or across
+  processes create one mission.
+* **Approval goes through the mission.** A step whose tool requires approval uses the
+  existing `DelegationApprovalGate`. The bridge does not implement its own gate.
+
+What this does not change: `sequential` and `dag` plans keep their existing paths.
+The mission layer is not the only route for delegated work. It is the route a plan
+opts into.
+
 ### Responsibility of each module
 
 | Module | Responsibility | Does **not** do |
@@ -396,7 +428,7 @@ levels existed backfill to the conservative level).
 | `providers/` | `ModelProvider` protocol, request/response models, `MockProvider`, `AnthropicProvider`, `GeminiProvider` (Google AI Studio; both stdlib HTTP + SSE), `ProviderRegistry` with health, `ModelRouter` (deterministic selection, capabilities, explicit fallback, bounded retries), retry policy, HTTP transport abstraction | Contain agent/task business rules; decide permissions |
 | `context/` | Phase 1 structural `ExecutionContext` + Phase 2 `ModelContextBuilder` (token budget, truncation strategies, secret redaction) | Persist state; call providers |
 | `tasks/proposals.py` | Persist model tool-call proposals, ordered per task, CAS status transitions, cancellation | Execute proposals |
-| `planning/` | Multi-step planning engine: verified plans (`spec.py`, deterministic `verifier.py`), deterministic/model planners with bounded repair (`planner.py`), `PlanGraph` over the reasoning `DependencyGraph` (`graph.py`), SQLite plan/step store (`store.py`, migrations v8–v10), sequential task compilation (`execution.py`), bounded DAG scheduling (`dag_executor.py`), success-preserving atomic replanning (`replanning.py`), goal/evaluation contracts and plan budgets; see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) and [`ADVANCED_ARCHITECTURE.md`](ADVANCED_ARCHITECTURE.md) | Execute tools directly; bypass the permission/approval gate; maintain a second task runtime |
+| `planning/` | Multi-step planning engine: verified plans (`spec.py`, deterministic `verifier.py`), deterministic/model planners with bounded repair (`planner.py`), `PlanGraph` over the reasoning `DependencyGraph` (`graph.py`), SQLite plan/step store (`store.py`, migrations v8–v10), sequential task compilation (`execution.py`), bounded DAG scheduling (`dag_executor.py`), mission-backed execution that mirrors one durable mission per plan revision (`mission_bridge.py`), success-preserving atomic replanning (`replanning.py`), goal/evaluation contracts and plan budgets; see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) and [`ADVANCED_ARCHITECTURE.md`](ADVANCED_ARCHITECTURE.md) | Execute tools directly; bypass the permission/approval gate; maintain a second task runtime |
 | `observability/` | Structured JSON logger, centralized redaction (`redaction.py`), request identity (`context.py`), `Tracer` with trace ids and timed spans, in-process metrics + Prometheus exposition (`metrics.py`), persisted statistics (`statistics.py`), rate limiter (`ratelimit.py`), diagnostics (`diagnostics.py`) | Ship to external collectors; hold domain state |
 | `api/` | Versioned `/v1` HTTP surface, request id, rate limit, auth, body-size limit, paging (`pagination.py`), declarative route table + OpenAPI (`openapi.py`), JSON error mapping, CLI | Contain domain logic |
 | `lifecycle/` | Immutable transition tables + `StateMachine.require` | Mutate entities |

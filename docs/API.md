@@ -949,13 +949,19 @@ indistinguishable from a missing one (`404`).
  "rationale": "optional rationale for explicit steps",
  "agent_id": "agt_…", "session_id": "ses_…",
  "provider": "optional model provider hint", "model": "optional model hint",
- "execution_mode": "sequential | dag", "max_concurrent": 4,
+ "execution_mode": "sequential | dag | mission", "max_concurrent": 4,
  "auto_replan": false,
  "max_plan_tokens": 0, "max_plan_cost_usd": null, "max_plan_seconds": null,
  "goal_spec": {"constraints": ["…"], "success_criteria": ["…"]},
  "success_criteria": [{"type": "all_steps"}],
  "require_clarification": false}
 ```
+
+`execution_mode = "mission"` runs every step as one durable mission. Each step
+must name a `capability`; a plan with an undelegated step is refused with
+`validation_error`. Execution returns `200` with the plan's mirrored status, and
+the scheduler advances the mission. See [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) (section "Mission-backed execution")
+for the lifecycle and limits. Status: implemented and HTTP-integrated; process-tested.
 
 `execution_mode = "dag"` enables dependency scheduling.  Steps may also carry
 `capability` (a worker capability) or `agent_id` (a specific worker) for
@@ -1081,7 +1087,9 @@ current revision when omitted): `200 {"plan_id", "revision", "steps": [...],
 "count"}`.  Each row includes `status` (`pending`, `running`, `succeeded`,
 `failed`, `blocked`, `skipped`, `cancelled`, `waiting_approval`,
 `retry_scheduled`), task/agent/approval linkage, checkpointed `output`,
-structured `error`, `attempts`, timestamps and `preserved`.
+structured `error`, `attempts`, timestamps and `preserved`.  The response also
+carries `mission_id`: the durable mission that executes this revision for a
+`mission` plan, or `null` for `sequential` and `dag` plans.
 
 ### `POST /v1/plans/{plan_id}/replan`
 

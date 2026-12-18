@@ -23,6 +23,23 @@
    - approval gates consume an approval at the commit point, just before the worker runs. A failure before the worker starts restores it. A worker that started and then failed leaves it consumed, and a release refused after expiry also leaves it consumed. The expiry branch of the release has no direct test.
 8. **Multi-agent: limits of the guarantees**: a worker thread cannot be killed, so an expired step may complete in the background (reported as unknown outcome); the bus is default-deny in bootstrap, but `history()` is not filtered by reader, so any caller can read every message; a bare bus built outside bootstrap is default-permissive unless `default_deny=True`; the in-process capacity model covers one process only; the artifact store is local-filesystem only and is not shared across nodes.
 
+## Mission-backed plan limitations (Mission 1)
+
+Scope: `execution_mode = "mission"` only. Full detail is in
+[`LIMITATIONS.md`](LIMITATIONS.md#mission-backed-plan-limitations-mission-1).
+
+1. **Opt-in, all-delegated.** Mixed plans are refused. Use `dag` for mixed plans.
+2. **No replan or revise of a mission plan** while it is executing. Dynamic replanning
+   refuses mission plans.
+3. **Plan token and cost budgets are not enforced** on the mission path. Only the time
+   limit maps to the mission deadline.
+4. **At-least-once dispatch.** Exactly-once external effects need a worker-side
+   idempotency key that the external system enforces. The platform does not provide one.
+5. **Approval expiry on the mission path is not tested end to end.**
+6. **One intermittent decision-integration failure** (`test_plain_text_step_output_is_not_evidence_on_a_plan`)
+   failed once in a full-suite run and passed on rerun. Not reproduced; the likely cause is
+   shared selector state, not confirmed.
+
 ## Reasoning and planning limitations (PR #7)
 
 **Reviewed:** 2026-12-17. This file describes current technical gaps, not a roadmap promise. The reasoning upgrade reuses the existing planning/runtime systems; it does not claim general autonomy.

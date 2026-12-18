@@ -327,7 +327,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/REPOSITORY_INVESTIGATION.md`](docs/REPOSITORY_INVESTIGATION.md) | baseline investigation: architecture, findings and evidence |
 | [`docs/TECHNICAL_RESEARCH.md`](docs/TECHNICAL_RESEARCH.md) | technical research behind the remediation decisions |
 | [`docs/REMEDIATION_PLAN.md`](docs/REMEDIATION_PLAN.md) | remediation plan, executed changes and verification |
-| [`docs/PLANNING_ENGINE.md`](docs/PLANNING_ENGINE.md) | multi-step planning engine: verified DAG plans, deterministic verifier, bounded repair, gates, API |
+| [`docs/PLANNING_ENGINE.md`](docs/PLANNING_ENGINE.md) | multi-step planning engine: verified DAG plans, deterministic verifier, bounded repair, gates, API; `execution_mode = "mission"` runs a plan as one durable mission (implemented, HTTP-integrated, process-tested; see the limitations in [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md)) |
 | [`docs/MULTI_AGENT_ARCHITECTURE.md`](docs/MULTI_AGENT_ARCHITECTURE.md) | multi-agent coordination: lifecycle, selection, capacity, failure rules, verification, limits and known gaps |
 | [`docs/ARTIFACTS_AND_SHARED_MEMORY.md`](docs/ARTIFACTS_AND_SHARED_MEMORY.md) | namespaced shared memory and the artifact store: storage contracts, access model, lifecycle, migration 13, acceptance matrix and limits |
 | [`docs/RECOVERY.md`](docs/RECOVERY.md) | mission checkpoints (schema v2), crash recovery, idempotency keys, uncertain-outcome reconciliation, recovery history, and the test split (process-level vs simulated) |

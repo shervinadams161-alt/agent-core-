@@ -1324,7 +1324,7 @@ class PlanningService:
         if plan.execution_mode != "dag":
             raise ValidationError(
                 "dynamic replanning requires execution_mode='dag'; "
-                "use revise for a sequential plan",
+                "use revise for a sequential plan (mission plans cannot be replanned)",
                 details={"plan_id": plan.id, "execution_mode": plan.execution_mode},
             )
         # Make the replanner's baseline include invocations that may have
