@@ -1,11 +1,13 @@
-# Multi-agent acceptance matrix (historical audit + Mission 1 and Mission 2 addenda)
+# Multi-agent acceptance matrix (historical audit + Mission 1, 2, and 4 addenda)
 
 > **Historical snapshot:** sections 1–9 describe the Mission 7 audit at commit `bfd3c26`.
 > They are retained as audit evidence, not as current branch status. The Mission 1 addendum at
 > the end records the DAG-review integration completed on 2026-12-18. The Mission 2 addendum
 > supersedes the historical coordination-approval and distributed-dispatch gaps, including the
-> statement that `/v1/supervisor/coordinate` lacks an approval gate. Current open boundaries are
-> in [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md).
+> statement that `/v1/supervisor/coordinate` lacks an approval gate. The Mission 4 addendum below
+> supersedes stale row-level statements about planning, collaboration routes, and route counts.
+> Current open boundaries are in [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md) and the
+> [Mission 4 final report](MISSION4_FINAL_REPORT.md).
 
 This matrix maps each requirement to the code and tests that back it. It separates what is
 verified at runtime from what is only a library API. It records what is simulated, what runs
@@ -29,11 +31,11 @@ calls in tests use the mock provider.
 | Step | Status | Implementation | Tests | Notes |
 |---|---|---|---|---|
 | Mission creation | Verified (HTTP) | `multi_agent/missions.py` `MissionService.create`; `POST /v1/missions` | `tests/integration/test_mission_http_process.py` (process) | Durable mission row |
-| Task analysis | Not built on this branch | Planning lives in PR #7 (`agent_core/planning/*`), not merged | None on this branch | See section 6 |
+| Task analysis | Historical snapshot only; superseded by Mission 4 | Planning lived in PR #7 at the snapshot; it is now merged and wired through `agent_core/planning/*` | Current planning/DAG/mission tests are listed in the Mission 4 addendum | See the Mission 4 addendum below |
 | Specialist selection | Verified (library) | `multi_agent/registry.py` `select`; `multi_agent/selection.py` | `tests/unit/test_multi_agent_selection.py` (21) | Deterministic ordering; optional model assist, validated and shortlisted |
 | Model routing | Verified (library) | `multi_agent/model_routing.py` `route_step`; `providers/router.py` `ModelRouter` | `test_multi_agent_selection.py`; mock provider only | Fails closed on unavailable preference |
 | Delegation | Verified (HTTP) | `multi_agent/requests.py` assignments; `MissionDispatch` | `test_mission_http_process.py`, `test_mission_external_workers.py` | External worker over HTTP with `mission:work` token |
-| Agent collaboration (peer messages) | Partial | `multi_agent/bus.py`, `multi_agent/conversations.py` | Existing bus security tests; no dedicated Mission 5 collaboration tests | **No HTTP routes.** See section 3 |
+| Agent collaboration (peer messages) | Historical snapshot: partial; superseded for the persisted conversation HTTP surface | `multi_agent/bus.py`, `multi_agent/conversations.py` | Existing bus security and collaboration HTTP tests | The raw bus `history()` view remains internal; see section 3 and the Mission 4 addendum |
 | Independent review | Verified (library) | `multi_agent/review.py`; Mission 2 exclusion rules | `test_multi_agent_review*.py` | Mission 2 reviewer exclusion reasons (self-review, duplicate reviewer, and others) |
 | Evidence comparison, consensus | Verified (library) | `multi_agent/consensus.py`, `decision.py` | `test_multi_agent_consensus.py`, `test_multi_agent_decision*.py` | |
 | Conflict resolution | Verified (library) | Review and consensus paths | `test_multi_agent_review_lifecycle.py` | |
@@ -221,3 +223,17 @@ No live-provider or production multi-host claim is added. SIGKILL coverage inclu
 coordination approval and gated distributed assignment restart; it is not a blanket exactly-once
 external-side-effect guarantee for every adapter. Arbitrary caller-supplied Python callbacks remain
 outside the governed canonical tool adapter and are not claimed to be approval-safe.
+
+## Mission 4 final consolidation addendum (2026-12-18)
+
+The following rows are the current audit disposition and supersede conflicting historical row text:
+
+| Historical row / claim | Current status | Evidence and boundary |
+|---|---|---|
+| “Task analysis — not built / PR #7 not merged” | **Superseded: implemented and offline-tested** | `agent_core/planning/` is on merged `main`; `PlanningService`, verified DAG execution, and the mission adapter are wired in `bootstrap.py`. This is not a claim of general autonomous planning. |
+| “Agent collaboration — no HTTP routes” | **Superseded for the persisted peer/conversation surface** | Conversation, message, handoff, artifact-grant, and related routes are registered and authorized. The raw in-process bus `history()` view remains internal; use participant-scoped reads. |
+| Route/scope counts from the historical snapshot | **Superseded by the exact current inventory** | PR #12 has 124 router/OpenAPI operations, 121 non-public routes, 29 operator routes, and 121 explicit scope entries with no missing or stale keys. |
+| Container shutdown ownership | **Fixed in this candidate** | `Container.close()` now stops the mission scheduler before closing SQLite; `test_container_close_stops_the_scheduler` covers the regression. |
+| Full multi-agent production integration | **Not claimed** | Offline HTTP/process recovery passes, but live providers, multi-host deployment, exactly-once external effects, and production hardening remain separate verification scopes. |
+
+The detailed current limitations are in [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md); the exact test and CI evidence is in [`MISSION4_FINAL_REPORT.md`](MISSION4_FINAL_REPORT.md).

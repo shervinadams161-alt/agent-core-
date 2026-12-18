@@ -1,5 +1,10 @@
 # Architecture
 
+> **Mission 4 reconciliation (2026-12-18).** The canonical wiring and current
+> limitations are audited in [`INTEGRATION_STATUS.md`](INTEGRATION_STATUS.md)
+> and [`MISSION4_FINAL_REPORT.md`](MISSION4_FINAL_REPORT.md). Earlier phase
+> notes are historical context, not a claim of production readiness.
+
 > **Phase 3 note (2026-12-14).** This document describes the Phase 1/2
 > architecture that this branch builds on. The management-core audit
 > (`docs/MANAGEMENT_CORE_AUDIT.md`) and the Phase 3 roadmap
@@ -488,10 +493,14 @@ builds a `Container` holding: `settings`, `db`, `uow`, `registry`, `events`,
 `conversation`, `proposals`, `model_context_builder`, `model_runner`, in
 Phase 3 `steps`, `queue`, `worker`, and in Increments 4–5 `metrics`,
 `statistics`, `rate_limiter` (`None` when disabled), `diagnostics` and
-`agent_lifecycle`. It registers the API token, the operator key and the
-provider keys as redaction secrets, and `close()` stops a running worker
-before closing the unit of work. Services accept their collaborators as
-constructor arguments:
+`agent_lifecycle`. It also wires the durable mission store/service/scheduler,
+knowledge, artifact/shared-memory, planning, workflow, budget, and evaluation
+services. The optional distributed dispatcher is injected into the mission
+service and scheduler (and is available as `container.missions.distributed`);
+it is not a second, disconnected runtime. It registers the API token, the
+operator key and the provider keys as redaction secrets, and `close()` stops
+the mission scheduler and any running worker before closing the unit of work.
+Services accept their collaborators as constructor arguments:
 
 - repositories are Protocols (`AgentRepository`, `TaskRepository`, …) so the
   storage engine can be replaced;
@@ -650,7 +659,7 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   sessions are `NULL` and never expire).
 - `approvals` gains `risk` (migration v5; `NOT NULL DEFAULT 'high'`, so
   approvals created before risk levels existed backfill to the conservative
-  level). Migration 21 adds `binding_json` and `consumption_token`, plus
+  level). Migration 22 adds `binding_json` and `consumption_token`, plus
   `mission_requests.approval_id` and `approval_binding_json`; migration 23 adds
   the durable `coordination_gate_contexts` owner mapping. The consumption token
   is internal and is cleared after a durable assignment commits.
@@ -713,15 +722,18 @@ See [DISTRIBUTED_TRANSPORT.md](DISTRIBUTED_TRANSPORT.md) for guarantees, securit
 - **Multi-agent coordination**: task `depends_on` may cross agents, so one
   agent's task can wait for another agent's task to succeed; an agent runs at
   most `AGENT_CORE_AGENT_MAX_CONCURRENT_TASKS` tasks at once and different
-  agents run concurrently in the worker. Delegation, agent-to-agent messaging
-  and shared planning are still not implemented.  The planning control plane
-itself now supports verified DAG scheduling and bounded replanning; it is not
-an unbounded autonomous loop.
+  agents run concurrently in the worker. Capability-based delegation, persisted
+  peer conversations, durable missions, namespaced shared memory, artifacts,
+  review/consensus, and mission-backed planning are implemented on their
+  documented canonical paths. They are bounded coordination mechanisms, not an
+  unbounded autonomous loop; see [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md)
+  and [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md) for the remaining
+  isolation and recovery boundaries.
 
 
 ## Deep Integration & Architecture Repair (Phase 2)
 
-The unified `agent_core` runtime connects all subsystems into one canonical execution pipeline wired in `agent_core/bootstrap.py`:
+The unified `agent_core` runtime wires the canonical local execution paths in `agent_core/bootstrap.py`; optional and library-only boundaries are listed below and in the Mission 4 integration report rather than implied to be production-deployed:
 
 - **Persistence (SQLite Migration v6 — `deep_integration_persistence`)**: Adds `tool_idempotency`, `workflows`, and `goals` tables alongside existing `agents`, `sessions`, `tasks`, `task_steps`, `approvals`, `memories`, and `audit_logs`.
 - **Reasoning-to-Execution (`agent_core/reasoning/bridge.py`)**: `ReasoningOrchestrationBridge` compiles dependency-ordered `Plan` graphs into canonical `TaskService` step plans, validates every step against `ToolRegistry` and `AgentService` `allowed_tools`, rejects unregistered/unauthorized capabilities, and updates `GoalManager` via `execute_plan_via_runtime(...)`.

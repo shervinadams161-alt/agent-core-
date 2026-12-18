@@ -1,5 +1,9 @@
 # Mission 1 DAG-review integration report
 
+> **Historical audit context:** the PR states in the audit-boundary bullets below were true when that
+> audit ran. PRs #7 and #8 have since merged into `main`; see the Mission 4 final report for the
+> current repository inventory and exact verification evidence.
+
 **Current status (2026-12-18): integrated and accepted for the offline DAG-review scope.**
 The gaps found by the original audit are closed on this branch. Original DAG steps remain
 canonical tasks; the review adapter enters `MissionService.run`, persists both policies and

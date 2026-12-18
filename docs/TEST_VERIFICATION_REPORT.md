@@ -1,5 +1,9 @@
 # Test Verification Report
 
+> **Historical report:** the counts below describe an earlier snapshot (1,633 passed). They are not
+> the Mission 4 result. Current exact-tree results and CI evidence are in
+> [`MISSION4_FINAL_REPORT.md`](MISSION4_FINAL_REPORT.md).
+
 ## Scope & Environment
 - **Execution Mode**: 100% offline deterministic test suite using local SQLite databases, stub/mock providers, and `ApiServer` in-process HTTP dispatch.
 - **External APIs**: Zero live calls to Gemini, Anthropic, OpenAI, or any external service; no real API keys used or required.

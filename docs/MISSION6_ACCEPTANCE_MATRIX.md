@@ -1,9 +1,10 @@
-# Mission 6 acceptance matrix (historical audit + Mission 1 and Mission 2 addenda)
+# Mission 6 acceptance matrix (historical audit + Mission 1, 2, and 4 addenda)
 
 > **Historical snapshot:** this matrix was checked at commit `0050955`. Rows and findings that
 > describe missing durable review or approval gates are historical. The Mission 1 addendum records
 > the DAG-review implementation; the Mission 2 addendum records the current exact-binding,
-> coordination, distributed-dispatch, expiry, revocation, and restart behavior.
+> coordination, distributed-dispatch, expiry, revocation, and restart behavior. The Mission 4
+> addendum below records the final route, lifecycle, and verification reconciliation.
 
 Requirement-to-code-to-test mapping for multi-agent observability, operational reporting,
 and documentation consistency. Each row was checked against source and collected test
@@ -96,3 +97,20 @@ live-provider verification.
   `test_distributed_mission_process.py`, and `test_mission_http_process.py`.
 - **Boundary:** no live-provider or production multi-host verification is claimed, and at-least-once
   delivery is not exactly-once external execution.
+
+## Mission 4 final consolidation addendum (2026-12-18)
+
+- **Current route inventory:** the PR #12 candidate has 124 router/OpenAPI operations, 121 non-public
+  routes, 29 operator routes, and 121 explicit scope entries with no missing or stale keys. Historical
+  numeric counts in rows and findings are not current.
+- **Rows 14 and 22:** superseded for the implemented DAG-review and explicit coordination-approval
+  paths by the Mission 1 and Mission 2 addenda. They are not evidence that those paths remain absent.
+- **Row 23:** remains library-only for the low-level distributed node transport; there is no HTTP node
+  registration/heartbeat/lease/complete/fail surface. Local SQLite transport and independent-process
+  fencing tests do not establish multi-host or production-broker readiness.
+- **Lifecycle ownership:** `Container.close()` now stops the mission scheduler before closing SQLite;
+  the regression is `test_container_close_stops_the_scheduler`.
+- **Verification boundary:** the exact offline suites, vertical slice, migration/restart checks,
+  formatting/lint, mypy, and dependency/secret checks are recorded in
+  [`MISSION4_FINAL_REPORT.md`](MISSION4_FINAL_REPORT.md). Nineteen opt-in live-provider tests remain
+  skipped; no production multi-host claim is made.

@@ -1,69 +1,116 @@
 # Remaining Limitations & Honest Scope
 
-1. **Branch / delivery scope**: Mission 2 is delivered on `arena/6b47cc6e-agent-core` against fetched `main` `8f562777e666932b0fa767eb1294b0f31734aebd`. The pre-existing dirty Mission 2 checkout was preserved. Live PR state and head SHA are authoritative; no merge is claimed by this document.
-2. **Live Provider Verification**: `AnthropicProvider` and `GeminiProvider` live API calls were **NOT EXECUTED** (`SKIPPED` in offline CI) because outbound network and real API credentials are unavailable in this environment.
-3. **Process/Container Sandboxing**: Tool and extension execution runs in-process with `ToolIdempotencyStore` and `ToolHealthMonitor`, not inside OS-level containers/seccomp/cgroups.
-4. **Distributed Multi-Node Workers**: `WorkflowEngine` and `TaskWorker` use bounded local concurrency (`ThreadPoolExecutor` + SQLite), not a multi-node distributed broker.
-   - Mission steps can be delivered to bound worker nodes on one host through the durable transport (`docs/DISTRIBUTED_TRANSPORT.md`). Not built: HTTP node endpoints, a remote artifact store, a production broker or shared database, and multi-host tests.
-5. **Encryption at Rest**: SQLite persistence relies on OS filesystem protections rather than application-level database encryption.
-6. **Multi-agent: remaining limitations** (see [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md)):
-   - model-assisted quality judgement in review (review kinds are labels; reviewer agents judge, and the engine does not use a model for that judgement);
-   - dynamic agent creation and a distributed reviewer pool (reviewers are selected from the local registry by capability);
-   - conflict resolution beyond bounded review rounds (`max_resolution_rounds`, at most 3): a claim still disputed after them is escalated, not resolved; see [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md);
-   - model-assisted agent selection remains optional; per-step model routing is implemented only when a `ModelRouter` is configured and fails closed otherwise;
-   - arbitrary custom worker executors do not report trustworthy token/cost usage to the generic supervisor budget. Canonical runtime model calls use `BudgetLedger`; DAG original and generated tasks use `PlanBudget`;
-   - capability-only steps may share a worker. Distinct capabilities or explicit `agent_id` targets are required when independent specialist votes are intended;
-   - persisted participant conversations support peer messages and handoffs, but there is no agent-to-agent push, streaming transcript, or cross-host conversation;
-   - automatic attachment of artifacts or shared-memory entries to worker payloads is not a general feature.
-7. **Multi-agent: implemented paths and their boundaries**:
-   - durable missions with checkpoints and resume, supervisor budgets, approval gates, clarification and handoff, shared memory, artifacts, consensus, independent review, and metrics have library and integration coverage;
-   - `POST /v1/supervisor/coordinate` supports decision/review policies, explicit `requires_approval` gating, and durable resume by repeating the same `coordination_id`. It does not expose separate operator controls to answer or hand off a coordination-runtime step; external-worker clarification/handoff uses the durable mission routes, and canonical tool decisions use `/v1/approvals*`;
-   - review-enabled DAG plans enter `MissionService.run` through `DagReviewCoordinator`; original DAG tasks are checkpointed and preloaded, while generated review/revision/research work uses the canonical runtime and scheduler;
-   - a worker that raises a clarification or handoff signal must do so before any external side effect. The supervisor cannot verify this;
-   - durable resume has both constructed crash-state tests and process coverage on the all-delegated mission path. The DAG-review restart test rebuilds a container on the same database; it is not a SIGKILL test of that specific adapter;
-   - missions and checkpoints are pruned only when terminal. The CLI scheduler is enabled by default and prunes every 30 ticks when retention is configured (30 days by default); library-only configurations can disable retention, and there is no HTTP prune route. **Disposition:** Mission 2 preserves this pre-existing configurable default for backward compatibility rather than introducing a new retention policy; deployment must explicitly review or override it if undesired. Pruning does not preserve an audit trail beyond metrics;
-   - `MemoryService` enforces namespace membership for namespaced `SHARED` records on `get` and `search`, but only when the gate is injected. A `SHARED` record with no namespace binding is readable by any agent;
-   - approval gates consume an approval at the invocation/dispatch commit point. An in-process pre-worker failure can release it with the original one-time token; a durable assignment keeps the consumed approval as its authorization and clears that token. Attempt termination retires any remaining release token in memory and SQLite. A worker that started and then failed leaves it consumed, and a release refused after expiry also leaves it consumed. Expiry and atomic-release races have direct tests.
-8. **Multi-agent: limits of the guarantees**: a worker thread cannot be killed, so an expired step may complete in the background (reported as unknown outcome); the bus is default-deny in bootstrap, but the internal, unfiltered `history()` view must not be exposed without caller authorization (use `history_for` for agent-scoped reads; no HTTP route calls the raw view); a bare bus built outside bootstrap is default-permissive unless `default_deny=True`; the in-process capacity model covers one process only; the artifact store is local-filesystem only and is not shared across nodes.
+**Mission 4 review date:** 2026-12-18 (UTC). This file describes the candidate under PR #12; it does
+not claim that PR #12 has merged or that the repository is production-ready. Exact SHAs, check names,
+and test counts are in [`MISSION4_FINAL_REPORT.md`](MISSION4_FINAL_REPORT.md).
 
-## Mission-backed plan limitations (Mission 1)
+## 1. Local implementation gaps
 
-Scope: the all-delegated `execution_mode = "mission"` bridge. Review-enabled DAG plans use the
-separate adapter and the boundaries in [`LIMITATIONS.md`](LIMITATIONS.md#review-enabled-dag-plans).
-Full detail is in [`LIMITATIONS.md`](LIMITATIONS.md#mission-backed-plan-limitations-mission-1).
+- **Bounded autonomy, not general agent autonomy.** A normal model task makes one model call and
+  persists tool proposals; it does not feed tool results back into an autonomous multi-turn loop in
+  that same task. Planning and replanning are bounded, and goal assessment, candidate comparison,
+  confidence, and deterministic evaluation are heuristic rather than calibrated intelligence.
+- **Mission-plan boundaries.** The all-delegated mission execution mode is opt-in and refuses mixed
+  plans. It does not replan or revise an executing mission plan, and its plan token/cost budgets are
+  not enforced; only the time limit maps to the mission deadline.
+- **Recovery is not exactly-once external execution.** A worker thread cannot be killed. An expired
+  or crashed step can have an unknown external outcome, and a crash between an external effect and
+  its local idempotency/result record can require provider-side idempotency or operator reconciliation.
+  Arbitrary caller-supplied Python callbacks are outside the governed canonical tool adapter.
+- **Process-local controls.** Token revocation is in-memory only and has no HTTP route, so a revoked
+  token can be valid again after restart. Tool enable state is process-local and is not persisted.
+  The internal raw bus `history()` view must not be exposed without caller authorization; use scoped
+  reads such as `history_for`.
+- **Memory and collaboration boundaries.** `MemoryService` enforces namespace membership for
+  namespaced `SHARED` records only when the gate is injected. A `SHARED` record with no namespace
+  binding is readable by any agent. Peer conversations do not provide agent-to-agent push, streaming
+  transcripts, or cross-host conversation, and automatic artifact/shared-memory attachment to worker
+  payloads is not a general feature.
+- **Observability gaps.** Metrics and traces are process-local unless persisted domain statistics are
+  explicitly used. There is no external collector shipping, per-step trace export, SLO burn-rate
+  calculation, dashboard artifact, or production quality benchmark.
+- **Unresolved historical test signal.** An earlier decision/DAG integration failure was not
+  root-caused. Repeated focused runs and the Mission 4 full offline suites passed, but that historical
+  intermittent signal remains a limitation rather than proof that the underlying race is impossible.
+- **Dedicated-worker boundary.** `python -m agent_core worker` is the task-only executor and does not
+  start the mission scheduler. Use `serve` for the HTTP mission lifecycle (which starts the scheduler
+  by default), or explicitly start a `MissionScheduler` in an embedding application. Multi-process
+  task workers still need lease/heartbeat support.
 
-1. **Opt-in, all-delegated.** Mixed plans are refused. Use `dag` for mixed plans.
-2. **No replan or revise of a mission plan** while it is executing. Dynamic replanning
-   refuses mission plans.
-3. **Plan token and cost budgets are not enforced** on the mission path. Only the time
-   limit maps to the mission deadline.
-4. **At-least-once dispatch.** Exactly-once external effects need a worker-side
-   idempotency key that the external system enforces. The platform does not provide one.
-5. **Approval expiry is covered on the mission path**, including approved-row expiry before dispatch and expired consumed-approval release refusal; it is not a background expiry scheduler.
-6. **DAG review restart boundary.** The DAG-review test rebuilds a container on the same SQLite
-   database and covers explicit/scheduler resume; it does not claim a SIGKILL test of that
-   adapter. Original-step exactly-once external effects still depend on canonical task
-   identity and worker idempotency.
-7. **Intermittent decision/DAG test failure, not root-caused.** An earlier full-suite run and
-   an import-order probe failed intermittently (including duplicate specialist ids, missing
-   reviewers, and `decision_not_accepted/no_quorum`). Repeated focused runs and fresh-container
-   probes have not reproduced it; shared selector/capacity state remains only a hypothesis.
+## 2. Live-provider verification gaps
 
-## Reasoning and planning limitations (PR #7)
+- The offline runs skipped **19 opt-in live-provider tests**: 18 real-Gemini tests and one optional
+  live-provider test. They were not executed because the required credentials and explicit opt-in
+  flags were not supplied. No live Anthropic or Gemini request is claimed by this audit.
+- Offline adapter tests cover request construction, response parsing, retries, and failure mapping
+  with fake transports/mock providers. Provider-specific structured-schema behavior can vary by
+  model/version and remains unverified live.
+- Real external side-effect tools, provider-side idempotency, and production credential rotation were
+  not exercised.
 
-**Reviewed:** 2026-12-17. This file describes current technical gaps, not a roadmap promise. The reasoning upgrade reuses the existing planning/runtime systems; it does not claim general autonomy.
+## 3. Multi-host and distributed gaps
 
-1. **No per-tool autonomous model feedback loop.** A normal `ModelTaskRunner` task makes one model call, then persists any tool proposals behind the normal permission/approval gates. Tool results are not sent back to the model in that same task. The reasoning `GoalRunner` supports bounded plan → execute → evaluate → revise, and a model-backed planner can receive structured prior outcomes on a later revision, but this is not a durable multi-turn conversational tool loop.
-2. **Coarse intent assessment only.** `GoalSpec.assessment` uses lexical rules for intent, approximate complexity, likely tool need, and delegation language. It can miss context, negation, nuance, missing requirements, and implicit constraints. It is advisory only and does not route tasks, select agents, or authorize tools.
-3. **No calibrated confidence.** `ConfidenceTracker`, `DecisionEngine`, and `SelfEvaluator` return heuristic completion ratios, criterion coverage, or option-ranking margins. There is no labeled calibration corpus, reliability diagram, or held-out calibration test. These values are not correctness probabilities.
-4. **Model candidate comparison is heuristic.** `ModelBackedPlanningStrategy` requests up to three schema-constrained candidates. The deterministic selector ranks feasible plans by estimated critical-path duration, task count, resource demand, then task priority. It does not establish semantic quality or prove that an alternate is better. Estimates are supplied or implied by the candidate, and require appropriate context to be useful.
-5. **Goal hierarchy is not autonomously discovered.** `HierarchicalGoalPlanner` creates bounded children from caller-supplied subgoal specs. Model-based dynamic subgoal discovery, cross-agent consensus, conflict adjudication, and automatic specialist selection are not implemented as a general service.
-6. **Deterministic text evaluation is limited.** `SelfEvaluator` checks explicit string criteria; it does not assess factual correctness, evidence quality, or semantic completeness. The persisted planning evaluator can enforce structured step/output acceptance criteria, but cannot prove that a tool's well-typed output is true.
-7. **Live provider schema behavior is not guaranteed by offline tests.** Anthropic and Gemini adapters implement structured response formats and offline tests cover request construction and response parsing. Provider-specific schema support can vary by model/version; live requests were not part of the offline verification. Malformed responses still fail into an explicitly identified configured/deterministic fallback where applicable.
-8. **Research access was constrained.** Google Search and direct access to provider/paper websites were unavailable in the sandbox. The research synthesis records primary project GitHub sources and revisions, and notes when a paper is cited but not fetched.
-9. **No quality benchmark suite for reasoning.** Tests cover deterministic contracts, execution integration, persistence/recovery, and provider mocks. There is no representative labeled workload measuring completion accuracy, tool-selection quality, unnecessary calls, token/cost/latency tradeoffs, or calibration across model versions.
-10. **Runtime deployment limitations remain.** Tool and extension execution runs in-process; worker concurrency uses one process and SQLite rather than distributed leases/brokers. Persistence is not encrypted at the application layer. See [`LIMITATIONS.md`](LIMITATIONS.md) for detail.
+- The distributed mission transport is a local SQLite adapter. It has unit and independent-process
+  fencing coverage, but **no HTTP node registration/heartbeat/lease/complete/fail surface**, no
+  production broker, no production shared-database adapter, no remote artifact store, and no multi-host
+  test.
+- Mission delivery is at-least-once, not exactly-once. Worker-side idempotency is required for external
+  effects. In-process capacity and artifact storage do not provide a distributed transaction or a
+  shared remote blob backend.
+- The task worker and supervisor capacity model are per process. Multi-process task workers require a
+  lease/heartbeat design that is not implemented.
+
+## 4. Production-deployment gaps
+
+- There is no production deployment automation, OS-level tool/extension sandbox (seccomp/cgroups),
+  application-level SQLite encryption, production backup/HA design, or verified production rollout.
+- SQLite and the local filesystem are the only supplied persistence/blob implementations. A
+  production deployment must address credentials, secrets, network exposure, backup/restore, retention,
+  monitoring, and failure recovery operationally.
+- No live production load, soak, failover, or multi-host test was performed. Passing offline tests and
+  GitHub CI are not production-readiness evidence.
+
+## Delivery and cleanup scope
+
+- Mission 4 did not merge or close PR #12, delete a branch, force-push, or rewrite `main`. The dirty
+  checkout was preserved; all 152 original dirty/untracked files matched their SHA-256 manifest after
+  the audit.
+- The earlier deleted heads `15621d960d6385c70b3ea758827fc4d41bcdd57a` and
+  `48a0317aa6e6403b650342406d4cdca1a3adeb69` remain reachable from preserved branches. This proves
+  commit reachability, not complete historical behavioral parity for every closed branch. No uncertain
+  deletion was performed in Mission 4.
+
+## Detailed mission boundaries retained from earlier audits
+
+### Mission-backed plan limitations
+
+1. Opt-in, all-delegated execution only; mixed plans are refused.
+2. No replan or revise while a mission plan is executing.
+3. Plan token and cost budgets are not enforced on that path.
+4. External effects require worker-side idempotency for exactly-once behavior.
+5. Approval expiry is lazy/atomic at the invocation/dispatch boundary, not a background expiry scheduler.
+6. The DAG-review restart test rebuilds a container on the same SQLite database; it is not a SIGKILL
+   test of that specific adapter.
+7. The historical intermittent decision/DAG failure remains not root-caused as described above.
+
+### Reasoning and planning limitations
+
+1. No per-tool autonomous model feedback loop in an ordinary model task.
+2. Coarse lexical intent assessment can miss context, negation, nuance, and implicit constraints.
+3. No calibrated confidence or labeled calibration corpus.
+4. Model candidate comparison is a transparent heuristic, not a semantic quality proof.
+5. Goal hierarchy is caller-supplied; autonomous discovery, general cross-agent consensus, and
+   automatic specialist selection are not implemented.
+6. Deterministic text evaluation cannot prove factual correctness or semantic completeness.
+7. Live-provider schema behavior is not guaranteed by offline tests.
+8. Research access was constrained; cited research is not represented as a fresh live-provider audit.
+9. No representative labeled quality benchmark measures completion accuracy, tool-selection quality,
+   unnecessary calls, token/cost/latency tradeoffs, or calibration.
+10. Tool/extension execution is in-process and persistence is not application-layer encrypted.
 
 ## Verification boundary
 
-The local full test suite, lint, formatting, and type check are offline checks. Optional real-provider tests require explicit credentials and opt-in flags; they must remain reported as skipped unless executed. Remote GitHub CI results belong to the pull request check run and may change as commits are added; do not infer CI status from a previous commit's checks.
+The full unit and integration suites, vertical slice, focused migration/restart checks, formatting,
+lint, mypy, and dependency/secret checks are offline checks. Optional real-provider tests must remain
+reported as skipped unless explicitly executed. Remote GitHub CI belongs to the exact commit/check run;
+do not infer the status of a later commit from an earlier run.

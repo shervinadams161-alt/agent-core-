@@ -240,6 +240,25 @@ def test_api_honors_requires_approval_for_coordination(container: Container) -> 
                     "required_capability": "echo",
                     "payload": {"tool": "echo", "arguments": {"message": "hi"}},
                     "requires_approval": True,
+                    "unsupported_flag": True,
+                }
+            ]
+        },
+    )
+    assert status == 400
+    assert body["error"]["details"]["fields"] == ["unsupported_flag"]
+
+    status, body = _call(
+        server,
+        "POST",
+        "/v1/supervisor/coordinate",
+        {
+            "steps": [
+                {
+                    "step_id": "a",
+                    "required_capability": "echo",
+                    "payload": {"tool": "echo", "arguments": {"message": "hi"}},
+                    "requires_approval": True,
                 }
             ]
         },
