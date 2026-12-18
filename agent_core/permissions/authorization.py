@@ -111,6 +111,23 @@ class AuthorizationPolicy:
         ("POST", "/v1/memories"): "memory:write",
         ("PATCH", "/v1/memories/{memory_id}"): "memory:write",
         ("DELETE", "/v1/memories/{memory_id}"): "memory:write",
+        # Scoped knowledge ingestion, retrieval and research
+        ("GET", "/v1/agents/{agent_id}/knowledge/documents/{document_id}"): "knowledge:read",
+        ("GET", "/v1/agents/{agent_id}/knowledge/search"): "knowledge:read",
+        ("GET", "/v1/agents/{agent_id}/knowledge/research/{plan_id}"): "knowledge:read",
+        (
+            "GET",
+            "/v1/agents/{agent_id}/knowledge/research/{plan_id}/evidence-plan",
+        ): "knowledge:read",
+        ("POST", "/v1/agents/{agent_id}/knowledge/answer"): "knowledge:read",
+        ("POST", "/v1/agents/{agent_id}/knowledge/documents"): "knowledge:write",
+        ("POST", "/v1/agents/{agent_id}/knowledge/research"): "knowledge:write",
+        ("POST", "/v1/agents/{agent_id}/knowledge/research/{plan_id}/evidence"): "knowledge:write",
+        ("POST", "/v1/agents/{agent_id}/knowledge/research/{plan_id}/claims"): "knowledge:write",
+        (
+            "POST",
+            "/v1/agents/{agent_id}/knowledge/research/{plan_id}/questions/{question_id}/status",
+        ): "knowledge:write",
         # Observability / Tools / Providers
         ("GET", "/v1/evaluation/report"): "observability:read",
         ("GET", "/v1/events"): "observability:read",

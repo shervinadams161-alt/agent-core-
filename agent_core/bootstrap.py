@@ -24,6 +24,13 @@ from .config import Settings
 from .context.model_context import ModelContextBuilder, SecretRedactor
 from .context.tokens import ContextBudget, TruncationStrategy
 from .events.bus import EventBus
+from .knowledge import (
+    HybridKnowledgeRetriever,
+    KnowledgeService,
+    ResearchOrchestrator,
+    SqliteKnowledgeIndex,
+    SqliteResearchStore,
+)
 from .memory.embeddings import DeterministicHashEmbedding
 from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsolidator
 from .memory.service import MemoryService
@@ -139,6 +146,11 @@ class Container:
     plan_orchestrator: ThreadPoolPlanOrchestrator | None = None
     hybrid_memory: HybridMemoryRetriever | None = None
     memory_consolidator: MemoryConsolidator | None = None
+    # ---- Scoped knowledge ingestion, retrieval and research ----
+    knowledge_index: SqliteKnowledgeIndex | None = None
+    knowledge_retriever: HybridKnowledgeRetriever | None = None
+    knowledge_research: SqliteResearchStore | None = None
+    knowledge: KnowledgeService | None = None
     capability_registry: CapabilityRegistry | None = None
     agent_bus: AgentMessageBus | None = None
     supervisor: SupervisorAgent | None = None
@@ -465,6 +477,22 @@ def build_container(
         embedding_provider=emb_provider,
         use_embeddings=settings.embedding_provider != "none",
     )
+    knowledge_index = SqliteKnowledgeIndex(db, clock=clock)
+    knowledge_retriever = HybridKnowledgeRetriever(
+        knowledge_index,
+        provider=emb_provider,
+        use_embeddings=settings.embedding_provider != "none",
+    )
+    knowledge_research = SqliteResearchStore(knowledge_index)
+    knowledge_orchestrator = ResearchOrchestrator(knowledge_research, knowledge_retriever)
+    knowledge = KnowledgeService(
+        knowledge_index,
+        knowledge_retriever,
+        knowledge_research,
+        knowledge_orchestrator,
+        events=events,
+        clock=clock,
+    )
     model_router = router or default_model_router(
         settings,
         providers,
@@ -772,6 +800,10 @@ def build_container(
         ),
         hybrid_memory=hybrid_memory,
         memory_consolidator=memory_consolidator,
+        knowledge_index=knowledge_index,
+        knowledge_retriever=knowledge_retriever,
+        knowledge_research=knowledge_research,
+        knowledge=knowledge,
         capability_registry=capability_registry,
         agent_bus=agent_bus,
         supervisor=supervisor,

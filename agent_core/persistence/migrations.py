@@ -988,6 +988,131 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX worker_node_agents_agent ON worker_node_agents(agent_id)",
         ),
     ),
+    Migration(
+        version=21,
+        name="knowledge_ingestion_and_research",
+        # Versioned, owner/project-scoped documents and evidence-backed research. The
+        # knowledge service uses this same database transaction as the rest of the runtime.
+        sql=(
+            """
+            CREATE TABLE knowledge_documents (
+                id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                project TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(owner, project, source_id)
+            )
+            """,
+            "CREATE INDEX knowledge_documents_scope ON knowledge_documents(owner, project)",
+            """
+            CREATE TABLE knowledge_versions (
+                doc_id TEXT NOT NULL REFERENCES knowledge_documents(id) ON DELETE CASCADE,
+                version INTEGER NOT NULL CHECK (version >= 1),
+                source_uri TEXT NOT NULL,
+                format TEXT NOT NULL,
+                raw_sha256 TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                metadata TEXT NOT NULL,
+                extracted_metadata TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (doc_id, version)
+            )
+            """,
+            "CREATE INDEX knowledge_versions_doc ON knowledge_versions(doc_id, version)",
+            """
+            CREATE TABLE knowledge_chunks (
+                id TEXT PRIMARY KEY,
+                doc_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                ordinal INTEGER NOT NULL,
+                start_offset INTEGER NOT NULL,
+                end_offset INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                UNIQUE(doc_id, version, ordinal),
+                FOREIGN KEY(doc_id, version) REFERENCES knowledge_versions(doc_id, version)
+                    ON DELETE CASCADE
+            )
+            """,
+            "CREATE INDEX knowledge_chunks_version ON knowledge_chunks(doc_id, version)",
+            """
+            CREATE TABLE knowledge_metadata (
+                doc_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (doc_id, version, key),
+                FOREIGN KEY(doc_id, version) REFERENCES knowledge_versions(doc_id, version)
+                    ON DELETE CASCADE
+            )
+            """,
+            "CREATE INDEX knowledge_metadata_lookup "
+            "ON knowledge_metadata(key, value, doc_id, version)",
+            """
+            CREATE TABLE knowledge_research_plans (
+                id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                project TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX knowledge_research_plans_scope "
+            "ON knowledge_research_plans(owner, project)",
+            """
+            CREATE TABLE knowledge_research_questions (
+                id TEXT PRIMARY KEY,
+                plan_id TEXT NOT NULL REFERENCES knowledge_research_plans(id) ON DELETE CASCADE,
+                ordinal INTEGER NOT NULL,
+                question TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('open', 'answered')),
+                UNIQUE(plan_id, ordinal)
+            )
+            """,
+            "CREATE INDEX knowledge_research_questions_plan "
+            "ON knowledge_research_questions(plan_id, ordinal)",
+            """
+            CREATE TABLE knowledge_research_evidence (
+                id TEXT PRIMARY KEY,
+                plan_id TEXT NOT NULL REFERENCES knowledge_research_plans(id) ON DELETE CASCADE,
+                question_id TEXT NOT NULL
+                    REFERENCES knowledge_research_questions(id) ON DELETE CASCADE,
+                chunk_id TEXT NOT NULL REFERENCES knowledge_chunks(id) ON DELETE RESTRICT,
+                quote TEXT NOT NULL,
+                quality TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX knowledge_research_evidence_question "
+            "ON knowledge_research_evidence(plan_id, question_id)",
+            """
+            CREATE TABLE knowledge_research_claims (
+                id TEXT PRIMARY KEY,
+                plan_id TEXT NOT NULL REFERENCES knowledge_research_plans(id) ON DELETE CASCADE,
+                question_id TEXT NOT NULL
+                    REFERENCES knowledge_research_questions(id) ON DELETE CASCADE,
+                subject TEXT NOT NULL,
+                predicate TEXT NOT NULL,
+                value TEXT NOT NULL,
+                uncertainty TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX knowledge_research_claims_question "
+            "ON knowledge_research_claims(plan_id, question_id)",
+            """
+            CREATE TABLE knowledge_research_claim_evidence (
+                claim_id TEXT NOT NULL REFERENCES knowledge_research_claims(id) ON DELETE CASCADE,
+                evidence_id TEXT NOT NULL
+                    REFERENCES knowledge_research_evidence(id) ON DELETE CASCADE,
+                PRIMARY KEY (claim_id, evidence_id)
+            )
+            """,
+            "CREATE INDEX knowledge_research_claim_evidence_evidence "
+            "ON knowledge_research_claim_evidence(evidence_id)",
+        ),
+    ),
 )
 
 
