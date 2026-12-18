@@ -209,6 +209,30 @@ histograms. Labels always come from bounded sets — never ids or free text.
 
 ## Agents
 
+### Scoped knowledge and evidence-backed research
+
+Knowledge belongs to an agent and a project (default `default`). Agent ownership and the
+`knowledge:read` or `knowledge:write` token scope are enforced independently of the project
+filter. A scoped agent token has no trusted project-membership claim, so it may access only the
+`default` project; a non-default project requires the trusted static operator bearer and returns
+`403 permission_denied` with `details.reason = project_not_authorized` for a scoped token.
+Document writes are idempotent by source and content; repeated identical ingestion does not
+create a new version. Source text is returned by document/chunk/search APIs, but audit events
+contain identifiers and metadata only.
+
+| Method and endpoint | Purpose |
+|---|---|
+| `POST /v1/agents/{agent_id}/knowledge/documents` | Ingest `content` or `content_base64` with `source_id`, `format`, optional `project`, `source_uri`, and `metadata`; returns `201`. |
+| `GET /v1/agents/{agent_id}/knowledge/documents/{document_id}` | Read a document; optional `project` and `version`. |
+| `GET /v1/agents/{agent_id}/knowledge/search` | Search with required `q`, optional `mode`, `project`, `metadata`, `source_id`, `document_id`, `versions`, `version`, `limit`, and `candidate_limit`. |
+| `POST /v1/agents/{agent_id}/knowledge/research` | Create a research plan from `objective` and `questions`; returns `201`. |
+| `GET /v1/agents/{agent_id}/knowledge/research/{plan_id}` | Read a plan, questions, evidence, and claims. |
+| `GET /v1/agents/{agent_id}/knowledge/research/{plan_id}/evidence-plan` | Return prioritized evidence-plan entries; optional `limit`. |
+| `POST /v1/agents/{agent_id}/knowledge/research/{plan_id}/evidence` | Add an exact source quote with `question_id`, `chunk_id`, `quote`, and optional `quality`; returns `201`. |
+| `POST /v1/agents/{agent_id}/knowledge/research/{plan_id}/claims` | Add a structured claim with `question_id`, `subject`, `predicate`, `value`, `evidence_ids`, and optional `uncertainty`; returns `201`. |
+| `POST /v1/agents/{agent_id}/knowledge/research/{plan_id}/questions/{question_id}/status` | Mark a question `open` or `answered`; answering requires evidence. |
+| `POST /v1/agents/{agent_id}/knowledge/answer` | Validate a draft answer with `query`, optional `mode`, `max_context_chars`, and `answer`; invalid or unknown citations fail closed. |
+
 ### `POST /v1/agents` — register
 
 ```json

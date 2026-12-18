@@ -1133,6 +1133,164 @@ ROUTES: tuple[RouteSpec, ...] = (
         auth="operator",
         body=(B("confirm", "boolean", "must be true to erase recorded usage", required=True),),
     ),
+    # ---- Scoped knowledge ingestion, retrieval and evidence-backed research ----
+    _route(
+        "POST",
+        "/v1/agents/{agent_id}/knowledge/documents",
+        "ingest a UTF-8 text, Markdown, JSON or CSV document into an agent/project scope",
+        "knowledge",
+        body=(
+            B("project", "string", "knowledge project namespace (default: default)"),
+            B("source_id", "string", "stable source identifier within the scope", required=True),
+            B(
+                "format",
+                "string",
+                "text, markdown, json or csv (or a registered parser)",
+                required=True,
+            ),
+            B("content", "string", "UTF-8 document content; exactly one of content/content_base64"),
+            B(
+                "content_base64",
+                "string",
+                "base64-encoded document bytes; exactly one of content/content_base64",
+            ),
+            B("source_uri", "string", "optional source attribution URI"),
+            B("metadata", "object", "exact-match metadata attached to this version"),
+        ),
+        success=(201,),
+    ),
+    _route(
+        "GET",
+        "/v1/agents/{agent_id}/knowledge/documents/{document_id}",
+        "read a scoped knowledge document version",
+        "knowledge",
+        query=(
+            Q("project", "Knowledge project namespace (default: default)."),
+            Q("version", "Specific positive document version; default latest.", "integer"),
+        ),
+    ),
+    _route(
+        "GET",
+        "/v1/agents/{agent_id}/knowledge/search",
+        "search scoped knowledge chunks lexically, semantically or with hybrid scoring",
+        "knowledge",
+        query=(
+            Q("project", "Knowledge project namespace (default: default)."),
+            Q("q", "Non-empty search text (required)."),
+            Q(
+                "mode",
+                "lexical, semantic or hybrid (default hybrid).",
+                enum=("lexical", "semantic", "hybrid"),
+            ),
+            Q("source_id", "Only chunks from this source identifier."),
+            Q("document_id", "Only chunks from this document identifier."),
+            Q(
+                "versions",
+                "latest or all document versions (default latest).",
+                enum=("latest", "all"),
+            ),
+            Q("version", "Specific positive document version.", "integer"),
+            Q("metadata", "JSON object of exact metadata filters."),
+            Q("limit", "Maximum hits (integer, 1..1000; default 10).", "integer"),
+            Q(
+                "candidate_limit",
+                "Maximum scoped candidates embedded (integer, 1..10000; default 1000).",
+                "integer",
+            ),
+        ),
+    ),
+    _route(
+        "POST",
+        "/v1/agents/{agent_id}/knowledge/research",
+        "create a scoped research plan with explicit questions or deterministic decomposition",
+        "knowledge",
+        body=(
+            B("project", "string", "knowledge project namespace (default: default)"),
+            B("objective", "string", "research objective (required)", required=True),
+            B(
+                "questions",
+                "array",
+                "explicit question strings; omitted uses deterministic decomposition",
+            ),
+        ),
+        success=(201,),
+    ),
+    _route(
+        "GET",
+        "/v1/agents/{agent_id}/knowledge/research/{plan_id}",
+        "read scoped research questions, exact evidence, claims, progress and contradictions",
+        "knowledge",
+        query=(Q("project", "Knowledge project namespace (default: default)."),),
+    ),
+    _route(
+        "GET",
+        "/v1/agents/{agent_id}/knowledge/research/{plan_id}/evidence-plan",
+        "return local retrieval candidates for unanswered research questions "
+        "without collecting evidence",
+        "knowledge",
+        query=(
+            Q("project", "Knowledge project namespace (default: default)."),
+            Q("limit", "Candidates per question (integer, 1..100; default 5).", "integer"),
+        ),
+    ),
+    _route(
+        "POST",
+        "/v1/agents/{agent_id}/knowledge/research/{plan_id}/evidence",
+        "add an exact quote from a scoped knowledge chunk as research evidence",
+        "knowledge",
+        body=(
+            B("project", "string", "knowledge project namespace (default: default)"),
+            B("question_id", "string", "research question identifier", required=True),
+            B("chunk_id", "string", "scoped knowledge chunk identifier", required=True),
+            B("quote", "string", "exact substring of the source chunk", required=True),
+            B("quality", "object", "optional host-supplied quality metadata"),
+        ),
+        success=(201,),
+    ),
+    _route(
+        "POST",
+        "/v1/agents/{agent_id}/knowledge/research/{plan_id}/claims",
+        "add a structured claim linked to evidence from the same research question",
+        "knowledge",
+        body=(
+            B("project", "string", "knowledge project namespace (default: default)"),
+            B("question_id", "string", "research question identifier", required=True),
+            B("subject", "string", "claim subject", required=True),
+            B("predicate", "string", "claim predicate", required=True),
+            B("value", "string", "claim value", required=True),
+            B("evidence_ids", "array", "evidence identifiers from this question", required=True),
+            B("uncertainty", "string", "uncertainty label (default: unassessed)"),
+        ),
+        success=(201,),
+    ),
+    _route(
+        "POST",
+        "/v1/agents/{agent_id}/knowledge/research/{plan_id}/questions/{question_id}/status",
+        "mark a research question open or answered; answering requires evidence",
+        "knowledge",
+        body=(
+            B("project", "string", "knowledge project namespace (default: default)"),
+            B("status", "string", "open or answered", required=True),
+        ),
+    ),
+    _route(
+        "POST",
+        "/v1/agents/{agent_id}/knowledge/answer",
+        "validate a host/model draft answer against freshly retrieved scoped citations",
+        "knowledge",
+        body=(
+            B("project", "string", "knowledge project namespace (default: default)"),
+            B("query", "string", "retrieval question (required)", required=True),
+            B("mode", "string", "lexical, semantic or hybrid (default hybrid)"),
+            B("max_context_chars", "integer", "evidence context character budget (default 4000)"),
+            B(
+                "answer",
+                "object",
+                "draft with claims and citation_id/quote citations",
+                required=True,
+            ),
+        ),
+    ),
 )
 
 
@@ -1264,7 +1422,9 @@ def build_openapi_document(*, version: str) -> dict[str, Any]:
                 "Runtime foundation for registerable, permissioned agents. Every /v1 route "
                 "requires the bearer token when one is configured, except /v1/health and "
                 "/v1/version. Operator routes additionally require the X-Operator-Key header. "
-                "List endpoints page with limit/offset and return count, limit, offset and "
+                "Knowledge routes allow scoped agent tokens only in the default project; "
+                "non-default projects require the trusted static operator bearer. List "
+                "endpoints page with limit/offset and return count, limit, offset and "
                 'has_more. Errors are {"error": {"code", "message", "details"?}}. Every '
                 "response carries X-Request-Id."
             ),

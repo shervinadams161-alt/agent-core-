@@ -942,7 +942,7 @@ class TestPlanningEvents:
 
     def test_planning_audit_category_is_exclusive_and_known(self) -> None:
         assert "planning" in AUDIT_CATEGORIES
-        assert len(AUDIT_CATEGORIES) == 11  # + "artifacts" (Mission 3), "missions" (Mission 6)
+        assert len(AUDIT_CATEGORIES) == 12  # + artifacts, missions, and knowledge
         plan_types = set(AUDIT_CATEGORIES["planning"])
         assert plan_types == {
             EventType.PLAN_CREATED,

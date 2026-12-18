@@ -124,6 +124,13 @@ class EventType:
     DELEGATION_STATE_CHANGED = "delegation.state_changed"
     DELEGATION_REASSIGNED = "delegation.reassigned"
     DELEGATION_VERIFICATION_FAILED = "delegation.verification_failed"
+    # ---- Scoped knowledge ingestion and evidence-backed research ----
+    # Payloads contain identifiers and metadata only, never source text or quotes.
+    KNOWLEDGE_DOCUMENT_INGESTED = "knowledge.document_ingested"
+    KNOWLEDGE_RESEARCH_PLAN_CREATED = "knowledge.research_plan_created"
+    KNOWLEDGE_EVIDENCE_ADDED = "knowledge.evidence_added"
+    KNOWLEDGE_QUESTION_STATUS_CHANGED = "knowledge.question_status_changed"
+    KNOWLEDGE_CLAIM_ADDED = "knowledge.claim_added"
 
 
 #: The agent lifecycle, as a stream of named phases.  ``created`` is the
@@ -253,6 +260,13 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.TASK_STEP_RESET,
     ),
     "budget": (EventType.BUDGET_RESET,),
+    "knowledge": (
+        EventType.KNOWLEDGE_DOCUMENT_INGESTED,
+        EventType.KNOWLEDGE_RESEARCH_PLAN_CREATED,
+        EventType.KNOWLEDGE_EVIDENCE_ADDED,
+        EventType.KNOWLEDGE_QUESTION_STATUS_CHANGED,
+        EventType.KNOWLEDGE_CLAIM_ADDED,
+    ),
     "planning": (
         EventType.PLAN_CREATED,
         EventType.PLAN_REVISED,

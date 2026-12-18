@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from agent_core.api import knowledge as knowledge_module
 from agent_core.api import routes as routes_module
 from agent_core.api.openapi import ROUTES
 from agent_core.api.router import Request
@@ -66,22 +67,34 @@ class TestRouteTable:
         assert {route.path for route in ROUTES if route.auth == "public"} == set(PUBLIC_PATHS)
 
     def test_operator_metadata_matches_the_handlers(self) -> None:
-        source = inspect.getsource(routes_module)
-        tree = ast.parse(source)
-        calls = {
-            node.name: "require_operator(" in (ast.get_source_segment(source, node) or "")
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef)
-        }
+        # Knowledge handlers live in their own route module; inspect each module
+        # rather than assuming every route is registered in routes.py.
+        sections = [inspect.getsource(routes_module), inspect.getsource(knowledge_module)]
+        handler_calls = []
+        for source in sections:
+            tree = ast.parse(source)
+            handler_calls.append(
+                {
+                    node.name: "require_operator(" in (ast.get_source_segment(source, node) or "")
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef)
+                }
+            )
         mismatches = []
         for route in ROUTES:
-            registered = re.search(
-                rf'router\.add\("{route.method}",\s*"{re.escape(route.path)}",\s*(\w+)', source
-            )
-            assert registered, f"no handler registered for {route.method} {route.path}"
-            handler = registered.group(1)
-            if (route.auth == "operator") != calls.get(handler, False):
-                mismatches.append(f"{route.method} {route.path} ({handler})")
+            for source, calls in zip(sections, handler_calls, strict=True):
+                registered = re.search(
+                    rf'router\.add\(\s*"{route.method}",\s*"{re.escape(route.path)}",\s*(\w+)',
+                    source,
+                )
+                if registered is None:
+                    continue
+                handler = registered.group(1)
+                if (route.auth == "operator") != calls.get(handler, False):
+                    mismatches.append(f"{route.method} {route.path} ({handler})")
+                break
+            else:
+                raise AssertionError(f"no handler registered for {route.method} {route.path}")
         assert mismatches == []
 
 

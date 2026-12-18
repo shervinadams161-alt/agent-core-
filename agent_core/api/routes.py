@@ -55,6 +55,7 @@ from ..observability.context import (
 from ..observability.metrics import PROMETHEUS_CONTENT_TYPE
 from ..permissions.authorization import enforce_agent_ownership
 from ..tasks.service import TaskHistory
+from .knowledge import register_knowledge_routes
 from .openapi import build_openapi_document, endpoint_inventory
 from .pagination import (
     DEFAULT_PAGE_LIMIT,
@@ -2978,6 +2979,13 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/budget/report", budget_report)
     router.add("PUT", "/v1/budget/scopes/{scope_key}", put_budget_scope)
     router.add("POST", "/v1/budget/reset", reset_budget)
+    register_knowledge_routes(
+        router,
+        container,
+        owned_agent=_owned_agent,
+        require_service=_require_service,
+        trace_id=_trace_id,
+    )
     return router
 
 
