@@ -28,8 +28,8 @@ Each checkpoint is an append-only row in `coordination_checkpoints`:
 | `started` | Steps whose intent was committed before dispatch |
 | `usage` | Delegations and attempts spent (restores the budget) |
 | `answers` | Clarification answers |
-| `assignments`, `approvals`, `handoffs` | Reserved. Keyed by known step ids |
-| `artifact_refs` | Reserved for per-step artifact references |
+| `assignments`, `approvals` | Current agent and approval id per step; restored on resume and keyed by known step ids |
+| `handoffs`, `artifact_refs` | Reserved for per-step handoff/artifact metadata |
 | `recovery` | `reconciliations`: step id → resolution |
 
 Limits: a mission state is at most 256 KiB (`MAX_STATE_BYTES`).
