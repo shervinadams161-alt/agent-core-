@@ -624,8 +624,13 @@ def _mission_status(s: Server, mid: str) -> str:
 
 # ---------------------------------------------------------------- restarts and resume
 class TestRestartsAndResume:
+    # Every server here uses scheduler=False. These tests assert the operator's resume (`run`)
+    # after a restart. With the background scheduler on, it can advance the mission between the
+    # test's own calls, so the explicit `run` returns 409 "already finished". That is the same
+    # test-side race fixed in Mission 2. Scheduler-driven restart recovery is covered by
+    # tests/unit/test_mission_scheduler.py::test_restart_resumes_active_missions.
     def test_crash_while_waiting_for_clarification_then_resume(self, make_server: Any) -> None:
-        s = make_server()
+        s = make_server(scheduler=False)
         s.start()
         w = _workers(s)
         mid = _mission(s, SIMPLE)
@@ -639,7 +644,7 @@ class TestRestartsAndResume:
         assert status == 201
         s.kill()  # SIGKILL: no shutdown code runs
 
-        restarted = make_server()
+        restarted = make_server(scheduler=False)
         restarted.start()
         assert restarted.call("GET", f"/v1/missions/{mid}", operator=True)[1]["status"] == "active"
         restarted.call(
@@ -660,7 +665,7 @@ class TestRestartsAndResume:
     def test_crash_while_waiting_for_approval_then_approve_after_restart(
         self, make_server: Any
     ) -> None:
-        s = make_server()
+        s = make_server(scheduler=False)
         s.start()
         mid = _mission(
             s, [{"step_id": "b", "required_capability": "deploy", "requires_approval": True}]
@@ -670,7 +675,7 @@ class TestRestartsAndResume:
         approval_id = _pending_approval(s)
         s.kill()
 
-        restarted = make_server()
+        restarted = make_server(scheduler=False)
         restarted.start()
         assert _state(_run(restarted, mid), "b") == ("waiting", "approval_pending")
         assert (
@@ -687,7 +692,7 @@ class TestRestartsAndResume:
         }
 
     def test_crash_after_dispatch_resumes_without_redispatch(self, make_server: Any) -> None:
-        s = make_server()
+        s = make_server(scheduler=False)
         s.start()
         w = _workers(s)
         mid = _mission(s, SIMPLE)
@@ -697,7 +702,7 @@ class TestRestartsAndResume:
         ]
         s.kill()
 
-        restarted = make_server()
+        restarted = make_server(scheduler=False)
         restarted.start()
         _run(restarted, mid)  # recovery must not create a second assignment
         assignment_after = restarted.call(
