@@ -325,6 +325,9 @@ reset is deliberately not automatic.
 
 ## Evidence and consensus decisions (decision settings)
 
+Review (`review_policy`) has no environment variables. It is set per request, and the
+defaults are listed in `docs/MULTI_AGENT_DECISIONS.md`.
+
 These settings define the default `DecisionPolicy` applied when `AGENT_CORE_DECISION_ENABLED=true`
 and a coordination or plan request does not supply its own `decision_policy`. A request policy
 always overrides these defaults. Mission and plan policies are persisted with the record, so

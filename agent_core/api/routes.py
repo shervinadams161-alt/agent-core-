@@ -36,7 +36,8 @@ from ..errors import (
 from ..events.contracts import AUDIT_CATEGORIES, Event, EventType
 from ..memory.permissions import MemoryActor
 from ..models import Agent, AgentStatus, Approval, ApprovalStatus, Session, Task, TaskStatus
-from ..multi_agent.decision import DecisionPolicy
+from ..multi_agent.decision import DecisionPolicy, DecisionRecord
+from ..multi_agent.review import ReviewPolicy
 from ..observability.context import (
     TRACE_ID_HEADER,
     current_request_id,
@@ -2082,6 +2083,7 @@ def build_router(container: Container) -> Router:
         # Build the graph once so a malformed request fails before any worker runs.
         supervisor.plan_team(dsteps)
         policy, policy_source = _request_decision_policy(container, body, research=True)
+        review_policy = _request_review_policy(body, policy)
         rep = supervisor.coordinate_runtime(
             dsteps,
             agent_service=container.agents,
@@ -2092,6 +2094,7 @@ def build_router(container: Container) -> Router:
             trace_id=request.header("x-trace-id"),
             budget_ledger=container.budget_ledger,
             decision_policy=policy,
+            review_policy=review_policy,
         )
         decision = rep.decision
         if decision is not None:
@@ -2112,6 +2115,10 @@ def build_router(container: Container) -> Router:
                 "consensus_validated": decision is not None,
                 "decision_policy_source": policy_source,
                 "decision": decision.to_dict() if decision is not None else None,
+                # Final gate and the independent review that fed it. ``not_reviewed`` means no
+                # review policy was requested, or there was no conclusion to review.
+                "review_status": _review_status(decision, review_policy),
+                "consensus_accepted": decision.consensus_accepted if decision is not None else None,
                 "research_steps": [r.step_id for r in rep.research_results],
                 "failed_steps": list(rep.failed_steps),
                 "cancelled_steps": list(rep.cancelled_steps),
@@ -2562,6 +2569,37 @@ def build_router(container: Container) -> Router:
     router.add("PUT", "/v1/budget/scopes/{scope_key}", put_budget_scope)
     router.add("POST", "/v1/budget/reset", reset_budget)
     return router
+
+
+def _request_review_policy(
+    body: dict[str, Any], policy: DecisionPolicy | None
+) -> ReviewPolicy | None:
+    """The independent review policy of one coordination request, strictly validated.
+
+    Review is a gate on a decision, so it needs a decision policy. Runtime coordination
+    runs reviewers as tools, so it also needs ``review_tool``.
+    """
+    raw = body.get("review_policy")
+    if raw is None:
+        return None
+    review = ReviewPolicy.from_dict(raw)
+    if policy is None:
+        raise ValidationError(
+            "review_policy requires a decision policy (decision_policy or configured defaults)",
+            details={"field": "review_policy"},
+        )
+    if review.review_tool is None:
+        raise ValidationError(
+            "review_policy.review_tool is required on supervisor coordination",
+            details={"field": "review_policy.review_tool"},
+        )
+    return review
+
+
+def _review_status(decision: DecisionRecord | None, review_policy: ReviewPolicy | None) -> str:
+    if review_policy is None or decision is None or decision.review is None:
+        return "not_reviewed"
+    return str(decision.review.get("status", "not_reviewed"))
 
 
 def _request_decision_policy(

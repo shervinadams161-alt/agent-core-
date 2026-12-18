@@ -775,10 +775,24 @@ ROUTES: tuple[RouteSpec, ...] = (
     _route(
         "POST",
         "/v1/supervisor/coordinate",
-        "operator-only: delegate steps via SupervisorAgent through canonical runtime",
+        "operator-only: delegate steps via SupervisorAgent through canonical runtime; "
+        "returns decision, review_status and consensus_accepted",
         "multi-agent",
         auth="operator",
-        body=(B("steps", "array", "delegated steps with capabilities", required=True),),
+        body=(
+            B("steps", "array", "delegated steps with capabilities", required=True),
+            B("deadline_seconds", "number", "Whole-coordination deadline in seconds."),
+            B(
+                "decision_policy",
+                "object",
+                "Evidence and consensus policy; enables the decision and consensus gate.",
+            ),
+            B(
+                "review_policy",
+                "object",
+                "Independent review policy; requires decision_policy and review_tool.",
+            ),
+        ),
     ),
     _route(
         "GET",

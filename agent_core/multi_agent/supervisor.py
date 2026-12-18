@@ -23,6 +23,7 @@ emits id-only events to the EventBus.  Payloads and outputs are never logged.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import math
 import sqlite3
 import threading
@@ -63,6 +64,7 @@ from .contracts import (
     MessageType,
     PreExecutionError,
     SpecialistReport,
+    Stance,
     TerminalDelegationError,
     WorkerCrashedError,
     is_terminal_state,
@@ -86,6 +88,19 @@ from .durable import (
 )
 from .recovery import DEPENDENCY_UNCERTAIN, UNKNOWN_OUTCOME, idempotency_key
 from .registry import CapabilityRegistry
+from .review import (
+    ReviewKind,
+    ReviewOutcome,
+    ReviewPolicy,
+    ReviewReport,
+    ReviewStatus,
+    ReviewSubmission,
+    RevisionTarget,
+    disputed_claim_keys,
+    evaluate_reviews,
+    parse_review,
+    revision_targets,
+)
 
 #: Returns plain text, or a SpecialistReport (or its JSON form) for evidence-bearing output.
 WorkerExecutor = Callable[[AgentProfile, str, Mapping[str, Any]], Any]
@@ -301,6 +316,114 @@ def _research_payload(policy: DecisionPolicy, question: str, rounds: int) -> dic
     return payload
 
 
+def _latest_report(outcomes: Sequence[SpecialistOutcome], agent_id: str) -> SpecialistReport | None:
+    """The report the decision layer would use for ``agent_id`` (latest usable round)."""
+    best: SpecialistOutcome | None = None
+    for outcome in sorted(outcomes, key=lambda o: (o.round, o.step_id)):
+        if outcome.agent_id == agent_id and outcome.report is not None:
+            best = outcome
+    return best.report if best is not None else None
+
+
+def _supporting_reports(
+    decision: DecisionRecord, outcomes: Sequence[SpecialistOutcome]
+) -> dict[str, SpecialistReport]:
+    """The specialists whose reports back the decided conclusion. These are the review subject."""
+    voters = {member for cluster in decision.voter_clusters for member in cluster}
+    supporting: dict[str, SpecialistReport] = {}
+    for agent in sorted(voters):
+        report = _latest_report(outcomes, agent)
+        if (
+            report is not None
+            and report.stance is Stance.AGREE
+            and report.conclusion == decision.conclusion
+        ):
+            supporting[agent] = report
+    return supporting
+
+
+def _revision_step(
+    original: DelegatedStep,
+    target: RevisionTarget,
+    prior: SpecialistReport,
+    *,
+    round_index: int,
+    coord_id: str,
+    requires_approval: bool,
+) -> DelegatedStep:
+    """A revision request: the original step's tool again, pinned to the same specialist."""
+    step_id = f"revise-r{round_index}-{original.step_id}"
+    revision = {
+        "round": round_index,
+        "disputed_keys": list(target.keys),
+        "previous": prior.to_dict(),
+        "idempotency_key": idempotency_key(f"{coord_id}-round-{round_index}", step_id),
+    }
+    payload = dict(original.payload)
+    arguments = payload.get("arguments")
+    if isinstance(arguments, Mapping):
+        payload["arguments"] = {**dict(arguments), "revision": revision}
+    else:
+        payload["revision"] = revision
+    return DelegatedStep(
+        step_id=step_id,
+        required_capability=original.required_capability,
+        payload=payload,
+        required_tool=original.required_tool,
+        required_role=original.required_role,
+        # Only idempotent originals reach this point (see _resolution_round).
+        idempotent=True,
+        output_contract=original.output_contract,
+        deadline_seconds=original.deadline_seconds,
+        requires_approval=requires_approval,
+        target_agent_id=target.agent_id,
+    )
+
+
+def _review_payload(
+    policy: ReviewPolicy,
+    kind: ReviewKind,
+    subject: Mapping[str, Any],
+    review_coord: str,
+    step_id: str,
+) -> dict[str, Any]:
+    """A reviewer's request. It carries the subject to judge, not a conclusion to echo."""
+    review = {
+        "kind": kind.value,
+        "conclusion": subject["conclusion"],
+        "supporting_reports": list(subject["reports"]),
+        "instructions": (
+            "Judge the conclusion on its evidence. Restating the supporting conclusion is not a "
+            "review. Report findings, evidence, and a stance."
+        ),
+        "idempotency_key": idempotency_key(review_coord, step_id),
+    }
+    if policy.review_tool is None:
+        return {"review": review}
+    return {"tool": policy.review_tool, "arguments": {"review": review}}
+
+
+def _resolve_resume_review(
+    requested: ReviewPolicy | None, stored: Mapping[str, Any] | None
+) -> ReviewPolicy | None:
+    """The review policy a resumed mission uses: the stored one, never a silent change."""
+    if stored is None:
+        if requested is not None:
+            raise ConflictError(
+                "mission was started without a review policy; it cannot be added on resume"
+            )
+        return None
+    stored_policy = ReviewPolicy.from_dict(stored)
+    if requested is None:
+        return stored_policy
+    if requested != stored_policy:
+        raise ConflictError(
+            "review policy differs from the policy stored with the mission",
+            details={"reason": "review_policy_mismatch"},
+        )
+    return stored_policy
+
+
 def _resolve_resume_policy(
     requested: DecisionPolicy | None, stored: Mapping[str, Any] | None
 ) -> DecisionPolicy | None:
@@ -494,6 +617,7 @@ class SupervisorAgent:
         approval_gate: DelegationApprovalGate | None = None,
         clarification_answers: Mapping[str, str] | None = None,
         decision_policy: DecisionPolicy | None = None,
+        review_policy: ReviewPolicy | None = None,
         _parent_usage: _BudgetUsage | None = None,
         _persist: bool = True,
     ) -> CoordinationReport:
@@ -507,6 +631,8 @@ class SupervisorAgent:
         """
         step_list = list(steps)
         self._validate_graph(step_list)
+        if review_policy is not None and decision_policy is None:
+            raise ValidationError("review_policy requires a decision_policy")
         budget = (
             self.limits.default_deadline_seconds if deadline_seconds is None else deadline_seconds
         )
@@ -534,6 +660,7 @@ class SupervisorAgent:
                 raise ValidationError(f"clarification answer targets unknown step {sid!r}")
             answers[sid] = text
         stored_policy: dict[str, Any] | None = None
+        stored_resolution: dict[str, Any] = {}
         if self._missions is not None and _persist:
             if resume_mission_id is not None:
                 (
@@ -543,6 +670,7 @@ class SupervisorAgent:
                     restored,
                     restored_answers,
                     stored_policy,
+                    stored_resolution,
                 ) = self._load_mission(resume_mission_id, step_list)
                 usage = _BudgetUsage(
                     spend_budget or CoordinationBudget(),
@@ -554,8 +682,15 @@ class SupervisorAgent:
                 mission = self._create_mission(
                     coord_id, trace_id or coord_id, step_list, decision_policy
                 )
+        trail: list[dict[str, Any]] = [dict(e) for e in stored_resolution.get("trail", [])]
         if resume_mission_id is not None:
             decision_policy = _resolve_resume_policy(decision_policy, stored_policy)
+            stored_review = stored_resolution.get("review_policy")
+            review_policy = _resolve_resume_review(
+                review_policy, stored_review if isinstance(stored_review, dict) else None
+            )
+            if review_policy is not None and decision_policy is None:
+                raise ConflictError("review policy is stored without a decision policy")
             for step in step_list:
                 if (
                     step.step_id in started
@@ -622,6 +757,16 @@ class SupervisorAgent:
                     reconciliations=reconciliations,
                     decision_policy=(
                         decision_policy.to_dict() if decision_policy is not None else None
+                    ),
+                    resolution=(
+                        {
+                            "review_policy": (
+                                review_policy.to_dict() if review_policy is not None else None
+                            ),
+                            "trail": trail,
+                        }
+                        if review_policy is not None or trail
+                        else None
                     ),
                 ),
                 status=status,
@@ -724,6 +869,9 @@ class SupervisorAgent:
                 cancel_event=cancel_event,
                 usage=usage,
                 approval_gate=approval_gate,
+                review_policy=review_policy,
+                trail=trail,
+                commit=persist,
             )
             decision_box[0] = decision.to_dict()
         if decision is None:
@@ -799,6 +947,7 @@ class SupervisorAgent:
         artifact_refs: Mapping[str, list[str]] | None = None,
         reconciliations: Mapping[str, str] | None = None,
         decision_policy: Mapping[str, Any] | None = None,
+        resolution: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build checkpoint schema v2. Every field a resume needs is recorded here."""
         state: dict[str, Any] = {
@@ -829,6 +978,9 @@ class SupervisorAgent:
             # The exact policy travels with the mission: a resume never depends on the
             # caller reconstructing identical settings.
             state["decision_policy"] = dict(decision_policy)
+        if resolution is not None:
+            # Review and resolution rounds, with every reviewer and revision result.
+            state["resolution"] = dict(resolution)
         return state
 
     def _create_mission(
@@ -872,6 +1024,7 @@ class SupervisorAgent:
         dict[str, int],
         dict[str, str],
         dict[str, Any] | None,
+        dict[str, Any],
     ]:
         store = self._missions
         assert store is not None
@@ -916,6 +1069,8 @@ class SupervisorAgent:
         self._check_artifact_refs(mission_id, state)
         policy = state.get("decision_policy")
         stored_policy = dict(policy) if isinstance(policy, dict) else None
+        resolution = state.get("resolution")
+        stored_resolution = dict(resolution) if isinstance(resolution, dict) else {}
         return (
             mission,
             preloaded,
@@ -923,6 +1078,7 @@ class SupervisorAgent:
             usage,
             answers,
             stored_policy,
+            stored_resolution,
         )
 
     def _check_artifact_refs(self, mission_id: str, state: Mapping[str, Any]) -> None:
@@ -1096,67 +1252,144 @@ class SupervisorAgent:
         cancel_event: threading.Event | None,
         usage: _BudgetUsage,
         approval_gate: DelegationApprovalGate | None,
+        review_policy: ReviewPolicy | None = None,
+        trail: list[dict[str, Any]],
+        commit: Callable[[], None],
     ) -> tuple[DecisionRecord, tuple[DelegationResult, ...]]:
-        """Evaluate evidence and consensus, running bounded research rounds if needed."""
+        """Consensus, then independent review, then bounded resolution rounds.
+
+        Each round (revision, research, review) is appended to ``trail`` and committed
+        before the next one starts. A resumed run replays recorded rounds from the trail
+        instead of dispatching them again, so a restart never repeats a completed review,
+        revision, or research round.
+        """
         started = time.monotonic()
-        outcomes = self._outcomes(results, round_index=0)
-        decision = evaluate_decision(outcomes, policy)
-        # Research inherits the coordination's approval requirement: a step that needed
-        # approval, or a policy that asks for it, cannot research without one.
+        by_round: dict[tuple[str, int], dict[str, Any]] = {
+            (str(e["type"]), int(e["round"])): e for e in trail
+        }
+        steps_by_id = {s.step_id: s for s in step_list}
+        # Research and review inherit the coordination's approval requirement: a step that
+        # needed approval, or a policy that asks for it, cannot run without one.
         research_approval = policy.research_requires_approval or any(
             s.requires_approval for s in step_list
         )
+        outcomes = self._outcomes(results, round_index=0)
         research: list[DelegationResult] = []
-        rounds = 0
-        while (
-            not decision.accepted
-            and policy.research_capability is not None
-            and rounds < policy.max_research_rounds
-        ):
-            questions = research_questions(decision)
-            if not questions:
-                break
-            rounds += 1
-            steps = [
-                DelegatedStep(
-                    step_id=f"research-r{rounds}-{index}",
-                    required_capability=policy.research_capability,
-                    payload=_research_payload(policy, question, rounds),
-                    # Research is not checkpointed, so a restart re-runs it: it must be
-                    # safe to repeat.
-                    idempotent=True,
-                    requires_approval=research_approval,
+        current = 0
+        while ("round", current + 1) in by_round:  # replay recorded resolution rounds
+            current += 1
+            entry = by_round[("round", current)]
+            outcomes += self._round_outcomes(entry, current)
+            research += [result_from_dict(d) for d in dict(entry.get("research", {})).values()]
+        decision = evaluate_decision(outcomes, policy, round_index=current)
+        limit = (
+            review_policy.max_resolution_rounds
+            if review_policy is not None
+            else policy.max_research_rounds
+        )
+        review: ReviewOutcome | None = None
+        stalled = False
+        while True:
+            if review_policy is not None:
+                review = self._review_round(
+                    coord_id=coord_id,
+                    round_index=current,
+                    decision=decision,
+                    outcomes=outcomes,
+                    review_policy=review_policy,
+                    executor=executor,
+                    trace_id=trace_id,
+                    depth=depth,
+                    deadline_seconds=deadline_seconds,
+                    cancel_event=cancel_event,
+                    usage=usage,
+                    approval_gate=approval_gate,
+                    research_approval=research_approval,
+                    trail=trail,
+                    by_round=by_round,
+                    commit=commit,
                 )
-                for index, question in enumerate(questions[:MAX_RESEARCH_QUESTIONS])
-            ]
-            sub = self.coordinate(
-                steps,
-                executor,
+            pending = review is not None and review.status is not ReviewStatus.APPROVED
+            if decision.accepted and not pending:
+                break
+            if current >= limit or stalled:
+                break
+            if ("round", current + 1) in by_round:
+                current += 1
+                entry = by_round[("round", current)]
+                outcomes += self._round_outcomes(entry, current)
+                research += [result_from_dict(d) for d in dict(entry.get("research", {})).values()]
+                decision = evaluate_decision(outcomes, policy, round_index=current)
+                continue
+            keys = disputed_claim_keys(decision, review)
+            targets = revision_targets(keys, outcomes) if review_policy is not None else ()
+            questions = research_questions(decision) if policy.research_capability else ()
+            if not targets and not questions:
+                break
+            current += 1
+            entry, changed = self._resolution_round(
+                coord_id=coord_id,
+                round_index=current,
+                targets=targets,
+                questions=questions,
+                outcomes=outcomes,
+                policy=policy,
+                steps_by_id=steps_by_id,
+                research_approval=research_approval,
+                executor=executor,
+                trace_id=trace_id,
                 depth=depth,
                 deadline_seconds=deadline_seconds,
                 cancel_event=cancel_event,
-                trace_id=trace_id,
-                coordination_id=f"{coord_id}-research-{rounds}",
+                usage=usage,
                 approval_gate=approval_gate,
-                _parent_usage=usage,
-                _persist=False,
             )
-            research.extend(sub.results.values())
-            # Latest report per agent wins inside evaluate_decision (one vote per agent).
-            outcomes = outcomes + self._outcomes(sub.results, round_index=rounds)
-            decision = evaluate_decision(outcomes, policy, round_index=rounds)
+            trail.append(entry)
+            by_round[("round", current)] = entry
+            commit()
+            outcomes += self._round_outcomes(entry, current)
+            research += [result_from_dict(d) for d in dict(entry.get("research", {})).values()]
+            decision = evaluate_decision(outcomes, policy, round_index=current)
+            # Nothing new arrived (every revision refused or unchanged, no research). Another
+            # round would repeat the same request, so the loop reviews this state and stops.
+            stalled = not changed
+
+        rounds = current
+        approved = review is None or review.status is ReviewStatus.APPROVED
+        escalated = not decision.accepted and (rounds > 0 or review is not None)
+        extra_reasons: list[str] = []
+        extra_trace: list[str] = []
+        for entry in trail:
+            if entry.get("type") != "round":
+                continue
+            for refusal in entry.get("refused", []):
+                extra_trace.append(
+                    f"revision refused: {refusal['agent_id']} round {entry['round']} "
+                    f"({refusal['reason']})"
+                )
         if rounds and not decision.accepted:
-            # Keep the underlying verdict (no_quorum, needs_research, ...) so the reason
-            # stays visible; escalation is recorded alongside it.
-            note = f"unresolved after {rounds} research round(s); escalated"
-            decision = replace(
-                decision,
-                escalated=True,
-                reasons=(*decision.reasons, note),
-                trace=(*decision.trace, f"escalate: unresolved after {rounds} round(s)"),
-            )
+            extra_reasons.append(f"unresolved after {rounds} resolution round(s); escalated")
+            extra_trace.append(f"escalate: unresolved after {rounds} round(s)")
+        review_payload: dict[str, Any] | None = None
+        consensus_accepted = decision.accepted
+        accepted = decision.accepted and approved
+        if review is not None:
+            review_payload = review.to_dict()
+            review_payload["resolution_rounds"] = rounds
+            if decision.accepted and not approved:
+                extra_reasons.append(
+                    f"independent review {review.status.value}: " + "; ".join(review.reasons)
+                )
+                extra_trace.append(f"review: {review.status.value}; decision not accepted")
+            self._metric("multi_agent_review_total", status=review.status.value)
         decision = replace(
             decision,
+            accepted=accepted,
+            consensus_accepted=consensus_accepted,
+            review=review_payload,
+            escalated=escalated,
+            reasons=(*decision.reasons, *extra_reasons),
+            trace=(*decision.trace, *extra_trace),
             decision_id=f"dec_{coord_id}",
             coordination_id=coord_id,
             trace_id=trace_id,
@@ -1164,6 +1397,264 @@ class SupervisorAgent:
         if self._metrics is not None:
             self._metrics.observe("multi_agent_consensus_seconds", time.monotonic() - started)
         return decision, tuple(research)
+
+    def _round_outcomes(
+        self, entry: Mapping[str, Any], round_index: int
+    ) -> list[SpecialistOutcome]:
+        results = {
+            sid: result_from_dict(data)
+            for sid, data in {
+                **dict(entry.get("revisions", {})),
+                **dict(entry.get("research", {})),
+            }.items()
+        }
+        return self._outcomes(results, round_index=round_index)
+
+    def _resolution_round(
+        self,
+        *,
+        coord_id: str,
+        round_index: int,
+        targets: Sequence[RevisionTarget],
+        questions: Sequence[str],
+        outcomes: Sequence[SpecialistOutcome],
+        policy: DecisionPolicy,
+        steps_by_id: Mapping[str, DelegatedStep],
+        research_approval: bool,
+        executor: WorkerExecutor,
+        trace_id: str | None,
+        depth: int,
+        deadline_seconds: float | None,
+        cancel_event: threading.Event | None,
+        usage: _BudgetUsage,
+        approval_gate: DelegationApprovalGate | None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Dispatch one round of targeted revisions and research. Returns (entry, changed)."""
+        steps: list[DelegatedStep] = []
+        refused: list[dict[str, Any]] = []
+        target_rows: list[dict[str, Any]] = []
+        previous: dict[str, SpecialistReport] = {}
+        for target in targets:
+            row = {
+                "agent_id": target.agent_id,
+                "step_id": target.step_id,
+                "keys": list(target.keys),
+            }
+            target_rows.append(row)
+            original = steps_by_id.get(target.step_id)
+            prior = _latest_report(outcomes, target.agent_id)
+            if original is None or prior is None:
+                refused.append({**row, "reason": "no_prior_report"})
+                continue
+            if not original.idempotent:
+                # A non-idempotent step may already have had an external effect. Re-running it
+                # to revise its answer could repeat that effect, so the conflict is escalated.
+                refused.append({**row, "reason": "revision_not_idempotent"})
+                continue
+            previous[target.agent_id] = prior
+            steps.append(
+                _revision_step(
+                    original,
+                    target,
+                    prior,
+                    round_index=round_index,
+                    coord_id=coord_id,
+                    requires_approval=original.requires_approval or research_approval,
+                )
+            )
+        for index, question in enumerate(list(questions)[:MAX_RESEARCH_QUESTIONS]):
+            steps.append(
+                DelegatedStep(
+                    step_id=f"research-r{round_index}-{index}",
+                    required_capability=policy.research_capability or "",
+                    payload=_research_payload(policy, question, round_index),
+                    # Research is not checkpointed, so a restart re-runs it: it must be safe.
+                    idempotent=True,
+                    requires_approval=research_approval,
+                )
+            )
+        sub_results: dict[str, DelegationResult] = {}
+        if steps:
+            sub = self.coordinate(
+                steps,
+                executor,
+                depth=depth,
+                deadline_seconds=deadline_seconds,
+                cancel_event=cancel_event,
+                trace_id=trace_id,
+                coordination_id=f"{coord_id}-round-{round_index}",
+                approval_gate=approval_gate,
+                _parent_usage=usage,
+                _persist=False,
+            )
+            sub_results = dict(sub.results)
+        revisions = {
+            sid: result_to_dict(r) for sid, r in sub_results.items() if sid.startswith("revise-")
+        }
+        research_rows = {
+            sid: result_to_dict(r) for sid, r in sub_results.items() if sid.startswith("research-")
+        }
+        changed = bool(research_rows)
+        for sid in revisions:
+            result = sub_results[sid]
+            prior = previous.get(result.agent_id)
+            if (
+                result.succeeded
+                and result.report is not None
+                and prior is not None
+                and result.report.to_dict() != prior.to_dict()
+            ):
+                changed = True
+        entry: dict[str, Any] = {
+            "type": "round",
+            "round": round_index,
+            "targets": target_rows,
+            "refused": refused,
+            "questions": list(questions[:MAX_RESEARCH_QUESTIONS]),
+            "revisions": revisions,
+            "research": research_rows,
+        }
+        return entry, changed
+
+    def _review_round(
+        self,
+        *,
+        coord_id: str,
+        round_index: int,
+        decision: DecisionRecord,
+        outcomes: Sequence[SpecialistOutcome],
+        review_policy: ReviewPolicy,
+        executor: WorkerExecutor,
+        trace_id: str | None,
+        depth: int,
+        deadline_seconds: float | None,
+        cancel_event: threading.Event | None,
+        usage: _BudgetUsage,
+        approval_gate: DelegationApprovalGate | None,
+        research_approval: bool,
+        trail: list[dict[str, Any]],
+        by_round: dict[tuple[str, int], dict[str, Any]],
+        commit: Callable[[], None],
+    ) -> ReviewOutcome:
+        """Review the current conclusion with independent reviewers, or replay a recorded round."""
+        if decision.conclusion is None:
+            # Nothing to approve: a review would only restate the disagreement.
+            return evaluate_reviews(
+                [],
+                policy=review_policy,
+                subject_agents=(),
+                subject_sources=frozenset(),
+                subject_conclusion=None,
+            )
+        entry = by_round.get(("review", round_index))
+        if entry is None:
+            supporting = _supporting_reports(decision, outcomes)
+            # Reviewers are assigned separately from the specialists: the subject's own agents
+            # are never eligible, and each slot gets a different reviewer where one exists.
+            pool = [
+                c.profile.agent_id
+                for c in self.registry.select(
+                    capability=review_policy.reviewer_capability,
+                    exclude=sorted(supporting),
+                )
+            ]
+            subject: dict[str, Any] = {
+                "conclusion": decision.conclusion,
+                "agents": sorted(supporting),
+                "sources": sorted(
+                    {s for report in supporting.values() for s in report.source_set()}
+                ),
+                "reports": [supporting[a].to_dict() for a in sorted(supporting)],
+            }
+            steps: list[DelegatedStep] = []
+            # step_id -> {"kind": ..., "reviewer": agent or None}. A slot with no eligible
+            # reviewer is recorded as missing, so it can never be filled by someone else.
+            slots: dict[str, dict[str, str | None]] = {}
+            review_coord = f"{coord_id}-review-{round_index}"
+            for kind in review_policy.kinds:
+                for slot in range(review_policy.reviewers_per_kind):
+                    step_id = f"review-r{round_index}-{kind.value}-{slot}"
+                    reviewer = pool[slot] if slot < len(pool) else None
+                    slots[step_id] = {"kind": kind.value, "reviewer": reviewer}
+                    if reviewer is None:
+                        continue
+                    steps.append(
+                        DelegatedStep(
+                            step_id=step_id,
+                            required_capability=review_policy.reviewer_capability,
+                            payload=_review_payload(
+                                review_policy, kind, subject, review_coord, step_id
+                            ),
+                            # Reviewers are read-only by contract, so a repeat is harmless.
+                            idempotent=True,
+                            requires_approval=research_approval,
+                            target_agent_id=reviewer,
+                        )
+                    )
+            sub_results: dict[str, DelegationResult] = {}
+            if steps:
+                sub = self.coordinate(
+                    steps,
+                    executor,
+                    depth=depth,
+                    deadline_seconds=deadline_seconds,
+                    cancel_event=cancel_event,
+                    trace_id=trace_id,
+                    coordination_id=review_coord,
+                    approval_gate=approval_gate,
+                    _parent_usage=usage,
+                    _persist=False,
+                )
+                sub_results = dict(sub.results)
+            entry = {
+                "type": "review",
+                "round": round_index,
+                "subject": subject,
+                "slots": slots,
+                "results": {sid: result_to_dict(r) for sid, r in sub_results.items()},
+            }
+            trail.append(entry)
+            by_round[("review", round_index)] = entry
+            commit()
+        submissions: list[ReviewSubmission] = []
+        slots_by_step: dict[str, dict[str, Any]] = dict(entry["slots"])
+        for step_id, slot_info in slots_by_step.items():
+            kind_value = str(slot_info["kind"])
+            assigned = slot_info.get("reviewer")
+            data = dict(entry["results"]).get(step_id)
+            result = result_from_dict(data) if data is not None else None
+            report: ReviewReport | None = None
+            reason: str | None = None
+            agent = result.agent_id if result is not None else (assigned or "none")
+            if assigned is None:
+                reason = "no_reviewer_available"
+            elif result is None:
+                reason = "not_dispatched"
+            elif not result.succeeded:
+                reason = result.error_code or (result.state.value if result.state else "failed")
+            else:
+                report = parse_review(result.output)
+                if report is None:
+                    reason = "no_report"
+            submissions.append(
+                ReviewSubmission(
+                    kind=ReviewKind(kind_value),
+                    step_id=step_id,
+                    reviewer_agent_id=agent
+                    if agent not in ("", "none")
+                    else f"unassigned:{step_id}",
+                    report=report,
+                    missing_reason=reason,
+                )
+            )
+        subject = dict(entry["subject"])
+        return evaluate_reviews(
+            submissions,
+            policy=review_policy,
+            subject_agents=subject["agents"],
+            subject_sources=frozenset(subject["sources"]),
+            subject_conclusion=subject["conclusion"],
+        )
 
     def _metric(self, name: str, amount: float = 1.0, **labels: str) -> None:
         if self._metrics is not None:
@@ -1431,6 +1922,8 @@ class SupervisorAgent:
                 role=step.required_role,
                 exclude=sorted(excluded),
             )
+            if step.target_agent_id is not None:
+                candidates = [c for c in candidates if c.profile.agent_id == step.target_agent_id]
             if not candidates:
                 code, message = last_code, last_error
                 if capability != step.required_capability:
@@ -1961,6 +2454,7 @@ class SupervisorAgent:
         coordination_id: str | None = None,
         budget_ledger: Any | None = None,
         decision_policy: DecisionPolicy | None = None,
+        review_policy: ReviewPolicy | None = None,
     ) -> CoordinationReport:
         """Delegate steps through canonical AgentService, TaskService, and SequentialRuntime.
 
@@ -2063,14 +2557,17 @@ class SupervisorAgent:
                 )
             # A structured specialist report is evidence; anything else stays plain text.
             result = executed.result
+            candidates: list[object] = [result]
             if isinstance(result, dict) and isinstance(result.get("outputs"), list):
-                outputs = result["outputs"]
-                report = parse_report(outputs[0]) if outputs else None
+                candidates = [result["outputs"][0]] if result["outputs"] else []
+            for candidate_value in candidates:
+                report = parse_report(candidate_value)
                 if report is not None:
                     return report
-            report = parse_report(result)
-            if report is not None:
-                return report
+                review = parse_review(candidate_value)
+                if review is not None:
+                    # Reviews travel as JSON text, so they persist with the step result.
+                    return json.dumps(review.to_dict(), sort_keys=True)
             return str(executed.result or "succeeded")
 
         return self.coordinate(
@@ -2082,4 +2579,5 @@ class SupervisorAgent:
             trace_id=trace_id,
             coordination_id=coord_id,
             decision_policy=decision_policy,
+            review_policy=review_policy,
         )

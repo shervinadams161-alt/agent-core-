@@ -441,12 +441,28 @@ role-based team templates.
 Values are constructor arguments. The API does not expose them as environment
 settings in this change.
 
+## Independent review and conflict resolution (Mission 2)
+
+`_decide` runs a bounded loop: consensus, then an optional review round, then targeted revision of
+the specialists that made a disputed claim, then consensus and review again. Reviewers run as
+steps with `target_agent_id`, so a reviewer is chosen by the Supervisor and never by a worker.
+A subject's own agents are excluded from review. Revision requests go only to idempotent
+specialists whose latest report names a disputed key. The loop stops when the decision and review
+are approved, when `max_resolution_rounds` is reached, or when a round changes nothing.
+
+Each round is committed to the mission trail with its submissions, exclusions, and revisions.
+Restart replays recorded rounds and runs an interrupted round again. Review policy is stored with
+the mission state. See [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md) for the rules and the
+acceptance matrix.
+
+Over HTTP, `review_policy` needs a `decision_policy` and a `review_tool`. A disputed or unreviewed
+decision returns `409` with `review_status` and the unresolved claim keys.
+
 ## Known gaps
 
 See [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md) for the full list. The
-main ones: no independent reviewer agents, no model-assisted selection, no token or
-cost budget at the supervisor, no automatic conflict resolution between workers
-(conflicts are reported by `compare_evidence`, not resolved), and the new capabilities
+main ones: no model-assisted selection, no dynamic agent selection, no distributed reviewers, no
+token or cost budget at the supervisor, and the new capabilities
 (approval gates, clarification and handoff, resume, shared memory, artifacts, and
 consensus) are library-level. Over HTTP, a coordination is durable and budgeted, but a
 client cannot resume, gate, answer, or hand off a step.

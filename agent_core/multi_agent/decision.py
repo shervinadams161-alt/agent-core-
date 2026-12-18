@@ -301,6 +301,11 @@ class DecisionRecord:
     decision_id: str | None = None
     coordination_id: str | None = None
     trace_id: str | None = None
+    #: Consensus result before independent review. ``accepted`` is the final gate:
+    #: consensus accepted *and* the review (when one ran) approved.
+    consensus_accepted: bool | None = None
+    #: Independent review outcome (see ``review.ReviewOutcome.to_dict``), when one ran.
+    review: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -309,6 +314,8 @@ class DecisionRecord:
             "trace_id": self.trace_id,
             "verdict": self.verdict.value,
             "accepted": self.accepted,
+            "consensus_accepted": self.consensus_accepted,
+            "review": dict(self.review) if self.review is not None else None,
             "conclusion": self.conclusion,
             "support": dict(self.support),
             "dissent": {k: [list(c) for c in v] for k, v in self.dissent.items()},

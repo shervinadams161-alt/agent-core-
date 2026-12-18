@@ -208,23 +208,38 @@ histogram `multi_agent_consensus_seconds`.
 | Failed and partial specialists | implemented | integrated (`succeeded` follows verdict) | integrated | lifecycle tests |
 | Resume keeps reports and re-evaluates decision | implemented | integrated | integrated (restored reports) | `test_multi_agent_evidence_persistence.py` |
 | Spy proof that Supervisor calls both systems | verified | integrated | n/a | `test_supervisor_really_invokes_evidence_comparison_and_consensus` |
-| HTTP coordination with a decision policy | **not implemented** | **not integrated** | n/a | none |
-| DAG planning executor with a decision | **not implemented** | **not integrated** | n/a | none |
-| Automatic re-evaluation of the disputing specialist | **not implemented** | n/a | n/a | none |
+| HTTP coordination with a decision policy | implemented | integrated (`POST /v1/supervisor/coordinate`) | record in the mission state | `test_decision_integration.py` |
+| DAG planning executor with a decision | implemented | integrated (`result.decision`, `decision_not_accepted`) | policy and decision survive restart | `test_decision_integration.py` |
+| Automatic re-evaluation of the disputing specialist | implemented, bounded (`max_resolution_rounds`) | integrated (`_decide` resolution loop) | every round in the trail; replayed on resume | `test_multi_agent_review_lifecycle.py`, `test_review_http.py` |
+| Reviewer roles, capability profiles, and assignment | implemented | integrated (`reviewer_capability`, `target_agent_id`) | review steps in the trail | `test_multi_agent_review.py`, `test_multi_agent_review_lifecycle.py` |
+| Structured review reports (findings, evidence, severity, confidence) | implemented | integrated | integrated (`decision.review`) | `test_multi_agent_review.py` |
+| Reviewer independence: self-review, duplicates, wrong subject, copied conclusion | implemented | integrated | integrated | `test_multi_agent_review.py` |
+| Reviewer source overlap and correlated votes | implemented | integrated | integrated | `test_multi_agent_review.py` |
+| Weighted reviewer quorum and critical veto | implemented | integrated | integrated | `test_multi_agent_review.py`, `test_review_http.py` |
+| Review disagreement stays explicit (no fabricated agreement) | implemented | integrated | integrated | `test_review_http.py` |
+| Review restart recovery (SQLite, killed process) | implemented | integrated | integrated | `test_review_process.py` (real `os._exit`) |
+| Review budget, deadline, and dispatch limits | implemented | integrated (shared budget tracker) | per-round trail | `test_multi_agent_review_lifecycle.py` |
+| Review policies for security or factual accuracy as separate models | **not implemented** (kinds are labels; the reviewer agent decides) | n/a | n/a | none |
+| Reviewer quality calibrated from outcomes | **not implemented** | n/a | n/a | none |
+| Distributed or remote reviewers | **not implemented** (out of scope) | n/a | n/a | none |
 | Probabilistic or model-based quality scoring | **not implemented** (quality is rule-based) | n/a | n/a | none |
 
 ## Limits
 
-- **HTTP and planning do not decide.** `POST /v1/supervisor/coordinate` and DAG plan execution call
-  `coordinate` without a `decision_policy`, so they return the existing report only.
-- **Conflicts are not resolved automatically.** Research adds evidence and escalates; a
-  disputed claim is resolved only by a person or a new policy. The disputing specialist
-  is not asked to revise.
+- **Review kinds are labels.** The `kinds` value names what a reviewer is asked to check. The
+  engine does not run a different algorithm for `security` or `factual`; the reviewer agent does
+  the checking.
+- **Resolution is bounded.** At most `max_resolution_rounds` rounds run. A claim that is still
+  disputed is escalated, not resolved. A disputed claim with no revisable specialist is escalated
+  at once.
+- **Reviewer assignment is static.** Reviewers are picked from the registry by capability. No
+  dynamic selection is done, and no distributed workers are used.
 - **Quality is rule-based.** Kind, age, and confidence are fixed factors. Confidence is
   the value the specialist reports, and it is not calibrated.
 - **Correlation uses source identifiers.** Two specialists who cite different sources for
   the same underlying fact are not detected as correlated.
-- **Resume does not persist the policy.** The caller passes the policy again.
+- **Library-level resume does not persist the policy.** Mission-level resume restores the
+  `decision_policy` and `review_policy` from the mission state.
 - **Research is re-run on resume.** Research rounds are not checkpointed. They run again
   after a restart, so a research capability must be safe to repeat.
 - **Expertise is static metadata.** It is not learned from outcomes.

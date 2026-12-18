@@ -1191,6 +1191,23 @@ never re-run automatically.
   `voter_clusters`, `policy`, `decision_id`, `coordination_id`, and `trace_id`. A decision that is not
   accepted returns `409` with `succeeded: false`. The decision is never reported as accepted unless
   the policy was met.
+* `review_policy` (optional) — an independent review gate on the decision. It needs a
+  `decision_policy` (request or configured) and a `review_tool`, otherwise `400 validation_error`
+  before any worker runs. Fields: `kinds` (`code`, `research`, `reasoning`, `security`, `factual`,
+  `output_quality`; at most 6), `reviewers_per_kind` (1–5), `quorum` (≤ `reviewers_per_kind`),
+  `approval_threshold` (in (0.5, 1.0]), `max_source_overlap` (in (0, 1]), `reviewer_capability`,
+  `review_tool` (a registered tool the reviewers are granted), `max_resolution_rounds` (0–3), and
+  `reviewer_weights` (agent id → positive weight). Unknown or invalid fields are refused.
+* Reviewers are chosen from agents with `reviewer_capability`. A subject's own agents are never
+  reviewers, and each review slot gets a different reviewer where one exists. A reviewer whose
+  report copies the subject's sources, duplicates another reviewer, or is about another conclusion is
+  excluded with a recorded reason. Correlated reviewers count as one vote.
+* Response additions: `review_status` (`approved`, `rejected`, `disputed`, `no_quorum`, or
+  `not_reviewed`), `consensus_accepted` (the consensus verdict before review), and
+  `decision.review`, which holds the review verdict, excluded reports with reasons, clusters,
+  dissent, and `resolution_rounds`. A decision is accepted only when consensus and review both
+  accept it. A review that is disputed, rejected, or without quorum returns `409`, and the trace
+  shows the unresolved claim keys.
 
 ### `GET /v1/supervisor/roster` — operator only
 

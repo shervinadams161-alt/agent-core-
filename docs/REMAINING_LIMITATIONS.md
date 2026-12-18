@@ -6,10 +6,10 @@
 4. **Distributed Multi-Node Workers**: `WorkflowEngine` and `TaskWorker` use bounded local concurrency (`ThreadPoolExecutor` + SQLite), not a multi-node distributed broker.
 5. **Encryption at Rest**: SQLite persistence relies on OS filesystem protections rather than application-level database encryption.
 6. **Multi-agent: not implemented** (see [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md)):
-   - independent reviewer agents and model-assisted quality judgement;
+   - model-assisted quality judgement in review (review kinds are labels; reviewer agents judge, and the engine does not use a model);
+   - dynamic agent selection and distributed reviewers (reviewers are picked from the registry by capability, on one host);
+   - conflict resolution beyond the bounded review rounds (`max_resolution_rounds`, at most 3): a claim still disputed after them is escalated, not resolved; see [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md));
    - model-assisted agent selection and per-step model routing;
-   - automatic conflict resolution between workers (`compare_evidence` reports conflicts and the Supervisor escalates them after a bounded research round; nothing resolves them automatically, and the disputing specialist is not re-run);
-   - evidence and consensus decisions over HTTP and in planning runs (the Supervisor decides only when `coordinate` receives a `DecisionPolicy`; the HTTP route and the DAG executor do not pass one; see [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md));
    - token and cost budgets enforced at the supervisor (planning runs have `PlanBudget`; the supervisor budget counts dispatches and attempts only);
    - peer-to-peer messaging beyond the request and reply pattern (clarification and handoff are worker-signalled, not peer chat);
    - automatic attachment of artifacts or shared-memory entries to worker payloads.

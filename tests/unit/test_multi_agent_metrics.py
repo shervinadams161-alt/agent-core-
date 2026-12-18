@@ -16,7 +16,7 @@ from agent_core.multi_agent import (
 from agent_core.observability.metrics import MetricsRegistry
 
 
-def _sup(metrics: MetricsRegistry, *caps: tuple[str, str]) -> SupervisorAgent:
+def _sup(metrics: MetricsRegistry, *caps: tuple[str, str], max_workers: int = 4) -> SupervisorAgent:
     reg = CapabilityRegistry()
     for agent_id, cap in caps:
         reg.register(
@@ -27,7 +27,9 @@ def _sup(metrics: MetricsRegistry, *caps: tuple[str, str]) -> SupervisorAgent:
                 max_concurrent=4,
             )
         )
-    return SupervisorAgent("sup-m", reg, AgentMessageBus(), metrics=metrics)
+    return SupervisorAgent(
+        "sup-m", reg, AgentMessageBus(), metrics=metrics, max_workers=max_workers
+    )
 
 
 def _counter(metrics: MetricsRegistry, name: str, **labels: str) -> float:
@@ -47,7 +49,9 @@ def test_success_is_counted_per_state_and_per_outcome():
 
 def test_budget_refusals_and_clarifications_are_counted():
     metrics = MetricsRegistry()
-    sup = _sup(metrics, ("w1", "work"))
+    # Independent steps race for one delegation when dispatched in parallel, so which step is
+    # refused was nondeterministic. One worker makes dispatch order the listed order.
+    sup = _sup(metrics, ("w1", "work"), max_workers=1)
 
     def executor(agent, sid, payload):
         if sid == "ask":

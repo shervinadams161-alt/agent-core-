@@ -367,6 +367,9 @@ class DelegatedStep:
     #: When True the supervisor dispatches this step only after an approval is granted.
     #: Without an approval gate configured, the step is refused (fail closed).
     requires_approval: bool = False
+    #: Pin the step to one agent (used for revision requests). The step fails with
+    #: ``no_candidate`` rather than running on another agent that holds the capability.
+    target_agent_id: str | None = None
 
 
 class WorkerCrashedError(Exception):
