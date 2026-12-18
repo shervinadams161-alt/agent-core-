@@ -127,11 +127,12 @@ curl -s -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" http://127.0.0.1:8430/v
 With `AGENT_CORE_API_TOKEN` set, every non-public route requires
 `Authorization: Bearer <token>`. Without a token the server refuses to bind
 any non-loopback address. `AGENT_CORE_OPERATOR_KEY` (sent as `X-Operator-Key`)
-is required for the thirteen operator-only routes — permission and
-model-config changes, agent shutdown, session expiry, task recovery, worker
-start/stop, approval decisions, tool enable/disable, the audit trail, token
-issuance, supervisor coordination and the budget-ledger reset — setting it is
-optional; it is **disabled** when unset.
+is required for the 28 operator-only routes (`auth=operator` in the OpenAPI
+spec, each calling `require_operator`) — permission and model-config changes,
+agent shutdown, session expiry, task recovery, worker start/stop, approval
+decisions, tool enable/disable, the audit trail, token issuance, mission
+scheduler and report, and the budget-ledger reset. Setting it is optional; it
+is **disabled** when unset.
 `AGENT_CORE_ENV=production` makes both mandatory, refuses `DEBUG` logging and
 never registers the implicit mock provider. Every response carries an
 `X-Request-Id` (yours when it is well formed, otherwise generated).
@@ -317,6 +318,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | provider integration guide (mock + Anthropic + Gemini, adding a provider) |
 | [`docs/GEMINI.md`](docs/GEMINI.md) | Google Gemini / AI Studio setup, key + model config, opt-in real tests, limits, rotation |
 | [`docs/MULTI_AGENT_ACCEPTANCE.md`](docs/MULTI_AGENT_ACCEPTANCE.md) | Mission 7 acceptance matrix: requirements mapped to code and tests, with live-provider and process-level status |
+| [`docs/MISSION6_ACCEPTANCE_MATRIX.md`](docs/MISSION6_ACCEPTANCE_MATRIX.md) | Mission 6 matrix: observability, reporting and documentation, each requirement mapped to code, route, test and status |
 | [`docs/DISTRIBUTED_TRANSPORT.md`](docs/DISTRIBUTED_TRANSPORT.md) | durable fenced transport, node bindings, and mission delivery to nodes on one host (local adapter; HTTP node surface, remote storage, and production brokers not built) |
 | [`docs/ROUTING.md`](docs/ROUTING.md) | model routing guide (selection, capabilities, fallback, explanations) |
 | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | configuration reference (all environment variables) |

@@ -265,3 +265,33 @@ class TestLinks:
         readme = (ROOT / "README.md").read_text()
         missing = [path.name for path in sorted(DOCS.glob("*.md")) if path.name not in readme]
         assert missing == []
+
+
+class TestOperatorRouteCountClaims:
+    """Documents that state the operator-route count must match the OpenAPI spec.
+
+    The count was stale ("thirteen") while 28 routes are operator-gated. These checks derive
+    the number from the spec and fail if a live document drifts from it again.
+    """
+
+    def _operator_count(self) -> int:
+        from agent_core.api.openapi import ROUTES
+
+        return sum(1 for route in ROUTES if route.auth == "operator")
+
+    @pytest.mark.parametrize("name", ["README.md", "SECURITY.md"])
+    def test_no_document_keeps_the_stale_thirteen_claim(self, name: str) -> None:
+        text = _read(name)
+        assert "thirteen operator" not in text.lower()
+        assert "thirteen operator routes" not in text.lower()
+
+    def test_readme_states_the_source_derived_operator_count(self) -> None:
+        expected = f"{self._operator_count()} operator-only routes"
+        assert expected in _read("README.md")
+
+    def test_multi_agent_acceptance_states_the_source_derived_non_public_count(self) -> None:
+        from agent_core.api.openapi import ROUTES
+
+        public = {"/", "/v1/health", "/v1/version"}
+        non_public = sum(1 for route in ROUTES if route.path not in public)
+        assert f"All {non_public} non-public routes" in _read("MULTI_AGENT_ACCEPTANCE.md")

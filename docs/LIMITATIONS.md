@@ -134,9 +134,11 @@ as model intelligence or calibrated confidence.
   be resumed in library code. A non-idempotent step that was in flight across a
   restart is recorded as `unknown_outcome` and is not re-run. Supervisor budgets
   cap dispatches and attempts. Approval gates, clarification and handoff, shared
-  memory, artifacts, evidence and consensus decisions, and metrics are library-level;
-  over HTTP, gates,
-  resume, clarification, and handoff are not available. See
+  memory, artifacts, evidence and consensus decisions are library-level on the
+  durable mission path. Over HTTP, mission-step clarification and handoff are
+  available (`POST /v1/missions/{id}/steps/{step}/clarifications` and `.../handoffs`);
+  approval gates and resuming a gated mission are not (the `/v1/approvals*` routes
+  gate tasks, not missions). See
   [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md) for what is and is
   not implemented. Agents do not share private state or plan jointly.
 - **Autonomous planning loops** — a model task calls the model **once**. Tool
@@ -517,7 +519,9 @@ executing one plan create one mission. These are process-tested, not simulated.
 ## Observability and API hardening limitations (Phase 3 Increment 4)
 
 - **In-process metrics reset on restart** — request counts, latencies,
-  rate-limit rejections and worker cycle counters live in memory. The domain
+  rate-limit rejections, worker cycle counters, the `agent_core_mission_*` and
+  `agent_core_scheduler_events_total` series, and the legacy `multi_agent_*`
+  series live in memory. The domain
   figures (`agent_core_tasks`, `agent_core_tool_executions_total`, …) are
   derived from the database at scrape time and therefore survive, but they are
   `GROUP BY` scans: there is no incremental counter and no cache, so scrape at
