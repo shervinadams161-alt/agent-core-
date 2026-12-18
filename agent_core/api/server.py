@@ -28,6 +28,7 @@ import hmac
 import json
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -213,6 +214,9 @@ class ApiServer:
                 path=request.path,
                 method=request.method,
                 error_type=type(exc).__name__,
+                error_message=str(exc)[:500],
+                # Bounded traceback: stderr only, never returned to the client.
+                traceback=traceback.format_exc()[-4000:],
             )
             return _error(500, "internal_error", "an unexpected error occurred"), route
 

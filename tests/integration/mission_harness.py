@@ -14,8 +14,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -33,10 +35,15 @@ class Server:
         request_ttl: int = 3600,
         approval_ttl: int = 900,
         log_dir: Path | None = None,
+        scheduler: bool = True,
     ) -> None:
         self.db_path = db_path
         self.request_ttl = request_ttl
         self.approval_ttl = approval_ttl
+        # The server runs its MissionScheduler in the background by default, exactly as in
+        # production. A test that asserts operator-driven semantics (a `run` call after a TTL)
+        # must pass scheduler=False. Otherwise the background advance can win the race.
+        self.scheduler = scheduler
         self.log_dir = log_dir or Path(tempfile.mkdtemp(prefix="mission-harness-"))
         self.proc: subprocess.Popen[bytes] | None = None
         self.base = ""
@@ -57,6 +64,7 @@ class Server:
                 "AGENT_CORE_ARTIFACT_ROOT": str(self.log_dir / "artifacts"),
                 "AGENT_CORE_MISSION_REQUEST_TTL_SECONDS": str(self.request_ttl),
                 "AGENT_CORE_APPROVAL_TTL_SECONDS": str(self.approval_ttl),
+                "AGENT_CORE_MISSION_SCHEDULER_ENABLED": "true" if self.scheduler else "false",
                 "AGENT_CORE_LOG_LEVEL": "ERROR",
             }
         )
@@ -74,11 +82,10 @@ class Server:
             stdout=subprocess.PIPE,
             stderr=stderr,
         )
-        assert self.proc.stdout is not None
+        out = self.proc.stdout
+        assert out is not None
         line: list[bytes] = []
-        reader = threading.Thread(
-            target=lambda: line.append(self.proc.stdout.readline()), daemon=True
-        )  # type: ignore[union-attr]
+        reader = threading.Thread(target=lambda: line.append(out.readline()), daemon=True)
         reader.start()
         reader.join(timeout=60)
         if not line or not line[0]:
@@ -155,10 +162,33 @@ class Server:
         return body["token"]
 
 
-def new_server(tmp_path: Path, *, request_ttl: int = 3600, approval_ttl: int = 900) -> Server:
+def new_server(
+    tmp_path: Path,
+    *,
+    request_ttl: int = 3600,
+    approval_ttl: int = 900,
+    scheduler: bool = True,
+) -> Server:
     return Server(
         tmp_path / "agent_core.db",
         request_ttl=request_ttl,
         approval_ttl=approval_ttl,
         log_dir=tmp_path / "logs",
+        scheduler=scheduler,
     )
+
+
+def wait_until(predicate: Callable[[], Any], *, what: str, timeout: float = 30.0) -> Any:
+    """Poll ``predicate`` until it returns a truthy value, or fail after ``timeout`` seconds.
+
+    This is a bounded condition wait, not a fixed sleep. A slow machine delays the
+    condition, but it cannot make the test pass or fail early.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+        time.sleep(0.05)

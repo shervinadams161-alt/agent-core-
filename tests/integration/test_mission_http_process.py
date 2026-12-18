@@ -8,14 +8,14 @@ harness only speaks HTTP.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from .mission_harness import API_TOKEN, Server, new_server
+from .mission_harness import API_TOKEN, Server, new_server, wait_until
 
 
 @pytest.fixture
@@ -475,7 +475,9 @@ class TestTimeouts:
     def test_expired_clarification_is_terminal_and_unknown_outcome_for_non_idempotent(
         self, make_server: Any
     ) -> None:
-        s = make_server(request_ttl=1)
+        # scheduler=False: this test asserts the operator's run after expiry, so nothing else
+        # may advance the mission in between.
+        s = make_server(request_ttl=1, scheduler=False)
         s.start()
         w = _workers(s)
         mid = _mission(s, [{"step_id": "a", "required_capability": "deploy"}])
@@ -487,7 +489,11 @@ class TestTimeouts:
             token=w["ta"],
         )
         assert status == 201
-        time.sleep(1.5)
+        # Lazy expiry on read: wait until both requests have expired, bounded, no fixed sleep.
+        wait_until(
+            lambda: _request_states(s, mid).get("clarification") == "expired",
+            what="clarification request to expire",
+        )
         status, body = s.call("GET", f"/v1/missions/{mid}/requests", operator=True)
         by_kind = {r["kind"]: r["state"] for r in body["requests"]}
         # An open assignment is a lease on the step: it expires on the same TTL.
@@ -504,23 +510,30 @@ class TestTimeouts:
         assert run["succeeded"] is False
 
     def test_expired_assignment_for_idempotent_step_is_plain_expiry(self, make_server: Any) -> None:
-        s = make_server(request_ttl=1)
+        s = make_server(request_ttl=1, scheduler=False)
         s.start()
         _workers(s)
         mid = _mission(s, SIMPLE)
         _run(s, mid)
-        time.sleep(1.5)
+        wait_until(
+            lambda: _assignment_state(s, mid) == "expired",
+            what="assignment lease to expire",
+        )
         assert _state(_run(s, mid), "a") == ("failed", "assignment_expired")
 
     def test_unanswered_approval_expires_and_fails_closed(self, make_server: Any) -> None:
-        s = make_server(approval_ttl=1)
+        # scheduler=False: the operator's decision and run are the events under test.
+        s = make_server(approval_ttl=1, scheduler=False)
         s.start()
         mid = _mission(
             s, [{"step_id": "b", "required_capability": "deploy", "requires_approval": True}]
         )
         _run(s, mid)
         approval_id = _pending_approval(s)
-        time.sleep(1.5)
+        wait_until(
+            lambda: _approval_status(s, approval_id) == "expired",
+            what="approval to expire",
+        )
         assert (
             s.call(
                 "POST", f"/v1/approvals/{approval_id}/decision", {"approve": True}, operator=True
@@ -532,16 +545,81 @@ class TestTimeouts:
         assert any(h["payload"].get("status") == "expired" for h in history["history"])
 
     def test_expiry_sweep_moves_pending_approval(self, make_server: Any) -> None:
+        # scheduler=False and no status read: a read expires the approval lazily, which
+        # would leave the explicit sweep nothing to move. Wait on the approval's own deadline.
+        s = make_server(approval_ttl=1, scheduler=False)
+        s.start()
+        mid = _mission(
+            s, [{"step_id": "b", "required_capability": "deploy", "requires_approval": True}]
+        )
+        _run(s, mid)
+        approval_id = _pending_approval(s)
+        deadline = _approval_expires_at(s, approval_id)
+        wait_until(lambda: _clock_past(deadline), what="approval deadline to pass")
+        status, body = s.call("POST", "/v1/approvals/expire", {}, operator=True)
+        assert status == 200 and body["expired"] == 1
+        assert s.call("POST", "/v1/approvals/expire", {}, operator=True)[1]["expired"] == 0
+
+
+class TestSchedulerDrivenExpiry:
+    def test_scheduler_fails_expired_approval_without_any_operator_call(
+        self, make_server: Any
+    ) -> None:
+        """Regression for the flaky expiry tests: the background scheduler is a real actor.
+
+        With the scheduler on and no operator call, an expired approval must fail the mission
+        closed, and the approval must end expired. A test that calls `run` after the TTL must
+        account for this, because the mission may already be terminal (409).
+        """
         s = make_server(approval_ttl=1)
         s.start()
         mid = _mission(
             s, [{"step_id": "b", "required_capability": "deploy", "requires_approval": True}]
         )
         _run(s, mid)
-        time.sleep(1.5)
-        status, body = s.call("POST", "/v1/approvals/expire", {}, operator=True)
-        assert status == 200 and body["expired"] == 1
-        assert s.call("POST", "/v1/approvals/expire", {}, operator=True)[1]["expired"] == 0
+        approval_id = _pending_approval(s)
+        wait_until(
+            lambda: _mission_status(s, mid) == "failed",
+            what="scheduler to fail the mission after approval expiry",
+        )
+        status, history = s.call("GET", f"/v1/approvals/{approval_id}/history", operator=True)
+        assert status == 200
+        assert any(h["payload"].get("status") == "expired" for h in history["history"])
+        # The mission is terminal, so an operator run is refused rather than re-advancing it.
+        status, body = s.call("POST", f"/v1/missions/{mid}/run", {}, operator=True)
+        assert status == 409 and body["error"]["code"] == "conflict", body
+
+
+def _request_states(s: Server, mid: str) -> dict[str, str]:
+    status, body = s.call("GET", f"/v1/missions/{mid}/requests", operator=True)
+    assert status == 200, body
+    return {r["kind"]: r["state"] for r in body["requests"]}
+
+
+def _assignment_state(s: Server, mid: str) -> str | None:
+    return _request_states(s, mid).get("assignment")
+
+
+def _approval_status(s: Server, approval_id: str) -> str:
+    status, body = s.call("GET", f"/v1/approvals/{approval_id}", operator=True)
+    assert status == 200, body
+    return str(body["approval"]["status"])
+
+
+def _approval_expires_at(s: Server, approval_id: str) -> datetime:
+    status, body = s.call("GET", f"/v1/approvals/{approval_id}", operator=True)
+    assert status == 200, body
+    return datetime.fromisoformat(str(body["approval"]["expires_at"]).replace("Z", "+00:00"))
+
+
+def _clock_past(deadline: datetime) -> bool:
+    return datetime.now(UTC) >= deadline
+
+
+def _mission_status(s: Server, mid: str) -> str:
+    status, body = s.call("GET", f"/v1/missions/{mid}", operator=True)
+    assert status == 200, body
+    return str(body["status"])
 
 
 # ---------------------------------------------------------------- restarts and resume
