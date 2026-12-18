@@ -37,6 +37,7 @@ from ..events.contracts import AUDIT_CATEGORIES, Event, EventType
 from ..memory.permissions import MemoryActor
 from ..models import Agent, AgentStatus, Approval, ApprovalStatus, Session, Task, TaskStatus
 from ..multi_agent.decision import DecisionPolicy, DecisionRecord
+from ..multi_agent.model_routing import StepModelPolicy
 from ..multi_agent.review import ReviewPolicy
 from ..observability.context import (
     TRACE_ID_HEADER,
@@ -192,6 +193,7 @@ _DELEGATED_STEP_KEYS = frozenset(
         "output_contract",
         "deadline_seconds",
         "required_role",
+        "model_policy",
     }
 )
 
@@ -259,9 +261,20 @@ def _parse_delegated_step(raw: Any, index: int, *, mission: bool = False) -> Any
         if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
             raise ValidationError(f"steps[{index}].output_contract.json_object_keys is invalid")
         contract = OutputContract(json_object_keys=tuple(keys))
+    model_policy_raw = raw.get("model_policy")
+    model_policy: dict[str, Any] | None = None
+    if model_policy_raw is not None:
+        if not isinstance(model_policy_raw, dict):
+            raise ValidationError(f"steps[{index}].model_policy must be an object")
+        try:
+            StepModelPolicy.from_dict(model_policy_raw)
+        except ValidationError as exc:
+            raise ValidationError(f"steps[{index}].model_policy: {exc}") from exc
+        model_policy = dict(model_policy_raw)
     return DelegatedStep(
         step_id=step_id,
         required_capability=capability,
+        model_policy=model_policy,
         payload=payload,
         required_tool=tool,
         depends_on=tuple(depends_on),

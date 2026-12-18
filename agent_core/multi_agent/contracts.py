@@ -370,6 +370,13 @@ class DelegatedStep:
     #: Pin the step to one agent (used for revision requests). The step fails with
     #: ``no_candidate`` rather than running on another agent that holds the capability.
     target_agent_id: str | None = None
+    #: Per-step model policy (see ``model_routing.StepModelPolicy``), JSON-safe and validated
+    #: when the graph is validated. ``None`` means the step is not routed to a model.
+    model_policy: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.model_policy is not None:
+            object.__setattr__(self, "model_policy", MappingProxyType(dict(self.model_policy)))
 
 
 class WorkerCrashedError(Exception):
@@ -500,6 +507,10 @@ class DelegationResult:
     #: Ids of artifacts registered for this step's output. References only; content
     #: stays in the artifact store and is shared with dependents by grant, not copy.
     artifact_ids: tuple[str, ...] = ()
+    #: One selection explanation per attempt (see ``selection.SelectionDecision``).
+    selections: tuple[Mapping[str, Any], ...] = ()
+    #: One planned model route per routed attempt (see ``model_routing.StepRoute``).
+    model_routes: tuple[Mapping[str, Any], ...] = ()
 
 
 def replace_result(result: DelegationResult, **changes: Any) -> DelegationResult:

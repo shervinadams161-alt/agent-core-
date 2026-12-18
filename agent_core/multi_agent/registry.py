@@ -47,6 +47,9 @@ class _Entry:
     failures: int = 0
     latency_ewma: float | None = None
     in_flight: int = 0
+    #: Verifier outcomes for this agent's attempts (historical quality evidence).
+    verified_passes: int = 0
+    verifications: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +62,20 @@ class SelectionCandidate:
     failure_rate: float
     mean_latency: float | None
     reasons: tuple[str, ...] = field(default_factory=tuple)
+    #: Verifier outcomes behind this agent's historical quality (selection scores them).
+    verified_passes: int = 0
+    verifications: int = 0
+
+
+def _service_metadata(ag: Any) -> dict[str, Any]:
+    """Profile metadata derived from an AgentService record (no prompts, no credentials)."""
+    return {
+        "name": ag.name,
+        "status": ag.status.value,
+        # Operator-set model preference. Per-step routing reads it; it is not a grant.
+        "preferred_provider": getattr(ag, "preferred_provider", None),
+        "preferred_model": getattr(ag, "preferred_model", None),
+    }
 
 
 class CapabilityRegistry:
@@ -197,6 +214,8 @@ class CapabilityRegistry:
                             failure_rate=failure_rate,
                             mean_latency=latency,
                             reasons=tuple(reasons),
+                            verified_passes=entry.verified_passes,
+                            verifications=entry.verifications,
                         ),
                     )
                 )
@@ -204,6 +223,35 @@ class CapabilityRegistry:
             return [
                 replace(candidate, rank=index) for index, (_, candidate) in enumerate(scored, 1)
             ]
+
+    def inventory(
+        self,
+        *,
+        capability: str,
+        tool: str | None = None,
+        role: AgentRole | None = None,
+    ) -> list[tuple[str, str | None]]:
+        """Every registered agent with the reason it is ineligible (``None`` = eligible).
+
+        Unlike :meth:`select`, this does not drop ineligible agents. It is the evidence behind
+        an exclusion, so an operator can see why an agent was not chosen.
+        """
+        with self._lock:
+            rows: list[tuple[str, str | None]] = []
+            for agent_id in sorted(self._entries):
+                entry = self._entries[agent_id]
+                profile = self._with_health(entry)
+                reason: str | None = None
+                if capability not in profile.capabilities:
+                    reason = "capability_not_granted"
+                elif tool is not None and tool not in profile.capabilities:
+                    reason = "tool_not_granted"
+                elif role is not None and profile.role != role:
+                    reason = "role_mismatch"
+                elif profile.health == AgentHealth.UNHEALTHY:
+                    reason = "unhealthy"
+                rows.append((agent_id, reason))
+            return rows
 
     # ------------------------------------------------------------------ capacity
     def reserve_any(self, agent_ids: Sequence[str], *, timeout: float | None) -> str | None:
@@ -249,6 +297,16 @@ class CapabilityRegistry:
             return 0 if entry is None else entry.in_flight
 
     # -------------------------------------------------------------------- health
+    def record_verification(self, agent_id: str, *, passed: bool) -> None:
+        """Record one verifier outcome. Feeds the historical quality used by selection."""
+        with self._lock:
+            entry = self._entries.get(agent_id)
+            if entry is None:
+                return
+            entry.verifications += 1
+            if passed:
+                entry.verified_passes += 1
+
     def record_success(self, agent_id: str, *, latency_seconds: float | None = None) -> None:
         with self._capacity_changed:
             entry = self._entries.get(agent_id)
@@ -316,7 +374,7 @@ class CapabilityRegistry:
                         role=AgentRole.EXECUTOR,
                         capabilities=service_caps,
                         max_concurrent=service_max_concurrent,
-                        metadata={"name": ag.name, "status": ag.status.value},
+                        metadata=_service_metadata(ag),
                     )
                     entry = _Entry(profile=profile, from_service=True)
                     self._entries[ag.id] = entry
@@ -329,7 +387,7 @@ class CapabilityRegistry:
                         capabilities=service_caps | entry.manual_caps,
                         max_concurrent=base.max_concurrent if manual else service_max_concurrent,
                         health=base.health,
-                        metadata={"name": ag.name, "status": ag.status.value},
+                        metadata=_service_metadata(ag),
                     )
                 entry.service_unhealthy = ag.status in (
                     AgentStatus.ARCHIVED,

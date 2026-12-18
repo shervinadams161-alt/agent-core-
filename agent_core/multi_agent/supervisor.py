@@ -32,11 +32,12 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..errors import (
     ConflictError,
     DelegationError,
+    NoCompatibleProviderError,
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
@@ -86,6 +87,7 @@ from .durable import (
     result_from_dict,
     result_to_dict,
 )
+from .model_routing import StepModelPolicy, StepRoute, route_step
 from .recovery import DEPENDENCY_UNCERTAIN, UNKNOWN_OUTCOME, idempotency_key
 from .registry import CapabilityRegistry
 from .review import (
@@ -101,8 +103,16 @@ from .review import (
     parse_review,
     revision_targets,
 )
+from .selection import (
+    SelectionAssistant,
+    SelectionPolicy,
+    choose_team,
+)
 
 #: Returns plain text, or a SpecialistReport (or its JSON form) for evidence-bearing output.
+if TYPE_CHECKING:
+    from ..providers.router import ModelRouter
+
 WorkerExecutor = Callable[[AgentProfile, str, Mapping[str, Any]], Any]
 ResultVerifier = Callable[[str, str], bool]
 
@@ -238,6 +248,11 @@ def _waves(steps: Sequence[DelegatedStep]) -> tuple[tuple[str, ...], ...]:
     return tuple(layers)
 
 
+def _optional_str(value: object) -> str | None:
+    """A non-empty string, or None (profile metadata is untyped)."""
+    return value if isinstance(value, str) and value else None
+
+
 @dataclass(slots=True)
 class _Attempt:
     """Outcome of one reserved attempt: either final, or a reason to try another worker."""
@@ -258,6 +273,8 @@ class _StepState:
         "attempted",
         "attempts",
         "handoff_to",
+        "model_routes",
+        "selections",
         "started",
     )
 
@@ -269,6 +286,10 @@ class _StepState:
         self.attempts = 0
         #: Capability requested by a worker's HandoffRequested, consumed by the next attempt.
         self.handoff_to: str | None = None
+        #: One selection explanation per attempt, in order (JSON-safe dicts).
+        self.selections: list[dict[str, Any]] = []
+        #: One model route per attempt that was routed, in order (JSON-safe dicts).
+        self.model_routes: list[dict[str, Any]] = []
         #: Approval granted for this step (checked, not yet consumed).
         self.approval_id: str | None = None
         #: True once the approval was consumed at the dispatch commit point.
@@ -296,6 +317,7 @@ class _RunContext:
     approval_gate: DelegationApprovalGate | None = None
     #: step_id -> artifact ids readable by that step (from its completed dependencies).
     artifact_inputs: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    selection_policy: SelectionPolicy = field(default_factory=SelectionPolicy)
 
     def cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
@@ -529,6 +551,8 @@ class SupervisorAgent:
         mission_store: MissionStore | None = None,
         metrics: MetricsRegistry | None = None,
         artifacts: ArtifactStore | None = None,
+        model_router: ModelRouter | None = None,
+        selection_assistant: SelectionAssistant | None = None,
     ) -> None:
         if not supervisor_id.strip():
             raise ValidationError("supervisor_id must be non-empty")
@@ -545,6 +569,8 @@ class SupervisorAgent:
         self._missions = mission_store
         self._metrics = metrics
         self._artifacts = artifacts
+        self._model_router = model_router
+        self._assistant = selection_assistant
 
     # ------------------------------------------------------------ validation
     def _validate_graph(self, steps: Sequence[DelegatedStep]) -> None:
@@ -552,6 +578,13 @@ class SupervisorAgent:
             raise ValidationError("at least one step is required")
         if len(steps) > self.limits.max_steps:
             raise ValidationError(f"{len(steps)} steps exceed max_steps={self.limits.max_steps}")
+        for model_step in steps:
+            if model_step.model_policy is not None:
+                if self._model_router is None:
+                    raise ValidationError(
+                        f"step {model_step.step_id!r} sets model_policy but no model router"
+                    )
+                StepModelPolicy.from_dict(model_step.model_policy)
         ids = [s.step_id for s in steps]
         if any(not sid or not sid.strip() for sid in ids):
             raise ValidationError("step_id must be non-empty")
@@ -618,6 +651,7 @@ class SupervisorAgent:
         clarification_answers: Mapping[str, str] | None = None,
         decision_policy: DecisionPolicy | None = None,
         review_policy: ReviewPolicy | None = None,
+        selection_policy: SelectionPolicy | None = None,
         _parent_usage: _BudgetUsage | None = None,
         _persist: bool = True,
     ) -> CoordinationReport:
@@ -708,6 +742,7 @@ class SupervisorAgent:
             cancel_event=cancel_event,
             usage=usage,
             approval_gate=approval_gate,
+            selection_policy=selection_policy or SelectionPolicy(),
         )
         started_at = time.monotonic()
         team = self.plan_team(step_list)
@@ -870,6 +905,7 @@ class SupervisorAgent:
                 usage=usage,
                 approval_gate=approval_gate,
                 review_policy=review_policy,
+                selection_policy=selection_policy or SelectionPolicy(),
                 trail=trail,
                 commit=persist,
             )
@@ -1253,6 +1289,7 @@ class SupervisorAgent:
         usage: _BudgetUsage,
         approval_gate: DelegationApprovalGate | None,
         review_policy: ReviewPolicy | None = None,
+        selection_policy: SelectionPolicy,
         trail: list[dict[str, Any]],
         commit: Callable[[], None],
     ) -> tuple[DecisionRecord, tuple[DelegationResult, ...]]:
@@ -1304,6 +1341,7 @@ class SupervisorAgent:
                     cancel_event=cancel_event,
                     usage=usage,
                     approval_gate=approval_gate,
+                    selection_policy=selection_policy,
                     research_approval=research_approval,
                     trail=trail,
                     by_round=by_round,
@@ -1343,6 +1381,7 @@ class SupervisorAgent:
                 cancel_event=cancel_event,
                 usage=usage,
                 approval_gate=approval_gate,
+                selection_policy=selection_policy,
             )
             trail.append(entry)
             by_round[("round", current)] = entry
@@ -1428,6 +1467,7 @@ class SupervisorAgent:
         cancel_event: threading.Event | None,
         usage: _BudgetUsage,
         approval_gate: DelegationApprovalGate | None,
+        selection_policy: SelectionPolicy,
     ) -> tuple[dict[str, Any], bool]:
         """Dispatch one round of targeted revisions and research. Returns (entry, changed)."""
         steps: list[DelegatedStep] = []
@@ -1484,6 +1524,7 @@ class SupervisorAgent:
                 trace_id=trace_id,
                 coordination_id=f"{coord_id}-round-{round_index}",
                 approval_gate=approval_gate,
+                selection_policy=selection_policy,
                 _parent_usage=usage,
                 _persist=False,
             )
@@ -1532,6 +1573,7 @@ class SupervisorAgent:
         usage: _BudgetUsage,
         approval_gate: DelegationApprovalGate | None,
         research_approval: bool,
+        selection_policy: SelectionPolicy,
         trail: list[dict[str, Any]],
         by_round: dict[tuple[str, int], dict[str, Any]],
         commit: Callable[[], None],
@@ -1602,6 +1644,7 @@ class SupervisorAgent:
                     trace_id=trace_id,
                     coordination_id=review_coord,
                     approval_gate=approval_gate,
+                    selection_policy=selection_policy,
                     _parent_usage=usage,
                     _persist=False,
                 )
@@ -1833,6 +1876,8 @@ class SupervisorAgent:
             attempted_agents=tuple(st.attempted),
             duration_seconds=round(duration, 6),
             report=report if succeeded else None,
+            selections=tuple(st.selections),
+            model_routes=tuple(st.model_routes),
         )
 
     # ------------------------------------------------------------ step execution
@@ -1924,7 +1969,26 @@ class SupervisorAgent:
             )
             if step.target_agent_id is not None:
                 candidates = [c for c in candidates if c.profile.agent_id == step.target_agent_id]
-            if not candidates:
+            rows: list[tuple[str, str | None]] = []
+            for inv_agent, inv_reason in self.registry.inventory(
+                capability=capability, tool=step.required_tool, role=step.required_role
+            ):
+                if inv_reason is None and inv_agent in excluded:
+                    inv_reason = "failed_this_step"
+                elif inv_reason is None and step.target_agent_id not in (None, inv_agent):
+                    inv_reason = "not_target_agent"
+                rows.append((inv_agent, inv_reason))
+            decision = choose_team(
+                step_id=step.step_id,
+                capability=capability,
+                tool=step.required_tool,
+                candidates=candidates,
+                inventory=rows,
+                policy=ctx.selection_policy,
+                assistant=self._assistant,
+            )
+            st.selections.append(decision.to_dict())
+            if not decision.ordered_ids:
                 code, message = last_code, last_error
                 if capability != step.required_capability:
                     code = "no_candidate"
@@ -1939,7 +2003,7 @@ class SupervisorAgent:
                     side_effects=st.started.is_set(),
                 )
             agent_id = self.registry.reserve_any(
-                [c.profile.agent_id for c in candidates], timeout=max(0.0, ctx.remaining())
+                list(decision.ordered_ids), timeout=max(0.0, ctx.remaining())
             )
             if agent_id is None:
                 if ctx.remaining() <= 0:
@@ -2008,6 +2072,41 @@ class SupervisorAgent:
         """One reserved attempt.  The capacity slot is always released in ``finally``."""
         try:
             candidate = self.registry.get(agent_id)
+            route: StepRoute | None = None
+            if step.model_policy is not None:
+                if self._model_router is None:
+                    self.registry.release(agent_id)
+                    excluded.add(agent_id)
+                    return _Attempt(
+                        code="no_compatible_provider", error="no model router configured"
+                    )
+                try:
+                    route = route_step(
+                        self._model_router,
+                        step_id=step.step_id,
+                        agent_id=agent_id,
+                        attempt=st.attempts,
+                        policy=StepModelPolicy.from_dict(step.model_policy),
+                        agent_provider=_optional_str(candidate.metadata.get("preferred_provider")),
+                        agent_model=_optional_str(candidate.metadata.get("preferred_model")),
+                        content=json.dumps(dict(step.payload), default=str, sort_keys=True),
+                    )
+                except NoCompatibleProviderError as exc:
+                    # Pre-execution: nothing has been sent to a worker, so failover is safe.
+                    self.registry.release(agent_id)
+                    excluded.add(agent_id)
+                    st.model_routes.append(
+                        {
+                            "step_id": step.step_id,
+                            "agent_id": agent_id,
+                            "attempt": st.attempts,
+                            "outcome": "refused",
+                            "code": exc.code,
+                            "error": str(exc),
+                        }
+                    )
+                    return _Attempt(code=exc.code, error=str(exc))
+                st.model_routes.append(route.to_dict())
             record = DelegationRecord(
                 delegation_id=f"dlg_{uuid.uuid4().hex[:12]}",
                 coordination_id=ctx.coordination_id,
@@ -2080,7 +2179,9 @@ class SupervisorAgent:
             report: SpecialistReport | None = None
             try:
                 report, output = _split_output(
-                    executor(candidate, step.step_id, self._executor_payload(step, ctx))
+                    executor(
+                        candidate, step.step_id, self._executor_payload(step, ctx, route=route)
+                    )
                 )
             except PreExecutionError as exc:
                 record.side_effects_possible = False
@@ -2175,6 +2276,8 @@ class SupervisorAgent:
 
             # ---- Phase C: verification.
             verified, reason = self._verify(step, output)
+            if self.policy.require_result_verification:
+                self.registry.record_verification(agent_id, passed=verified)
             if not verified:
                 self._emit(
                     EventType.DELEGATION_VERIFICATION_FAILED,
@@ -2306,12 +2409,17 @@ class SupervisorAgent:
             payload["artifact_refs"] = list(refs)
         return payload
 
-    def _executor_payload(self, step: DelegatedStep, ctx: _RunContext) -> Mapping[str, Any]:
-        """The step payload, plus ``artifact_refs`` only when the step has inputs."""
+    def _executor_payload(
+        self, step: DelegatedStep, ctx: _RunContext, route: StepRoute | None = None
+    ) -> Mapping[str, Any]:
+        """The step payload, plus ``artifact_refs``/``model_route`` only when present."""
         extra: dict[str, Any] = {}
         refs = ctx.artifact_inputs.get(step.step_id, ())
         if refs:
             extra["artifact_refs"] = list(refs)
+        if route is not None:
+            # The planned model for this attempt. model_executor reads it; built-in tools ignore it.
+            extra["model_route"] = route.to_dict()
         if step.idempotent:
             # Same key on every attempt, failover and restart, so the worker can dedupe.
             extra["idempotency_key"] = idempotency_key(ctx.coordination_id, step.step_id)
@@ -2455,6 +2563,7 @@ class SupervisorAgent:
         budget_ledger: Any | None = None,
         decision_policy: DecisionPolicy | None = None,
         review_policy: ReviewPolicy | None = None,
+        selection_policy: SelectionPolicy | None = None,
     ) -> CoordinationReport:
         """Delegate steps through canonical AgentService, TaskService, and SequentialRuntime.
 
@@ -2517,16 +2626,21 @@ class SupervisorAgent:
                     },
                 )
                 arguments = dict(payload.get("arguments") or {})
+                task_metadata: dict[str, Any] = {
+                    "supervisor_id": self.supervisor_id,
+                    "delegated_step_id": step_id,
+                    "coordination_id": coord_id,
+                }
+                if isinstance(payload.get("model_route"), dict):
+                    # The planned model for this attempt. Recorded on the task; a model-backed
+                    # tool reads it from here. Built-in tools do not call a model.
+                    task_metadata["model_route"] = dict(payload["model_route"])
                 task = task_service.create(
                     agent_id=profile.agent_id,
                     session_id=session.id,
                     title=f"Delegated step {step_id}",
                     input={"steps": [{"id": step_id, "tool": tool_name, "arguments": arguments}]},
-                    metadata={
-                        "supervisor_id": self.supervisor_id,
-                        "delegated_step_id": step_id,
-                        "coordination_id": coord_id,
-                    },
+                    metadata=task_metadata,
                 )
                 task_service.enqueue(task.id)
             except Exception as exc:
@@ -2580,4 +2694,5 @@ class SupervisorAgent:
             coordination_id=coord_id,
             decision_policy=decision_policy,
             review_policy=review_policy,
+            selection_policy=selection_policy,
         )

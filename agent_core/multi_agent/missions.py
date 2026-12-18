@@ -50,6 +50,7 @@ def serialize_step(step: DelegatedStep) -> dict[str, Any]:
         "idempotent": bool(step.idempotent),
         "requires_approval": bool(step.requires_approval),
         "deadline_seconds": step.deadline_seconds,
+        "model_policy": dict(step.model_policy) if step.model_policy is not None else None,
     }
 
 
@@ -64,6 +65,7 @@ def deserialize_step(data: dict[str, Any]) -> DelegatedStep:
         idempotent=bool(data.get("idempotent", False)),
         requires_approval=bool(data.get("requires_approval", False)),
         deadline_seconds=data.get("deadline_seconds"),
+        model_policy=data.get("model_policy"),
     )
 
 

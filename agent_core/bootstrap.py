@@ -546,6 +546,7 @@ def build_container(
         mission_store=mission_store,
         metrics=metrics,
         artifacts=artifact_store,
+        model_router=model_router,
     )
     mission_requests = MissionRequestStore(
         db,

@@ -679,6 +679,8 @@ def result_to_dict(result: DelegationResult) -> dict[str, Any]:
         "duration_seconds": result.duration_seconds,
         "report": result.report.to_dict() if result.report is not None else None,
         "artifact_ids": list(result.artifact_ids),
+        "selections": [dict(s) for s in result.selections],
+        "model_routes": [dict(r) for r in result.model_routes],
     }
 
 
@@ -702,6 +704,8 @@ def result_from_dict(data: dict[str, Any]) -> DelegationResult:
             SpecialistReport.from_dict(data["report"]) if data.get("report") is not None else None
         ),
         artifact_ids=tuple(str(a) for a in data.get("artifact_ids", ())),
+        selections=tuple(dict(s) for s in data.get("selections", ())),
+        model_routes=tuple(dict(r) for r in data.get("model_routes", ())),
     )
 
 

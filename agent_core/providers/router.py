@@ -301,12 +301,32 @@ class FallbackPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class RouteConstraints:
+    """Per-request limits checked during planning, before any provider is called.
+
+    ``max_estimated_cost_usd`` is compared with a pre-call estimate (declared input tokens plus
+    the requested output cap, priced with the model's declared rates). A candidate whose price
+    is not declared cannot be checked against a cap, so it is rejected with ``pricing_unknown``
+    instead of being assumed affordable.
+    """
+
+    max_estimated_cost_usd: Decimal | None = None
+    require_known_pricing: bool = False
+
+    @property
+    def prices_matter(self) -> bool:
+        return self.max_estimated_cost_usd is not None or self.require_known_pricing
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateEvaluation:
     provider: str
     model: str
     source: str  # "requested" | "agent_preference" | "default" | "fallback"
     compatible: bool
     reasons: tuple[str, ...] = ()
+    #: Pre-call cost estimate as a decimal string, when constraints asked for one.
+    estimated_cost_usd: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -315,6 +335,7 @@ class CandidateEvaluation:
             "source": self.source,
             "compatible": self.compatible,
             "reasons": list(self.reasons),
+            "estimated_cost_usd": self.estimated_cost_usd,
         }
 
 
@@ -483,7 +504,11 @@ class ModelRouter:
                 return auto_provider, model, "default"
         return None, None, "default"
 
-    def _candidate_list(self, request: ModelRequest) -> list[tuple[str, str, str]]:
+    def _candidate_list(
+        self,
+        request: ModelRequest,
+        extra_fallback: tuple[tuple[str, str], ...] = (),
+    ) -> list[tuple[str, str, str]]:
         provider, model, source = self._requested_identity(request)
         candidates: list[tuple[str, str, str]] = []
         seen: set[tuple[str, str]] = set()
@@ -511,9 +536,18 @@ class ModelRouter:
                     add(name, model, source)
         for fb_provider, fb_model in self._fallback.candidates:
             add(fb_provider, fb_model, "fallback")
+        # A request's own chain is explicit too: it is only tried after the requested model.
+        for fb_provider, fb_model in extra_fallback:
+            add(fb_provider, fb_model, "fallback")
         return candidates
 
-    def _evaluate(self, provider: str, model: str, request: ModelRequest) -> list[str]:
+    def _evaluate(
+        self,
+        provider: str,
+        model: str,
+        request: ModelRequest,
+        constraints: RouteConstraints | None = None,
+    ) -> list[str]:
         """Return the list of reasons this candidate cannot serve the request."""
         reasons: list[str] = []
         try:
@@ -541,14 +575,64 @@ class ModelRouter:
             reasons.append(
                 f"max_output_tokens_exceeds_model_limit:{request.max_output_tokens}>{caps.max_output_tokens}"
             )
+        if constraints is not None and constraints.prices_matter:
+            reasons.extend(self._cost_reasons(caps, request, constraints))
         _ = config
         return reasons
 
-    def plan(self, request: ModelRequest) -> RoutingDecision:
-        """Compute the routing decision without calling any provider."""
+    @staticmethod
+    def _estimate_cost(caps: ModelCapabilities, request: ModelRequest) -> Decimal | None:
+        """Pre-call estimate from declared rates. ``None`` when either rate is undeclared."""
+        if caps.input_cost_per_1k_tokens is None or caps.output_cost_per_1k_tokens is None:
+            return None
+        rate_in = to_decimal(caps.input_cost_per_1k_tokens, field="input_cost_per_1k_tokens")
+        rate_out = to_decimal(caps.output_cost_per_1k_tokens, field="output_cost_per_1k_tokens")
+        total = (
+            Decimal(request.estimated_input_tokens()) * rate_in
+            + Decimal(request.max_output_tokens) * rate_out
+        ) / Decimal(1000)
+        return quantize_cost(total)
+
+    @classmethod
+    def _cost_reasons(
+        cls,
+        caps: ModelCapabilities,
+        request: ModelRequest,
+        constraints: RouteConstraints,
+    ) -> list[str]:
+        estimate = cls._estimate_cost(caps, request)
+        if estimate is None:
+            return ["pricing_unknown"]
+        limit = constraints.max_estimated_cost_usd
+        if limit is not None and estimate > limit:
+            return [f"estimated_cost_exceeds_limit:{money_str(estimate)}>{money_str(limit)}"]
+        return []
+
+    def plan(
+        self,
+        request: ModelRequest,
+        *,
+        fallback: tuple[tuple[str, str], ...] = (),
+        constraints: RouteConstraints | None = None,
+    ) -> RoutingDecision:
+        """Compute the routing decision without calling any provider.
+
+        Order: the requested model, then the configured fallback chain, then ``fallback`` (this
+        request's explicit chain). ``constraints`` adds cost checks per candidate. Calling
+        without them behaves exactly as before.
+        """
         evaluations: list[CandidateEvaluation] = []
-        for provider, model, source in self._candidate_list(request):
-            reasons = self._evaluate(provider, model, request)
+        for provider, model, source in self._candidate_list(request, fallback):
+            reasons = self._evaluate(provider, model, request, constraints)
+            estimate: str | None = None
+            if constraints is not None and constraints.prices_matter:
+                try:
+                    caps = self._registry.capabilities(provider, model)
+                except Exception:
+                    caps = None
+                if caps is not None:
+                    value = self._estimate_cost(caps, request)
+                    estimate = None if value is None else money_str(value)
             evaluations.append(
                 CandidateEvaluation(
                     provider=provider,
@@ -556,6 +640,7 @@ class ModelRouter:
                     source=source,
                     compatible=not reasons,
                     reasons=tuple(reasons),
+                    estimated_cost_usd=estimate,
                 )
             )
         for evaluation in evaluations:
