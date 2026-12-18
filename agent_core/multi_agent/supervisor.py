@@ -72,6 +72,7 @@ from .decision import (
     DecisionRecord,
     SpecialistOutcome,
     evaluate_decision,
+    parse_report,
     research_questions,
 )
 from .durable import (
@@ -86,7 +87,8 @@ from .durable import (
 from .recovery import DEPENDENCY_UNCERTAIN, UNKNOWN_OUTCOME, idempotency_key
 from .registry import CapabilityRegistry
 
-WorkerExecutor = Callable[[AgentProfile, str, Mapping[str, Any]], str]
+#: Returns plain text, or a SpecialistReport (or its JSON form) for evidence-bearing output.
+WorkerExecutor = Callable[[AgentProfile, str, Mapping[str, Any]], Any]
 ResultVerifier = Callable[[str, str], bool]
 
 __all__ = [
@@ -288,6 +290,40 @@ class _RunContext:
 
 
 MAX_RESEARCH_QUESTIONS = 5
+
+
+def _research_payload(policy: DecisionPolicy, question: str, rounds: int) -> dict[str, Any]:
+    """A research step's payload. With ``research_tool`` it is a tool call, like any step."""
+    payload: dict[str, Any] = {"question": question, "round": rounds}
+    if policy.research_tool is not None:
+        payload["tool"] = policy.research_tool
+        payload["arguments"] = {"question": question, "round": rounds}
+    return payload
+
+
+def _resolve_resume_policy(
+    requested: DecisionPolicy | None, stored: Mapping[str, Any] | None
+) -> DecisionPolicy | None:
+    """The policy a resumed mission decides with: the stored one, never a silent change.
+
+    No request policy: use the stored policy (or none if the mission had none).
+    A request policy must equal the stored one; a mismatch is refused.
+    """
+    if stored is None:
+        if requested is not None:
+            raise ConflictError(
+                "mission was started without a decision policy; it cannot be added on resume"
+            )
+        return None
+    stored_policy = DecisionPolicy.from_dict(stored)
+    if requested is None:
+        return stored_policy
+    if requested != stored_policy:
+        raise ConflictError(
+            "decision policy differs from the policy stored with the mission",
+            details={"reason": "decision_policy_mismatch"},
+        )
+    return stored_policy
 
 
 def _split_output(raw: object) -> tuple[SpecialistReport | None, str]:
@@ -497,11 +533,17 @@ class SupervisorAgent:
             if sid not in {s.step_id for s in step_list}:
                 raise ValidationError(f"clarification answer targets unknown step {sid!r}")
             answers[sid] = text
+        stored_policy: dict[str, Any] | None = None
         if self._missions is not None and _persist:
             if resume_mission_id is not None:
-                mission, preloaded, started, restored, restored_answers = self._load_mission(
-                    resume_mission_id, step_list
-                )
+                (
+                    mission,
+                    preloaded,
+                    started,
+                    restored,
+                    restored_answers,
+                    stored_policy,
+                ) = self._load_mission(resume_mission_id, step_list)
                 usage = _BudgetUsage(
                     spend_budget or CoordinationBudget(),
                     delegations=restored.get("delegations", 0),
@@ -509,7 +551,11 @@ class SupervisorAgent:
                 )
                 answers = {**restored_answers, **answers}
             else:
-                mission = self._create_mission(coord_id, trace_id or coord_id, step_list)
+                mission = self._create_mission(
+                    coord_id, trace_id or coord_id, step_list, decision_policy
+                )
+        if resume_mission_id is not None:
+            decision_policy = _resolve_resume_policy(decision_policy, stored_policy)
             for step in step_list:
                 if (
                     step.step_id in started
@@ -574,6 +620,9 @@ class SupervisorAgent:
                     approvals=approval_ids,
                     artifact_refs=artifact_refs,
                     reconciliations=reconciliations,
+                    decision_policy=(
+                        decision_policy.to_dict() if decision_policy is not None else None
+                    ),
                 ),
                 status=status,
             )
@@ -749,6 +798,7 @@ class SupervisorAgent:
         approvals: Mapping[str, str] | None = None,
         artifact_refs: Mapping[str, list[str]] | None = None,
         reconciliations: Mapping[str, str] | None = None,
+        decision_policy: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build checkpoint schema v2. Every field a resume needs is recorded here."""
         state: dict[str, Any] = {
@@ -775,17 +825,32 @@ class SupervisorAgent:
         }
         if decision is not None:
             state["decision"] = dict(decision)
+        if decision_policy is not None:
+            # The exact policy travels with the mission: a resume never depends on the
+            # caller reconstructing identical settings.
+            state["decision_policy"] = dict(decision_policy)
         return state
 
     def _create_mission(
-        self, coord_id: str, trace_id: str, step_list: Sequence[DelegatedStep]
+        self,
+        coord_id: str,
+        trace_id: str,
+        step_list: Sequence[DelegatedStep],
+        decision_policy: DecisionPolicy | None = None,
     ) -> Mission:
         store = self._missions
         assert store is not None
         try:
             return store.create(
                 trace_id=trace_id,
-                state=self._mission_state(step_list, {}, set()),
+                state=self._mission_state(
+                    step_list,
+                    {},
+                    set(),
+                    decision_policy=(
+                        decision_policy.to_dict() if decision_policy is not None else None
+                    ),
+                ),
                 mission_id=coord_id,
             )
         except sqlite3.IntegrityError as exc:
@@ -800,7 +865,14 @@ class SupervisorAgent:
 
     def _load_mission(
         self, mission_id: str, step_list: Sequence[DelegatedStep]
-    ) -> tuple[Mission, dict[str, DelegationResult], set[str], dict[str, int], dict[str, str]]:
+    ) -> tuple[
+        Mission,
+        dict[str, DelegationResult],
+        set[str],
+        dict[str, int],
+        dict[str, str],
+        dict[str, Any] | None,
+    ]:
         store = self._missions
         assert store is not None
         mission = store.get(mission_id)
@@ -842,7 +914,16 @@ class SupervisorAgent:
         usage = {str(k): int(v) for k, v in dict(state.get("usage", {})).items()}
         answers = {str(k): str(v) for k, v in dict(state.get("answers", {})).items()}
         self._check_artifact_refs(mission_id, state)
-        return mission, preloaded, set(state.get("started", [])), usage, answers
+        policy = state.get("decision_policy")
+        stored_policy = dict(policy) if isinstance(policy, dict) else None
+        return (
+            mission,
+            preloaded,
+            set(state.get("started", [])),
+            usage,
+            answers,
+            stored_policy,
+        )
 
     def _check_artifact_refs(self, mission_id: str, state: Mapping[str, Any]) -> None:
         """Fail closed when a checkpointed artifact reference no longer resolves.
@@ -1020,6 +1101,11 @@ class SupervisorAgent:
         started = time.monotonic()
         outcomes = self._outcomes(results, round_index=0)
         decision = evaluate_decision(outcomes, policy)
+        # Research inherits the coordination's approval requirement: a step that needed
+        # approval, or a policy that asks for it, cannot research without one.
+        research_approval = policy.research_requires_approval or any(
+            s.requires_approval for s in step_list
+        )
         research: list[DelegationResult] = []
         rounds = 0
         while (
@@ -1035,10 +1121,11 @@ class SupervisorAgent:
                 DelegatedStep(
                     step_id=f"research-r{rounds}-{index}",
                     required_capability=policy.research_capability,
-                    payload={"question": question, "round": rounds},
+                    payload=_research_payload(policy, question, rounds),
                     # Research is not checkpointed, so a restart re-runs it: it must be
                     # safe to repeat.
                     idempotent=True,
+                    requires_approval=research_approval,
                 )
                 for index, question in enumerate(questions[:MAX_RESEARCH_QUESTIONS])
             ]
@@ -1068,6 +1155,12 @@ class SupervisorAgent:
                 reasons=(*decision.reasons, note),
                 trace=(*decision.trace, f"escalate: unresolved after {rounds} round(s)"),
             )
+        decision = replace(
+            decision,
+            decision_id=f"dec_{coord_id}",
+            coordination_id=coord_id,
+            trace_id=trace_id,
+        )
         if self._metrics is not None:
             self._metrics.observe("multi_agent_consensus_seconds", time.monotonic() - started)
         return decision, tuple(research)
@@ -1867,6 +1960,7 @@ class SupervisorAgent:
         trace_id: str | None = None,
         coordination_id: str | None = None,
         budget_ledger: Any | None = None,
+        decision_policy: DecisionPolicy | None = None,
     ) -> CoordinationReport:
         """Delegate steps through canonical AgentService, TaskService, and SequentialRuntime.
 
@@ -1904,7 +1998,7 @@ class SupervisorAgent:
 
         def _runtime_executor(
             profile: AgentProfile, step_id: str, payload: Mapping[str, Any]
-        ) -> str:
+        ) -> Any:
             tool_name = str(payload.get("tool") or "").strip()
             if not tool_name:
                 raise PreExecutionError(
@@ -1967,6 +2061,16 @@ class SupervisorAgent:
                 raise TerminalDelegationError(
                     f"Delegated task {task.id} ended with status {executed.status.value}"
                 )
+            # A structured specialist report is evidence; anything else stays plain text.
+            result = executed.result
+            if isinstance(result, dict) and isinstance(result.get("outputs"), list):
+                outputs = result["outputs"]
+                report = parse_report(outputs[0]) if outputs else None
+                if report is not None:
+                    return report
+            report = parse_report(result)
+            if report is not None:
+                return report
             return str(executed.result or "succeeded")
 
         return self.coordinate(
@@ -1977,4 +2081,5 @@ class SupervisorAgent:
             cancel_event=cancel_event,
             trace_id=trace_id,
             coordination_id=coord_id,
+            decision_policy=decision_policy,
         )

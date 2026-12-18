@@ -43,6 +43,7 @@ from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..ids import plan_id as new_plan_id
 from ..models import Agent, AgentStatus, TaskStatus
+from ..multi_agent.decision import DecisionPolicy
 from ..observability.logging import JsonLogger, get_logger
 from ..providers.router import ModelRouter
 from ..runtime.base import ExecutionReport
@@ -731,8 +732,15 @@ class PlanningService:
         success_criteria_checks: Sequence[Mapping[str, Any]] | None = None,
         allow_delegation: bool = True,
         require_clarification: bool = False,
+        decision_policy: DecisionPolicy | None = None,
     ) -> PlanRecord:
         goal = self._validate_goal(goal)
+        if decision_policy is not None and decision_policy.research_capability is not None:
+            # Research rounds run only on supervisor coordination, not on the plan path.
+            raise ValidationError(
+                "decision_policy.research_capability is not supported for plans",
+                details={"field": "decision_policy.research_capability"},
+            )
         if goal_spec is not None and not isinstance(goal_spec, Mapping):
             raise ValidationError("goal_spec must be an object", details={"field": "goal_spec"})
         if execution_mode not in EXECUTION_MODES:
@@ -850,7 +858,17 @@ class PlanningService:
                 "max_plan_seconds must be in (0, 604800]",
                 details={"field": "max_plan_seconds"},
             )
+        if decision_policy is not None and not any(step.capability for step in proposal.steps):
+            # Evidence and consensus compare specialist outputs; with no delegated step
+            # there is nothing to decide, so refuse rather than report a fake decision.
+            raise ValidationError(
+                "decision_policy needs at least one delegated step (a step with a capability)",
+                details={"field": "decision_policy"},
+            )
         goal_document = understanding.to_dict()
+        if decision_policy is not None:
+            # Persisted with the plan's goal document so every run and resume uses it.
+            goal_document["decision_policy"] = decision_policy.to_dict()
         if success_criteria_checks is not None:
             if not isinstance(success_criteria_checks, Sequence) or isinstance(
                 success_criteria_checks, str | bytes

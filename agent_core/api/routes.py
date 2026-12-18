@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hmac
 import math
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .. import __version__
@@ -35,6 +36,7 @@ from ..errors import (
 from ..events.contracts import AUDIT_CATEGORIES, Event, EventType
 from ..memory.permissions import MemoryActor
 from ..models import Agent, AgentStatus, Approval, ApprovalStatus, Session, Task, TaskStatus
+from ..multi_agent.decision import DecisionPolicy
 from ..observability.context import (
     TRACE_ID_HEADER,
     current_request_id,
@@ -1868,6 +1870,14 @@ def build_router(container: Container) -> Router:
             raise ValidationError(
                 "success_criteria must be an array", details={"field": "success_criteria"}
             )
+        policy: DecisionPolicy | None = None
+        if body.get("decision_policy") is not None:
+            policy, _ = _request_decision_policy(container, body, research=False)
+        elif container.settings.decision_enabled and any(
+            isinstance(s, dict) and s.get("capability") for s in (steps or [])
+        ):
+            # Configured defaults apply to plans that declare delegated steps up front.
+            policy, _ = _request_decision_policy(container, body, research=False)
         plan = planning.create_plan(
             goal,
             steps=steps,
@@ -1889,6 +1899,7 @@ def build_router(container: Container) -> Router:
             success_criteria_checks=criteria,
             allow_delegation=request.agent_identity is None,
             require_clarification=require_clarification,
+            decision_policy=policy,
         )
         return json_response({"plan": plan.to_dict()}, status=201)
 
@@ -2070,6 +2081,7 @@ def build_router(container: Container) -> Router:
             raise ValidationError("deadline_seconds must be a number")
         # Build the graph once so a malformed request fails before any worker runs.
         supervisor.plan_team(dsteps)
+        policy, policy_source = _request_decision_policy(container, body, research=True)
         rep = supervisor.coordinate_runtime(
             dsteps,
             agent_service=container.agents,
@@ -2078,12 +2090,29 @@ def build_router(container: Container) -> Router:
             runtime=container.runtime,
             deadline_seconds=float(deadline) if deadline is not None else None,
             trace_id=request.header("x-trace-id"),
+            budget_ledger=container.budget_ledger,
+            decision_policy=policy,
         )
+        decision = rep.decision
+        if decision is not None:
+            decision_status = "evaluated"
+        elif rep.waiting_steps:
+            decision_status = "waiting"
+        else:
+            decision_status = "not_evaluated"
         return json_response(
             {
                 "coordination_id": rep.coordination_id,
+                "mission_id": rep.coordination_id,
+                "trace_id": request.header("x-trace-id"),
                 "supervisor_id": rep.supervisor_id,
                 "succeeded": rep.succeeded,
+                # Explicit: a decision is reported only when evidence and consensus ran.
+                "decision_status": decision_status,
+                "consensus_validated": decision is not None,
+                "decision_policy_source": policy_source,
+                "decision": decision.to_dict() if decision is not None else None,
+                "research_steps": [r.step_id for r in rep.research_results],
                 "failed_steps": list(rep.failed_steps),
                 "cancelled_steps": list(rep.cancelled_steps),
                 "expired_steps": list(rep.expired_steps),
@@ -2141,7 +2170,10 @@ def build_router(container: Container) -> Router:
         if len(raw_steps) > 50:
             raise ValidationError("steps may contain at most 50 entries", details={"max_steps": 50})
         dsteps = [_parse_delegated_step(s, i, mission=True) for i, s in enumerate(raw_steps, 1)]
-        mission_id = service.create(dsteps, trace_id=request.header("x-trace-id") or "api")
+        policy, _ = _request_decision_policy(container, body, research=False)
+        mission_id = service.create(
+            dsteps, trace_id=request.header("x-trace-id") or "api", decision_policy=policy
+        )
         return json_response(_mission_response(service, mission_id), status=201)
 
     def get_mission(request: Request) -> Response:
@@ -2159,10 +2191,19 @@ def build_router(container: Container) -> Router:
         report = service.run(
             mission_id, deadline_seconds=float(deadline) if deadline is not None else None
         )
+        decision = report.decision
+        decision_status = (
+            "evaluated"
+            if decision is not None
+            else ("waiting" if report.waiting_steps else "not_evaluated")
+        )
         return json_response(
             {
                 "mission": _mission_response(service, mission_id),
                 "succeeded": report.succeeded,
+                "decision_status": decision_status,
+                "consensus_validated": decision is not None,
+                "decision": decision.to_dict() if decision is not None else None,
                 "waiting_steps": list(report.waiting_steps),
                 "failed_steps": list(report.failed_steps),
                 "results": {
@@ -2521,6 +2562,41 @@ def build_router(container: Container) -> Router:
     router.add("PUT", "/v1/budget/scopes/{scope_key}", put_budget_scope)
     router.add("POST", "/v1/budget/reset", reset_budget)
     return router
+
+
+def _request_decision_policy(
+    container: Container, body: dict[str, Any], *, research: bool
+) -> tuple[DecisionPolicy | None, str]:
+    """Pick the decision policy for one request and say where it came from.
+
+    * ``decision_policy`` in the request: strictly validated, always evaluated.
+    * otherwise, if ``AGENT_CORE_DECISION_ENABLED`` is set: the configured defaults.
+    * otherwise: no policy, no decision, and the response says ``not_evaluated``.
+
+    Research rounds run only on supervisor coordination (``research=True``). A
+    request that asks for research on missions or plans is refused; configured
+    defaults drop research there instead, because those paths cannot run it.
+    """
+    raw = body.get("decision_policy")
+    if raw is not None:
+        policy = DecisionPolicy.from_dict(raw)
+        if policy.research_capability is not None and not research:
+            raise ValidationError(
+                "research rounds are supported on /v1/supervisor/coordinate only",
+                details={"field": "decision_policy.research_capability"},
+            )
+        if policy.research_capability is not None and policy.research_tool is None:
+            raise ValidationError(
+                "research_tool is required when research_capability is set",
+                details={"field": "decision_policy.research_tool"},
+            )
+        return policy, "request"
+    if container.settings.decision_enabled:
+        policy = container.settings.decision_policy_defaults()
+        if policy.research_capability is not None and not research:
+            policy = replace(policy, research_capability=None, research_tool=None)
+        return policy, "configured"
+    return None, "none"
 
 
 def _has_operator_key(container: Container, request: Request) -> bool:

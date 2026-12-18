@@ -329,7 +329,28 @@ dissenters. Both functions are pure.
 `multi_agent/decision.py`: evidence validation, correlation of shared sources, conflict
 detection, a bounded research round, consensus, and a verdict that sets `succeeded`. The
 full lifecycle, rules, and limits are in [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md).
-Without a policy, `coordinate` behaves as before. No HTTP route passes a policy.
+Without a policy, `coordinate` behaves as before, and no consensus is claimed.
+
+### Decisions over HTTP, DAG plans, and restart (Mission 1)
+
+* `POST /v1/supervisor/coordinate` accepts an optional `decision_policy`. When it is absent and
+  `AGENT_CORE_DECISION_ENABLED=true`, the configured defaults apply. The response reports
+  `decision_status` (`evaluated` or `not_evaluated`), `consensus_validated`,
+  `decision_policy_source` (`request`, `configured`, or `none`), and `decision`. The decision carries
+  `decision_id`, `coordination_id`, and `trace_id`. A non-accepted decision sets `succeeded: false`
+  and returns `409`.
+* A mission stores its policy and the policy version with the mission state. Resume uses the
+  stored policy and rejects a different policy from the caller, so the decision does not depend on
+  what the caller re-sends.
+* Plans (`execution_mode: dag`) accept `decision_policy`. It is stored in `goal_spec` and evaluated
+  by `DagPlanExecutor` through the same `evaluate_decision`. A completed plan with a non-accepted
+  decision fails with `decision_not_accepted`. Research is refused on plans in this release.
+* Unsupported evidence, missing specialists (`no_report` for plain-text output), abstentions,
+  conflicts, and dissent stay in the decision payload. Plain text is never evidence.
+* Limits: research runs through the runtime's budget admission and approval gate, and fails closed
+  when either refuses. `coordinate_runtime` does not apply `DelegationApprovalGate`, so
+  approval-gated steps fail closed over HTTP. The HTTP path uses the local task runtime, not
+  external workers.
 
 ## Metrics
 

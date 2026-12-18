@@ -180,7 +180,14 @@ def test_resume_restores_a_checkpointed_report_and_does_not_rerun_unknown_side_e
         report=_report(),
     )
     # s1 finished and was checkpointed; s2 started, and its outcome was never recorded.
-    state = SupervisorAgent._mission_state(steps, {"s1": finished_a}, {"s1", "s2"})
+    # The mission was created with the same policy it resumes with; the policy is stored.
+    stored_policy = DecisionPolicy(min_specialists=2, min_voters=2)
+    state = SupervisorAgent._mission_state(
+        steps,
+        {"s1": finished_a},
+        {"s1", "s2"},
+        decision_policy=stored_policy.to_dict(),
+    )
     created = store.create(trace_id="t", state={"step_ids": []}, mission_id="m-resume")
     store.commit_progress("m-resume", expected_version=created.version, state=state)
 

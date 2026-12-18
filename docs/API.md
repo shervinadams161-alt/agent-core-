@@ -1178,6 +1178,20 @@ Response: `200` when every step succeeded, `409` otherwise. Both carry:
 means a worker may have acted and the outcome is not confirmed; such steps are
 never re-run automatically.
 
+
+* `decision_policy` (optional) — an evidence and consensus policy: `min_specialists`,
+  `min_voters`, `threshold`, `min_sources_per_key`, `min_quality`, `require_all_specialists`,
+  `required_keys`, `research_capability`, `research_tool`, `max_research_rounds`,
+  `research_requires_approval`. Unknown keys and invalid values return `400 validation_error`
+  before any worker runs. Without it, `AGENT_CORE_DECISION_ENABLED` supplies defaults. When neither
+  applies, the response reports `decision_status: not_evaluated` and `consensus_validated: false`.
+* Response, when a policy applies: `decision_status: evaluated`, `consensus_validated: true`,
+  `decision_policy_source` (`request` or `configured`), and `decision`, which includes `verdict`,
+  `accepted`, `conclusion`, `conflicts`, `unsupported`, `abstentions`, `missing_specialists`,
+  `voter_clusters`, `policy`, `decision_id`, `coordination_id`, and `trace_id`. A decision that is not
+  accepted returns `409` with `succeeded: false`. The decision is never reported as accepted unless
+  the policy was met.
+
 ### `GET /v1/supervisor/roster` — operator only
 
 Returns `{"agents": [...]}`: `agent_id`, `role`, `health`, `capabilities`,

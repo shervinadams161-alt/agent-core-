@@ -322,3 +322,34 @@ budget_exceeded` (the invocation is recorded with `request_status = not_sent`,
 cleared only by the operator (`POST /v1/budget/reset` with `{"confirm": true}`,
 body `{"removed": n, "budget": <snapshot>}`, `budget.reset` audit event); the
 reset is deliberately not automatic.
+
+## Evidence and consensus decisions (decision settings)
+
+These settings define the default `DecisionPolicy` applied when `AGENT_CORE_DECISION_ENABLED=true`
+and a coordination or plan request does not supply its own `decision_policy`. A request policy
+always overrides these defaults. Mission and plan policies are persisted with the record, so
+resume never depends on the caller re-sending them (see `docs/MULTI_AGENT_ARCHITECTURE.md`).
+
+When `AGENT_CORE_DECISION_ENABLED` is `false` (default) and a request sends no policy, no
+consensus is claimed: the response reports `decision_status: not_evaluated`,
+`consensus_validated: false`, `decision_policy_source: none`, and `decision: null`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGENT_CORE_DECISION_ENABLED` | `false` | Apply the configured policy when a request sends none. Boolean |
+| `AGENT_CORE_DECISION_MIN_SPECIALISTS` | `2` | Minimum specialist reports required before a decision is evaluated. Integer `>= 1` |
+| `AGENT_CORE_DECISION_MIN_VOTERS` | `2` | Minimum independent voter clusters required for consensus. Integer `>= 1` |
+| `AGENT_CORE_DECISION_THRESHOLD` | `0.6667` (2/3) | Share of support a conclusion needs to win. Float in `(0, 1]` |
+| `AGENT_CORE_DECISION_MIN_SOURCES_PER_KEY` | `2` | Distinct sources required per claim key. Integer `>= 1` |
+| `AGENT_CORE_DECISION_MIN_QUALITY` | `0.2` | Minimum evidence quality. Float in `[0, 1]` |
+| `AGENT_CORE_DECISION_REQUIRE_ALL_SPECIALISTS` | `false` | Boolean; when `true`, a single missing specialist blocks acceptance |
+| `AGENT_CORE_DECISION_REQUIRED_KEYS` | unset | Comma-separated claim keys that must have accepted evidence |
+| `AGENT_CORE_DECISION_RESEARCH_CAPABILITY` | unset | Capability used for bounded research rounds. Unset disables research |
+| `AGENT_CORE_DECISION_RESEARCH_TOOL` | unset | Tool a research worker runs. Required when a research capability is set |
+| `AGENT_CORE_DECISION_MAX_RESEARCH_ROUNDS` | `1` | Hard bound on research rounds per decision. Integer `0..10` (validated by `DecisionPolicy`) |
+| `AGENT_CORE_DECISION_RESEARCH_REQUIRES_APPROVAL` | `false` | Boolean; research steps go through the approval gate. Without a gate they fail closed (`approval_gate_missing`) |
+
+**Missing-policy contract.** Without a policy (request or configured), coordination runs and
+returns its worker results unchanged, but no decision is produced. Nothing is marked as
+validated or accepted. Invalid policy values are rejected with `validation_error` (HTTP 400) before any
+worker runs, and a configuration error fails at startup.

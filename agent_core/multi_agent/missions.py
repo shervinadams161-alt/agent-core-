@@ -19,6 +19,7 @@ from ..errors import ConflictError, NotFoundError, ValidationError
 from ..persistence.database import SqliteDatabase
 from .approval_gate import DelegationApprovalGate
 from .contracts import AwaitingWorker, DelegatedStep, TerminalDelegationError
+from .decision import DecisionPolicy, parse_report
 from .durable import MissionStatus, MissionStore, canonical_json
 from .requests import (
     ACCEPTED,
@@ -101,7 +102,7 @@ class MissionDispatch:
     def dispatched(self, step_id: str) -> bool:
         return self._requests.latest_assignment(self._mission_id, step_id) is not None
 
-    def __call__(self, candidate: Any, step_id: str, payload: Any) -> str:
+    def __call__(self, candidate: Any, step_id: str, payload: Any) -> Any:
         agent_id = candidate.agent_id  # the executor receives the AgentProfile
         mid = self._mission_id
         req = self._requests
@@ -112,7 +113,9 @@ class MissionDispatch:
             raise AwaitingWorker(agent_id, "assigned")
         state = assignment["state"]
         if state == COMPLETED:
-            return str(assignment["payload"].get("output", ""))
+            output = str(assignment["payload"].get("output", ""))
+            # A worker that reports a structured SpecialistReport contributes evidence.
+            return parse_report(output) or output
         if state == FAILED:
             raise TerminalDelegationError(
                 str(assignment["payload"].get("error") or "worker reported failure"),
@@ -219,7 +222,13 @@ class MissionService:
         self._supervisor.sync_workers(self._agents)
         return frozenset(c for p in self._supervisor.registry.discover() for c in p.capabilities)
 
-    def create(self, steps: Iterable[DelegatedStep], *, trace_id: str) -> str:
+    def create(
+        self,
+        steps: Iterable[DelegatedStep],
+        *,
+        trace_id: str,
+        decision_policy: DecisionPolicy | None = None,
+    ) -> str:
         step_list = list(steps)
         if not step_list or len(step_list) > MAX_STEPS:
             raise ValidationError(f"steps must contain 1-{MAX_STEPS} entries")
@@ -228,7 +237,10 @@ class MissionService:
             raise ValidationError("step ids must be unique")
         self._supervisor.plan_team(step_list)  # validates graph, capabilities, and depends_on
         mission_id = f"mis_{self._new_id()}"
-        state = {"step_ids": ids, "schema_version": 2}
+        state: dict[str, Any] = {"step_ids": ids, "schema_version": 2}
+        if decision_policy is not None:
+            # Stored with the mission so every run decides with the same policy.
+            state["decision_policy"] = decision_policy.to_dict()
         self._missions.create(trace_id=trace_id, state=state, mission_id=mission_id)
         with self._db.transaction() as conn:
             for step in step_list:
@@ -362,6 +374,9 @@ class MissionService:
             "status": mission.status,
             "version": mission.version,
             "steps": assignments,
+            # The policy the mission decides with, exactly as stored (None if it has none).
+            "decision_policy": mission.state.get("decision_policy"),
+            "decision": mission.state.get("decision"),
         }
 
 

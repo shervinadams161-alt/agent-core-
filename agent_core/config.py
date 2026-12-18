@@ -21,6 +21,10 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .multi_agent.decision import DecisionPolicy
 
 #: Accepted values of ``AGENT_CORE_ENV``.
 ENVIRONMENTS = frozenset({"development", "test", "production"})
@@ -62,6 +66,21 @@ class Settings:
     mission_resume_max_age_seconds: float | None = None
     #: Lifetime of an open worker request (clarification, handoff, assignment).
     mission_request_ttl_seconds: int = 3600
+    # ---- Decision policy (evidence, consensus and quorum) ----
+    #: When True, coordinations without a request-level decision_policy use the
+    #: configured defaults below. When False they are not evaluated (no decision).
+    decision_enabled: bool = False
+    decision_min_specialists: int = 2
+    decision_min_voters: int = 2
+    decision_threshold: float = 2.0 / 3.0
+    decision_min_sources_per_key: int = 2
+    decision_min_quality: float = 0.2
+    decision_require_all_specialists: bool = False
+    decision_required_keys: tuple[str, ...] = ()
+    decision_research_capability: str | None = None
+    decision_research_tool: str | None = None
+    decision_max_research_rounds: int = 1
+    decision_research_requires_approval: bool = False
     memory_max_tokens: int = 1024
     memory_retrieval_limit: int = 8
     session_ttl_seconds: int = 0
@@ -173,6 +192,32 @@ class Settings:
             artifact_root=source.get("AGENT_CORE_ARTIFACT_ROOT", "var/artifacts"),
             artifact_max_bytes=_int("AGENT_CORE_ARTIFACT_MAX_BYTES", "262144"),
             mission_request_ttl_seconds=_int("AGENT_CORE_MISSION_REQUEST_TTL_SECONDS", "3600"),
+            decision_enabled=_parse_bool(
+                source.get("AGENT_CORE_DECISION_ENABLED"),
+                default=False,
+                name="AGENT_CORE_DECISION_ENABLED",
+            ),
+            decision_min_specialists=_int("AGENT_CORE_DECISION_MIN_SPECIALISTS", "2"),
+            decision_min_voters=_int("AGENT_CORE_DECISION_MIN_VOTERS", "2"),
+            decision_threshold=_float("AGENT_CORE_DECISION_THRESHOLD", str(2.0 / 3.0)),
+            decision_min_sources_per_key=_int("AGENT_CORE_DECISION_MIN_SOURCES_PER_KEY", "2"),
+            decision_min_quality=_float("AGENT_CORE_DECISION_MIN_QUALITY", "0.2"),
+            decision_require_all_specialists=_parse_bool(
+                source.get("AGENT_CORE_DECISION_REQUIRE_ALL_SPECIALISTS"),
+                default=False,
+                name="AGENT_CORE_DECISION_REQUIRE_ALL_SPECIALISTS",
+            ),
+            decision_required_keys=_parse_list(source.get("AGENT_CORE_DECISION_REQUIRED_KEYS")),
+            decision_research_capability=(
+                source.get("AGENT_CORE_DECISION_RESEARCH_CAPABILITY") or None
+            ),
+            decision_research_tool=source.get("AGENT_CORE_DECISION_RESEARCH_TOOL") or None,
+            decision_max_research_rounds=_int("AGENT_CORE_DECISION_MAX_RESEARCH_ROUNDS", "1"),
+            decision_research_requires_approval=_parse_bool(
+                source.get("AGENT_CORE_DECISION_RESEARCH_REQUIRES_APPROVAL"),
+                default=False,
+                name="AGENT_CORE_DECISION_RESEARCH_REQUIRES_APPROVAL",
+            ),
             mission_resume_max_age_seconds=_optional_float(
                 "AGENT_CORE_MISSION_RESUME_MAX_AGE_SECONDS"
             ),
@@ -305,6 +350,17 @@ class Settings:
 
         if not 1 <= self.mission_request_ttl_seconds <= 30 * 86400:
             raise ConfigError("AGENT_CORE_MISSION_REQUEST_TTL_SECONDS must be 1..2592000")
+        from .errors import ValidationError
+
+        try:
+            self.decision_policy_defaults()
+        except ValidationError as exc:
+            raise ConfigError(f"invalid decision setting: {exc}") from exc
+        if self.decision_research_capability and not self.decision_research_tool:
+            raise ConfigError(
+                "AGENT_CORE_DECISION_RESEARCH_TOOL is required when "
+                "AGENT_CORE_DECISION_RESEARCH_CAPABILITY is set"
+            )
         if self.mission_resume_max_age_seconds is not None and not (
             0 < self.mission_resume_max_age_seconds <= 365 * 86400
         ):
@@ -487,6 +543,24 @@ class Settings:
         if include_paths:
             snapshot["db_path"] = self.db_path
         return snapshot
+
+    def decision_policy_defaults(self) -> DecisionPolicy:
+        """The configured DecisionPolicy. Raises ValidationError when a value is invalid."""
+        from .multi_agent.decision import DecisionPolicy
+
+        return DecisionPolicy(
+            min_specialists=self.decision_min_specialists,
+            min_voters=self.decision_min_voters,
+            threshold=self.decision_threshold,
+            min_sources_per_key=self.decision_min_sources_per_key,
+            min_quality=self.decision_min_quality,
+            require_all_specialists=self.decision_require_all_specialists,
+            required_keys=tuple(self.decision_required_keys),
+            research_capability=self.decision_research_capability,
+            research_tool=self.decision_research_tool,
+            max_research_rounds=self.decision_max_research_rounds,
+            research_requires_approval=self.decision_research_requires_approval,
+        )
 
 
 def _parse_list(raw: str | None) -> tuple[str, ...]:

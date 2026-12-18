@@ -30,6 +30,7 @@ Verdicts: ``accepted``, ``needs_research`` (conflicts or missing evidence),
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -59,6 +60,27 @@ KIND_FACTOR: Mapping[EvidenceKind, float] = {
 COMPARABLE_KINDS = frozenset({EvidenceKind.FACT, EvidenceKind.INFERENCE})
 UNKNOWN_AGE_FACTOR = 0.8
 STALE_FACTOR = 0.5
+
+
+#: Version of the serialized policy schema. Bump it when a field changes meaning.
+POLICY_VERSION = 1
+#: Hard ceiling on research rounds, whatever the policy asks for.
+MAX_RESEARCH_ROUNDS_CAP = 3
+_POLICY_FIELDS = (
+    "min_specialists",
+    "min_voters",
+    "threshold",
+    "min_sources_per_key",
+    "correlation_threshold",
+    "max_age_days",
+    "min_quality",
+    "require_all_specialists",
+    "required_keys",
+    "research_capability",
+    "research_tool",
+    "max_research_rounds",
+    "research_requires_approval",
+)
 
 
 class Verdict(StrEnum):
@@ -92,8 +114,12 @@ class DecisionPolicy:
     required_keys: tuple[str, ...] = ()
     #: Capability used for follow-up research. ``None`` disables research rounds.
     research_capability: str | None = None
-    #: Research rounds the supervisor may run before escalating.
+    #: Tool a research worker runs. Required on runtime coordination when research is on.
+    research_tool: str | None = None
+    #: Research rounds the supervisor may run before escalating (0..MAX_RESEARCH_ROUNDS_CAP).
     max_research_rounds: int = 1
+    #: Research steps require approval even when no original step did.
+    research_requires_approval: bool = False
 
     def __post_init__(self) -> None:
         if self.min_specialists < 1 or self.min_voters < 1:
@@ -108,11 +134,115 @@ class DecisionPolicy:
             raise ValidationError("max_age_days must be > 0")
         if not (0.0 <= self.min_quality <= 1.0):
             raise ValidationError("min_quality must be in [0, 1]")
-        if self.max_research_rounds < 0:
-            raise ValidationError("max_research_rounds must be >= 0")
+        if not (0 <= self.max_research_rounds <= MAX_RESEARCH_ROUNDS_CAP):
+            raise ValidationError(f"max_research_rounds must be in [0, {MAX_RESEARCH_ROUNDS_CAP}]")
+        if not isinstance(self.require_all_specialists, bool) or not isinstance(
+            self.research_requires_approval, bool
+        ):
+            raise ValidationError(
+                "require_all_specialists and research_requires_approval are bools"
+            )
         if self.research_capability is not None and not self.research_capability.strip():
             raise ValidationError("research_capability must be non-empty when set")
-        object.__setattr__(self, "required_keys", tuple(self.required_keys))
+        if self.research_tool is not None and not self.research_tool.strip():
+            raise ValidationError("research_tool must be non-empty when set")
+        keys = tuple(self.required_keys)
+        if any(not isinstance(k, str) or not k.strip() for k in keys):
+            raise ValidationError("required_keys must be non-empty strings")
+        object.__setattr__(self, "required_keys", keys)
+
+    def to_dict(self) -> dict[str, Any]:
+        """The full policy, JSON-safe, with the schema version. Round-trips via from_dict."""
+        return {
+            "version": POLICY_VERSION,
+            "min_specialists": self.min_specialists,
+            "min_voters": self.min_voters,
+            "threshold": self.threshold,
+            "min_sources_per_key": self.min_sources_per_key,
+            "correlation_threshold": self.correlation_threshold,
+            "max_age_days": self.max_age_days,
+            "min_quality": self.min_quality,
+            "require_all_specialists": self.require_all_specialists,
+            "required_keys": list(self.required_keys),
+            "research_capability": self.research_capability,
+            "research_tool": self.research_tool,
+            "max_research_rounds": self.max_research_rounds,
+            "research_requires_approval": self.research_requires_approval,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> DecisionPolicy:
+        """Strict parser: unknown keys, wrong types and unsupported versions are rejected."""
+        if not isinstance(raw, Mapping):
+            raise ValidationError("decision_policy must be an object")
+        allowed = set(_POLICY_FIELDS) | {"version"}
+        unknown = sorted(set(raw) - allowed)
+        if unknown:
+            raise ValidationError("decision_policy has unknown fields", details={"fields": unknown})
+        version = raw.get("version", POLICY_VERSION)
+        if isinstance(version, bool) or version != POLICY_VERSION:
+            raise ValidationError(
+                "unsupported decision_policy version", details={"supported": POLICY_VERSION}
+            )
+        kwargs: dict[str, Any] = {}
+        for name, value in raw.items():
+            if name == "version":
+                continue
+            kwargs[name] = _typed(name, value)
+        return cls(**kwargs)
+
+
+def _typed(name: str, value: Any) -> Any:
+    """Type-check one policy field before construction (bool is never a number here)."""
+    ints = {"min_specialists", "min_voters", "min_sources_per_key", "max_research_rounds"}
+    floats = {"threshold", "correlation_threshold", "max_age_days", "min_quality"}
+    bools = {"require_all_specialists", "research_requires_approval"}
+    if name in ints:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValidationError(f"{name} must be an integer", details={"field": name})
+        return value
+    if name in floats:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValidationError(f"{name} must be a number", details={"field": name})
+        return float(value)
+    if name in bools:
+        if not isinstance(value, bool):
+            raise ValidationError(f"{name} must be a boolean", details={"field": name})
+        return value
+    if name == "required_keys":
+        if not isinstance(value, list | tuple) or not all(isinstance(k, str) for k in value):
+            raise ValidationError("required_keys must be an array of strings")
+        return tuple(value)
+    if name in {"research_capability", "research_tool"}:
+        if value is not None and not isinstance(value, str):
+            raise ValidationError(f"{name} must be a string or null")
+        return value
+    raise ValidationError(f"unknown policy field {name}")  # pragma: no cover
+
+
+def parse_report(value: Any) -> SpecialistReport | None:
+    """Recognise a structured specialist report in worker output, or return None.
+
+    Accepts a ``SpecialistReport``, a mapping with a ``stance`` key, or a JSON string
+    of such a mapping. Anything else (plain text, a malformed report) is not a report
+    and stays visible as ``no_report``; it never becomes evidence by accident.
+    """
+    if isinstance(value, SpecialistReport):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.startswith("{"):
+            return None
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return None
+    if isinstance(value, Mapping) and "stance" in value:
+        try:
+            return SpecialistReport.from_dict(value)
+        except (ValidationError, ValueError, TypeError, KeyError):
+            return None
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,9 +297,16 @@ class DecisionRecord:
     escalated: bool = False
     #: The thresholds the decision was made with, for reproducibility.
     policy: Mapping[str, Any] = field(default_factory=dict)
+    #: Correlation identifiers. Set by the caller that owns the decision.
+    decision_id: str | None = None
+    coordination_id: str | None = None
+    trace_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "decision_id": self.decision_id,
+            "coordination_id": self.coordination_id,
+            "trace_id": self.trace_id,
             "verdict": self.verdict.value,
             "accepted": self.accepted,
             "conclusion": self.conclusion,
@@ -478,15 +615,4 @@ def research_questions(record: DecisionRecord) -> tuple[str, ...]:
 
 
 def _policy_summary(policy: DecisionPolicy) -> dict[str, Any]:
-    return {
-        "min_specialists": policy.min_specialists,
-        "min_voters": policy.min_voters,
-        "threshold": policy.threshold,
-        "min_sources_per_key": policy.min_sources_per_key,
-        "correlation_threshold": policy.correlation_threshold,
-        "max_age_days": policy.max_age_days,
-        "min_quality": policy.min_quality,
-        "require_all_specialists": policy.require_all_specialists,
-        "required_keys": list(policy.required_keys),
-        "max_research_rounds": policy.max_research_rounds,
-    }
+    return policy.to_dict()
