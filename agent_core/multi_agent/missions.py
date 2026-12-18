@@ -9,6 +9,7 @@ state is written from one place.
 
 from __future__ import annotations
 
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -297,6 +298,8 @@ class MissionService:
         # Artifact grants made for a mission end with it (see _settle).
         self._artifacts = artifacts
         self._artifact_ttl = artifact_ttl_seconds
+        self._locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
         self._clock = clock
         self._max_active = max_active_missions
         self._max_redispatch = max_redispatch
@@ -429,9 +432,19 @@ class MissionService:
 
     def run(self, mission_id: str, *, deadline_seconds: float | None = None) -> Any:
         """Advance a mission once. Every run continues the durable mission row."""
-        report = self._run(mission_id, deadline_seconds=deadline_seconds)
-        self._settle(mission_id)
+        # One advancer per mission in this process (the scheduler and an operator run can
+        # overlap). Other processes are still guarded by the version check in _run.
+        with self._mission_lock(mission_id):
+            report = self._run(mission_id, deadline_seconds=deadline_seconds)
+            self._settle(mission_id)
         return report
+
+    def _mission_lock(self, mission_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._locks.get(mission_id)
+            if lock is None:
+                lock = self._locks[mission_id] = threading.Lock()
+            return lock
 
     def _share_for(
         self, mission_id: str

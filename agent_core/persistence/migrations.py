@@ -912,6 +912,47 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX artifact_grants_scope ON artifact_grants(scope_id)",
         ),
     ),
+    Migration(
+        version=18,
+        name="distributed_transport",
+        # Durable work transport and node registry for distributed workers. Timestamps are
+        # fixed-width UTC strings (%Y-%m-%dT%H:%M:%S.%fZ) so they compare correctly in SQL.
+        sql=(
+            """
+            CREATE TABLE transport_messages (
+                message_id TEXT PRIMARY KEY,
+                queue TEXT NOT NULL,
+                body_json TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('ready', 'leased', 'done', 'dead')),
+                priority INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                max_attempts INTEGER NOT NULL CHECK (max_attempts >= 1),
+                fence INTEGER NOT NULL DEFAULT 0 CHECK (fence >= 0),
+                lease_owner TEXT,
+                lease_expires_at TEXT,
+                visible_at TEXT NOT NULL,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX transport_messages_ready ON transport_messages(queue, state, visible_at)",
+            "CREATE INDEX transport_messages_owner ON transport_messages(lease_owner, state)",
+            """
+            CREATE TABLE worker_nodes (
+                node_id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL,
+                capacity INTEGER NOT NULL CHECK (capacity >= 0),
+                state TEXT NOT NULL CHECK (
+                    state IN ('active', 'draining', 'unavailable', 'retired')
+                ),
+                last_heartbeat_at TEXT NOT NULL,
+                registered_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
 )
 
 
