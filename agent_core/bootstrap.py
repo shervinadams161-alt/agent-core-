@@ -32,6 +32,7 @@ from .multi_agent import AgentMessageBus, CapabilityRegistry, MissionStore, Supe
 from .multi_agent.artifacts import ArtifactStore
 from .multi_agent.missions import MissionService
 from .multi_agent.requests import MissionRequestStore
+from .multi_agent.scheduler import MissionScheduler, SchedulerConfig
 from .multi_agent.shared_memory import SharedMemoryHub, namespace_read_gate
 from .observability.diagnostics import Diagnostics
 from .observability.evaluation import SystemEvaluator
@@ -142,6 +143,10 @@ class Container:
     # ---- Mission 5: external-worker missions, durable requests, and approvals ----
     mission_requests: MissionRequestStore | None = None
     missions: MissionService | None = None
+    #: Background advancement of missions (None when the scheduler is not constructed).
+    mission_scheduler: MissionScheduler | None = None
+    #: The one durable mission store; the scheduler and the service share it.
+    mission_store: MissionStore | None = None
     # ---- Mission 3: shared memory and artifact store ----
     artifacts: ArtifactStore | None = None
     shared_memory: SharedMemoryHub | None = None
@@ -553,6 +558,7 @@ def build_container(
         ttl_seconds=settings.mission_request_ttl_seconds,
         events=events,
         clock=lambda: format_iso(clock.now()),
+        lease_seconds=settings.mission_worker_lease_seconds,
     )
     missions = MissionService(
         db=db,
@@ -563,6 +569,32 @@ def build_container(
         sessions=sessions,
         tasks=tasks,
         mission_store=mission_store,
+        clock=lambda: format_iso(clock.now()),
+        max_active_missions=settings.mission_max_active,
+        max_redispatch=settings.mission_max_redispatch,
+    )
+    mission_scheduler = MissionScheduler(
+        db=db,
+        missions=missions,
+        requests=mission_requests,
+        store=mission_store,
+        registry=supervisor.registry,
+        budget_ledger=budget_ledger,
+        artifact_store=artifact_store,
+        config=SchedulerConfig(
+            concurrency=settings.mission_scheduler_concurrency,
+            poll_interval_seconds=settings.mission_scheduler_poll_interval_seconds,
+            claim_lease_seconds=settings.mission_claim_lease_seconds,
+            max_attempts=settings.mission_max_attempts,
+            backoff_base_seconds=settings.mission_backoff_base_seconds,
+            backoff_max_seconds=settings.mission_backoff_max_seconds,
+            parked_poll_max_seconds=settings.mission_parked_poll_max_seconds,
+            retention_seconds=settings.mission_retention_seconds,
+            prune_batch=settings.mission_prune_batch,
+            budget_stale_seconds=settings.budget_reservation_stale_seconds,
+        ),
+        clock=lambda: format_iso(clock.now()),
+        logger=logger,
     )
     planning_limits = PlanningLimits(
         max_steps=20,
@@ -692,6 +724,8 @@ def build_container(
         supervisor=supervisor,
         mission_requests=mission_requests,
         missions=missions,
+        mission_scheduler=mission_scheduler,
+        mission_store=mission_store,
         workflow_store=workflow_store,
         workflow_engine=WorkflowEngine(store=workflow_store, idempotency_store=tool_idempotency),
         plan_store=plan_store,

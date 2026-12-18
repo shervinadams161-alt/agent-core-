@@ -12,15 +12,17 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from ..agents.service import RegisterAgentRequest
+from ..clock import format_iso
 from ..errors import ConflictError, NotFoundError, ValidationError
 from ..persistence.database import SqliteDatabase
 from .approval_gate import DelegationApprovalGate
 from .contracts import AwaitingWorker, DelegatedStep, TerminalDelegationError
 from .decision import DecisionPolicy, parse_report
-from .durable import MissionStatus, MissionStore, canonical_json
+from .durable import MissionStatus, MissionStore, StaleMissionVersion, canonical_json
 from .requests import (
     ACCEPTED,
     ANSWERED,
@@ -34,6 +36,7 @@ from .requests import (
     OPEN,
     MissionRequestStore,
 )
+from .schedule import enqueue, shift
 
 UNKNOWN_OUTCOME = "unknown_outcome"
 MAX_STEPS = 50
@@ -77,6 +80,9 @@ class DispatchView:
     assignment_state: str | None
 
 
+_RUN_ATTEMPTS = 3
+
+
 class MissionDispatch:
     """The Supervisor-side executor for one mission run.
 
@@ -93,12 +99,14 @@ class MissionDispatch:
         registry: Any,
         steps: dict[str, DelegatedStep],
         actor: str = "supervisor",
+        max_redispatch: int = 0,
     ) -> None:
         self._mission_id = mission_id
         self._requests = requests
         self._registry = registry
         self._steps = steps
         self._actor = actor
+        self._max_redispatch = max_redispatch
 
     # Used by the Supervisor to skip a second approval check for a dispatched step.
     def dispatched(self, step_id: str) -> bool:
@@ -124,10 +132,32 @@ class MissionDispatch:
                 code="worker_reported_failure",
             )
         if state == EXPIRED:
-            # The worker may have acted before the deadline. Only an idempotent step is
-            # safe to fail as a plain expiry; anything else is an unknown outcome.
-            code = "assignment_expired" if step.idempotent else UNKNOWN_OUTCOME
-            raise TerminalDelegationError("assignment expired without a result", code=code)
+            # The worker may have acted before its lease lapsed. A non-idempotent step is
+            # never re-run: its outcome is unknown and goes to reconciliation. An idempotent
+            # step is re-dispatched, with the same idempotency key, to another worker, up to
+            # max_redispatch times. That is safe only if the worker enforces the key.
+            if not step.idempotent:
+                raise TerminalDelegationError(
+                    "assignment expired without a result", code=UNKNOWN_OUTCOME
+                )
+            if self._requests.count_expired(mid, step_id) > self._max_redispatch:
+                raise TerminalDelegationError(
+                    "assignment expired and the re-dispatch limit was reached",
+                    code="assignment_expired",
+                )
+            expired_agent = str(assignment["agent_id"])
+            if agent_id != expired_agent:
+                # This attempt already holds a slot on the candidate it was given. Choosing a
+                # second recipient would count that slot as busy and find nobody.
+                recipient: str | None = agent_id
+            else:
+                recipient = self._choose_recipient(step.required_capability, {expired_agent})
+            if recipient is None:
+                raise TerminalDelegationError(
+                    "no other worker is available to re-dispatch", code="assignment_expired"
+                )
+            req.open_assignment(mid, step_id, recipient, actor=self._actor)
+            raise AwaitingWorker(recipient, "redispatched")
         if state == CANCELLED:
             raise TerminalDelegationError("assignment cancelled", code="assignment_cancelled")
         if state != OPEN:
@@ -204,7 +234,17 @@ class MissionService:
         tasks: Any,
         mission_store: MissionStore,
         id_factory: Callable[[], str] = lambda: uuid.uuid4().hex[:16],
+        clock: Callable[[], str] = lambda: format_iso(datetime.now(UTC)),
+        max_active_missions: int = 1000,
+        max_redispatch: int = 2,
     ) -> None:
+        if max_active_missions < 1:
+            raise ValidationError("max_active_missions must be positive")
+        if max_redispatch < 0:
+            raise ValidationError("max_redispatch must be zero or more")
+        self._clock = clock
+        self._max_active = max_active_missions
+        self._max_redispatch = max_redispatch
         self._db = db
         self._supervisor = supervisor
         self._requests = requests
@@ -230,8 +270,27 @@ class MissionService:
         *,
         trace_id: str,
         decision_policy: DecisionPolicy | None = None,
+        priority: int = 0,
+        deadline_seconds: float | None = None,
     ) -> str:
         step_list = list(steps)
+        if isinstance(priority, bool) or not isinstance(priority, int) or not 0 <= priority <= 100:
+            raise ValidationError(
+                "priority must be an integer 0..100", details={"field": "priority"}
+            )
+        if deadline_seconds is not None and not (0 < deadline_seconds <= 365 * 86400):
+            raise ValidationError(
+                "deadline_seconds must be in (0, 31536000]", details={"field": "deadline_seconds"}
+            )
+        active = self._db.query_one(
+            "SELECT COUNT(*) AS n FROM coordination_missions WHERE status = 'active'"
+        )
+        if active is not None and int(active["n"]) >= self._max_active:
+            # Backpressure: refuse rather than queue without bound.
+            raise ConflictError(
+                "mission capacity reached; retry after active missions finish",
+                details={"max_active_missions": self._max_active},
+            )
         if not step_list or len(step_list) > MAX_STEPS:
             raise ValidationError(f"steps must contain 1-{MAX_STEPS} entries")
         ids = [s.step_id for s in step_list]
@@ -244,6 +303,8 @@ class MissionService:
             # Stored with the mission so every run decides with the same policy.
             state["decision_policy"] = decision_policy.to_dict()
         self._missions.create(trace_id=trace_id, state=state, mission_id=mission_id)
+        now = self._clock()
+        deadline_at = shift(now, deadline_seconds) if deadline_seconds is not None else None
         with self._db.transaction() as conn:
             for step in step_list:
                 conn.execute(
@@ -251,6 +312,8 @@ class MissionService:
                     "(?, ?, ?)",
                     (mission_id, step.step_id, canonical_json(serialize_step(step))),
                 )
+            # Due now: the scheduler advances it without an operator calling run.
+            enqueue(conn, mission_id, now=now, priority=priority, deadline_at=deadline_at)
         if any(step.requires_approval for step in step_list):
             self._create_gate_context(mission_id)
         return mission_id
@@ -325,17 +388,31 @@ class MissionService:
             requests=self._requests,
             registry=self._supervisor.registry,
             steps=steps,
+            max_redispatch=self._max_redispatch,
         )
-        # The mission row exists from ``create``; every run continues it durably.
-        return self._supervisor.coordinate(
-            list(steps.values()),
-            dispatch,
-            coordination_id=mission_id,
-            resume_mission_id=mission_id,
-            approval_gate=self._approval_gate(mission_id),
-            deadline_seconds=deadline_seconds,
-            trace_id=mission.trace_id,
-        )
+        # The mission row exists from ``create``; every run continues it durably. The background
+        # scheduler may advance the same mission at the same moment. Its write wins the CAS and
+        # this run resumes from the fresh row. Every step is idempotent, so a retry is safe.
+        for attempt in range(1, _RUN_ATTEMPTS + 1):
+            try:
+                return self._supervisor.coordinate(
+                    list(steps.values()),
+                    dispatch,
+                    coordination_id=mission_id,
+                    resume_mission_id=mission_id,
+                    approval_gate=self._approval_gate(mission_id),
+                    deadline_seconds=deadline_seconds,
+                    trace_id=mission.trace_id,
+                )
+            except StaleMissionVersion:
+                if attempt == _RUN_ATTEMPTS:
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def heartbeat(self, mission_id: str, step_id: str, *, agent_id: str) -> dict[str, Any]:
+        """A worker renews its lease on the step it holds. Refused once the lease has lapsed."""
+        self._missions.get(mission_id)  # the mission must exist
+        return self._requests.heartbeat(mission_id, step_id, agent_id)
 
     def cancel(self, mission_id: str, *, actor: str) -> dict[str, Any]:
         mission = self._missions.get(mission_id)
@@ -351,6 +428,9 @@ class MissionService:
             state=mission.state,
             status=MissionStatus.CANCELLED,
         )
+        with self._db.transaction() as conn:
+            # A cancelled mission is never due again.
+            conn.execute("DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,))
         return {
             "mission_id": mission_id,
             "status": MissionStatus.CANCELLED,
@@ -368,6 +448,7 @@ class MissionService:
                     "step_id": step_id,
                     "assignment_state": latest["state"] if latest else None,
                     "agent_id": latest["agent_id"] if latest else None,
+                    "lease_expires_at": latest.get("lease_expires_at") if latest else None,
                 }
             )
         return {

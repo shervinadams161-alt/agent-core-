@@ -66,6 +66,29 @@ class Settings:
     mission_resume_max_age_seconds: float | None = None
     #: Lifetime of an open worker request (clarification, handoff, assignment).
     mission_request_ttl_seconds: int = 3600
+    # ---- Mission 4: autonomous scheduler, worker leases, retention ----
+    mission_scheduler_enabled: bool = True
+    mission_scheduler_concurrency: int = 4
+    mission_scheduler_poll_interval_seconds: float = 1.0
+    #: How long a scheduler holds a mission claim before another instance may take it over.
+    mission_claim_lease_seconds: float = 30.0
+    #: Consecutive failed advances before a mission is quarantined (an event re-arms it).
+    mission_max_attempts: int = 5
+    mission_backoff_base_seconds: float = 1.0
+    mission_backoff_max_seconds: float = 300.0
+    #: Longest gap between safety polls of a mission that waits on a worker or approval.
+    mission_parked_poll_max_seconds: float = 30.0
+    #: Worker lease: an assignment with no heartbeat for this long is treated as expired.
+    mission_worker_lease_seconds: int = 60
+    #: Extra dispatches after an idempotent assignment expires (bounded retry).
+    mission_max_redispatch: int = 2
+    #: Backpressure: refuse new missions while this many are active.
+    mission_max_active: int = 1000
+    #: Finished missions older than this are pruned. Unset disables pruning.
+    mission_retention_seconds: float | None = 2592000.0
+    mission_prune_batch: int = 100
+    #: Budget reservations left by a dead process are quarantined after this long.
+    budget_reservation_stale_seconds: float = 3600.0
     # ---- Decision policy (evidence, consensus and quorum) ----
     #: When True, coordinations without a request-level decision_policy use the
     #: configured defaults below. When False they are not evaluated (no decision).
@@ -111,6 +134,55 @@ class Settings:
     planning_max_plan_tokens: int = 0
     planning_max_plan_cost_usd: float | None = None
     planning_max_plan_seconds: float | None = None
+
+    def _validate_mission_scheduling(self) -> None:
+        from .errors import ConfigError
+
+        def _bounded(name: str, value: float, low: float, high: float) -> None:
+            if not (low <= value <= high):
+                raise ConfigError(f"{name} must be in [{low}, {high}]", details={"field": name})
+
+        _bounded(
+            "AGENT_CORE_MISSION_SCHEDULER_CONCURRENCY", self.mission_scheduler_concurrency, 1, 64
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_SCHEDULER_POLL_INTERVAL_SECONDS",
+            self.mission_scheduler_poll_interval_seconds,
+            0.01,
+            60,
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_CLAIM_LEASE_SECONDS", self.mission_claim_lease_seconds, 1, 3600
+        )
+        _bounded("AGENT_CORE_MISSION_MAX_ATTEMPTS", self.mission_max_attempts, 1, 100)
+        _bounded(
+            "AGENT_CORE_MISSION_BACKOFF_BASE_SECONDS", self.mission_backoff_base_seconds, 0, 3600
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_BACKOFF_MAX_SECONDS", self.mission_backoff_max_seconds, 0, 86400
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_PARKED_POLL_MAX_SECONDS",
+            self.mission_parked_poll_max_seconds,
+            1,
+            86400,
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_WORKER_LEASE_SECONDS", self.mission_worker_lease_seconds, 1, 86400
+        )
+        _bounded("AGENT_CORE_MISSION_MAX_REDISPATCH", self.mission_max_redispatch, 0, 10)
+        _bounded("AGENT_CORE_MISSION_MAX_ACTIVE", self.mission_max_active, 1, 1_000_000)
+        _bounded("AGENT_CORE_MISSION_PRUNE_BATCH", self.mission_prune_batch, 1, 10_000)
+        _bounded(
+            "AGENT_CORE_BUDGET_RESERVATION_STALE_SECONDS",
+            self.budget_reservation_stale_seconds,
+            1,
+            86400 * 30,
+        )
+        if self.mission_retention_seconds is not None:
+            _bounded(
+                "AGENT_CORE_MISSION_RETENTION_SECONDS", self.mission_retention_seconds, 60, 3e9
+            )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -220,6 +292,32 @@ class Settings:
             ),
             mission_resume_max_age_seconds=_optional_float(
                 "AGENT_CORE_MISSION_RESUME_MAX_AGE_SECONDS"
+            ),
+            mission_scheduler_enabled=_parse_bool(
+                source.get("AGENT_CORE_MISSION_SCHEDULER_ENABLED"),
+                default=True,
+                name="AGENT_CORE_MISSION_SCHEDULER_ENABLED",
+            ),
+            mission_scheduler_concurrency=_int("AGENT_CORE_MISSION_SCHEDULER_CONCURRENCY", "4"),
+            mission_scheduler_poll_interval_seconds=_float(
+                "AGENT_CORE_MISSION_SCHEDULER_POLL_INTERVAL_SECONDS", "1"
+            ),
+            mission_claim_lease_seconds=_float("AGENT_CORE_MISSION_CLAIM_LEASE_SECONDS", "30"),
+            mission_max_attempts=_int("AGENT_CORE_MISSION_MAX_ATTEMPTS", "5"),
+            mission_backoff_base_seconds=_float("AGENT_CORE_MISSION_BACKOFF_BASE_SECONDS", "1"),
+            mission_backoff_max_seconds=_float("AGENT_CORE_MISSION_BACKOFF_MAX_SECONDS", "300"),
+            mission_parked_poll_max_seconds=_float(
+                "AGENT_CORE_MISSION_PARKED_POLL_MAX_SECONDS", "30"
+            ),
+            mission_worker_lease_seconds=_int("AGENT_CORE_MISSION_WORKER_LEASE_SECONDS", "60"),
+            mission_max_redispatch=_int("AGENT_CORE_MISSION_MAX_REDISPATCH", "2"),
+            mission_max_active=_int("AGENT_CORE_MISSION_MAX_ACTIVE", "1000"),
+            mission_retention_seconds=_optional_float("AGENT_CORE_MISSION_RETENTION_SECONDS")
+            if "AGENT_CORE_MISSION_RETENTION_SECONDS" in source
+            else 2592000.0,
+            mission_prune_batch=_int("AGENT_CORE_MISSION_PRUNE_BATCH", "100"),
+            budget_reservation_stale_seconds=_float(
+                "AGENT_CORE_BUDGET_RESERVATION_STALE_SECONDS", "3600"
             ),
             memory_max_tokens=_int("AGENT_CORE_MEMORY_MAX_TOKENS", "1024"),
             memory_retrieval_limit=_int("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT", "8"),
@@ -361,6 +459,7 @@ class Settings:
                 "AGENT_CORE_DECISION_RESEARCH_TOOL is required when "
                 "AGENT_CORE_DECISION_RESEARCH_CAPABILITY is set"
             )
+        self._validate_mission_scheduling()
         if self.mission_resume_max_age_seconds is not None and not (
             0 < self.mission_resume_max_age_seconds <= 365 * 86400
         ):

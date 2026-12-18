@@ -1341,6 +1341,19 @@ Pauses the step. Returns `201` (or `200` with `replayed`). `409` if one is alrea
 registered (`400`). The worker never names an agent. A loop returns `409` with
 `details.reason: "loop"`. The Supervisor picks the recipient on the next `run`.
 
+### `POST /v1/missions/{mission_id}/steps/{step_id}/heartbeat` — worker
+
+Renews the lease on the step's open assignment and returns the new `lease_expires_at`. Only the
+assigned worker may renew (`403` otherwise). A lease that has already lapsed is refused
+(`409`): the worker has lost the step and must not keep acting on it. The lease length is
+`AGENT_CORE_MISSION_WORKER_LEASE_SECONDS`.
+
+### `GET /v1/mission-scheduler` — operator only
+
+Scheduler state for one process: whether it is running, its queue depth, counters (advanced,
+failed, quarantined, leases expired, takeovers, reservations quarantined, pruned missions),
+the last prune, and worker health per agent. Read-only.
+
 ### `GET /v1/approvals/{approval_id}/history`
 
 Every state change of one approval, from the persisted event log.

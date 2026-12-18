@@ -67,6 +67,7 @@ class TestRouteTable:
     def test_operator_routes_are_the_privileged_ones(self) -> None:
         operator = {(spec.method, spec.path) for spec in ROUTES if spec.auth == "operator"}
         assert operator == {
+            ("GET", "/v1/mission-scheduler"),
             ("PUT", "/v1/agents/{agent_id}/permissions"),
             ("PUT", "/v1/agents/{agent_id}/model-config"),
             ("POST", "/v1/agents/{agent_id}/shutdown"),

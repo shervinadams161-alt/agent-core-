@@ -815,6 +815,8 @@ ROUTES: tuple[RouteSpec, ...] = (
                 "idempotent, requires_approval, allowed_handoffs)",
                 required=True,
             ),
+            B("priority", "integer", "0..100, higher runs first (default 0)"),
+            B("deadline_seconds", "number", "missions past this deadline are failed"),
         ),
         success=(201,),
     ),
@@ -921,6 +923,19 @@ ROUTES: tuple[RouteSpec, ...] = (
             B("reason", "string", "at most 500 characters"),
         ),
         success=(200, 201),
+    ),
+    _route(
+        "POST",
+        "/v1/missions/{mission_id}/steps/{step_id}/heartbeat",
+        "worker: renew the lease on the step it holds; refused once the lease has lapsed",
+        "missions",
+    ),
+    _route(
+        "GET",
+        "/v1/mission-scheduler",
+        "operator only: scheduler state, queue, counters, quarantined work and worker health",
+        "missions",
+        auth="operator",
     ),
     _route(
         "GET",

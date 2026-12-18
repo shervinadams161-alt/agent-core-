@@ -2191,8 +2191,15 @@ def build_router(container: Container) -> Router:
             raise ValidationError("steps may contain at most 50 entries", details={"max_steps": 50})
         dsteps = [_parse_delegated_step(s, i, mission=True) for i, s in enumerate(raw_steps, 1)]
         policy, _ = _request_decision_policy(container, body, research=False)
+        deadline = body.get("deadline_seconds")
+        if deadline is not None and not _is_number(deadline):
+            raise ValidationError("deadline_seconds must be a number")
         mission_id = service.create(
-            dsteps, trace_id=request.header("x-trace-id") or "api", decision_policy=policy
+            dsteps,
+            trace_id=request.header("x-trace-id") or "api",
+            decision_policy=policy,
+            priority=body.get("priority", 0),
+            deadline_seconds=float(deadline) if deadline is not None else None,
         )
         return json_response(_mission_response(service, mission_id), status=201)
 
@@ -2562,6 +2569,19 @@ def build_router(container: Container) -> Router:
     router.add("POST", "/v1/workflows/{workflow_id}/cancel", cancel_workflow)
     router.add("POST", "/v1/supervisor/coordinate", supervisor_coordinate)
     router.add("GET", "/v1/supervisor/roster", supervisor_roster)
+
+    def worker_heartbeat(request: Request) -> Response:
+        agent_id = _worker_agent(request)
+        lease = _mission_service().heartbeat(
+            request.params["mission_id"], request.params["step_id"], agent_id=agent_id
+        )
+        return json_response(lease)
+
+    def scheduler_status(request: Request) -> Response:
+        require_operator(container, request)
+        scheduler = _require_service(container.mission_scheduler, "mission_scheduler")
+        return json_response(scheduler.status())
+
     router.add("POST", "/v1/missions", create_mission)
     router.add("GET", "/v1/missions/{mission_id}", get_mission)
     router.add("POST", "/v1/missions/{mission_id}/run", run_mission)
@@ -2574,6 +2594,8 @@ def build_router(container: Container) -> Router:
     router.add("POST", "/v1/missions/{mission_id}/steps/{step_id}/result", worker_result)
     router.add("POST", "/v1/missions/{mission_id}/steps/{step_id}/clarifications", worker_clarify)
     router.add("POST", "/v1/missions/{mission_id}/steps/{step_id}/handoffs", worker_handoff)
+    router.add("POST", "/v1/missions/{mission_id}/steps/{step_id}/heartbeat", worker_heartbeat)
+    router.add("GET", "/v1/mission-scheduler", scheduler_status)
     router.add("GET", "/v1/approvals/{approval_id}/history", approval_history)
     router.add("POST", "/v1/approvals/{approval_id}/cancel", cancel_approval)
     router.add("POST", "/v1/approvals/expire", expire_approvals)

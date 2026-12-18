@@ -138,6 +138,8 @@ sequenceDiagram
 | POST | `/v1/missions/{mission_id}/steps/{step_id}/result` | worker token, assigned agent only | working |
 | POST | `/v1/missions/{mission_id}/steps/{step_id}/clarifications` | worker token, assigned agent only | working |
 | POST | `/v1/missions/{mission_id}/steps/{step_id}/handoffs` | worker token, assigned agent only | working |
+| POST | `/v1/missions/{mission_id}/steps/{step_id}/heartbeat` | worker token, assigned agent only | working |
+| GET | `/v1/mission-scheduler` | operator key | working |
 | GET | `/v1/approvals?status=pending` | bearer | working (existing) |
 | POST | `/v1/approvals/{id}/decision` | operator key | working (existing) |
 | GET | `/v1/approvals/{id}/history` | bearer with `tasks:read` (ownership checked) | working |
@@ -183,8 +185,12 @@ runtime and has **no approval gate**: approval-gated steps are refused there. Us
 | Same correlation ID, different body | `409` |
 | Result while a clarification or handoff is open | `409` |
 | Clarification answered after its deadline | `409`; the clarification is `expired` |
-| Assignment lease expired, idempotent step | step fails with `assignment_expired` |
+| Assignment lease expired, idempotent step, another capable worker free | re-dispatched to that worker after a backoff, up to `AGENT_CORE_MISSION_MAX_REDISPATCH` times |
+| Assignment lease expired, idempotent step, no other worker, or re-dispatch limit reached | step fails with `assignment_expired`. It is never re-dispatched to the lapsed worker |
 | Assignment lease expired, non-idempotent step | step fails with `unknown_outcome`. It is never re-dispatched automatically |
+| Scheduler advances a mission while an operator calls `run` | the second writer's compare-and-swap is retried against the fresh row (up to 3 attempts), not returned as `409` |
+| Scheduler process dies mid-advance | its claim lease (`AGENT_CORE_MISSION_CLAIM_LEASE_SECONDS`) expires; another scheduler takes the mission over and records `claim_taken_over` |
+| Advance keeps failing | backoff, then quarantine after `AGENT_CORE_MISSION_MAX_ATTEMPTS`; a new event re-arms the mission |
 | Approval expired or late decision | `409 approval_expired`; step fails with `approval_denied` on the next run |
 | Duplicate approval decision, or cancel after decision | `409` |
 | Mission cancelled | open requests cancelled; further run or report refused with `409` |
@@ -200,29 +206,47 @@ SQLite file. The verified cases are:
 2. crash while an approval is pending: restart, approve, run, dispatched;
 3. crash after dispatch: restart, run, the same assignment is reused (no second assignment), result, succeeded.
 
+A restarted service also resumes eligible missions without an operator call: the scheduler
+claims every active mission that is due, and a mission with no schedule row is scheduled again.
+
 ## 7. Evidence
 
 - Simulated (in-process, real SQLite and container): request state machine, correlation
   replay and conflict, handoff loop and recipient rules, approval cancel and history,
   request expiry (`tests/unit/test_mission_external_workers.py`); schema and append-only
   triggers (`tests/unit/test_mission_migrations.py`).
+- Scheduler (simulated, manual clock): claims, takeover of a dead owner's claim, lease expiry,
+  idempotent redispatch and fail-closed expiry, duplicate results, prune never touching active
+  missions (`tests/unit/test_mission_scheduler.py`).
+- Scheduler (process level): a result completes a mission with no `run`; a SIGKILLed service
+  resumes its mission; SIGTERM exits with status 0 (`tests/integration/test_mission_scheduler_process.py`).
 - Process level (real child processes and real sockets): `tests/integration/test_mission_http_process.py`. Every test starts
   `python -m agent_core serve` in a child process. Crash tests use SIGKILL. Nothing in
   these tests calls Python methods directly.
 
 ## 8. Limitations
 
-- **Manual advancement.** Nothing runs missions in the background. Workers must poll
-  `assignment`, and an operator (or client) must call `run` to apply reports, answers,
-  and approvals. There is no automatic resume after a crash; the next `run` does it.
-- **Single process, single SQLite file.** Concurrent `run` calls on the same mission are
-  not tested. Every state change is a compare-and-swap, so a conflicting write is refused
-  rather than applied twice, but this is not a distributed deployment.
-- **Leases, not heartbeats.** An assignment expires `AGENT_CORE_MISSION_REQUEST_TTL_SECONDS`
-  (default 3600) after it was opened. Renewal is not implemented, so a long-running worker
-  must finish within that window.
-- **Idempotent expiry is not retried.** An expired idempotent assignment fails the step.
-  It is not re-dispatched, so a second worker is never started automatically.
+- **Scheduler is per process, and all instances share one SQLite file.** `serve` starts the
+  scheduler when `AGENT_CORE_MISSION_SCHEDULER_ENABLED` is true (the default). Several processes
+  may run it: each due mission is claimed by compare-and-swap on a claim token, and a claim whose
+  owner died expires and is taken over. This is not a distributed deployment. A deployment across
+  hosts needs a shared database that this release does not provide.
+- **Exactly-once external side effects are not promised.** A lapsed idempotent assignment is
+  re-dispatched with the same idempotency key. That is safe only when the worker enforces the key
+  on its side. Nothing in this service can make a worker that ignores the key idempotent.
+  A lapsed non-idempotent assignment is never re-dispatched; it goes to reconciliation.
+- **Leases are renewed by heartbeat.** A worker renews with `POST .../heartbeat`. A worker that
+  stops heartbeating loses its assignment after `AGENT_CORE_MISSION_WORKER_LEASE_SECONDS`
+  (default 60). Heartbeats only renew the lease; they do not prove that work is progressing.
+- **Re-dispatch needs a second capable worker.** With no other free worker, an idempotent step
+  fails with `assignment_expired`. It is never sent back to the worker whose lease lapsed.
+- **Backpressure is a count, not a queue.** Creating a mission is refused with `409` once
+  `AGENT_CORE_MISSION_MAX_ACTIVE` missions are active. Priority orders the scheduler's claims;
+  it does not preempt a mission that is running.
+- **Budget reservations are quarantined, not released.** A reservation older than
+  `AGENT_CORE_BUDGET_RESERVATION_STALE_SECONDS` stays charged until an operator reconciles it.
+  Nothing releases it automatically, because the external cost may already have been incurred.
+  `GET /v1/mission-scheduler` reports the count so an operator can see it.
 - **`failed_steps` includes waiting steps** (inherited from `coordinate`). Use `waiting_steps`
   and each step's `state` to tell them apart.
 - **Handoff capacity is not reserved.** A recipient is chosen by free slot at handoff time.

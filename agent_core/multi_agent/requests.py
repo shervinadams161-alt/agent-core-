@@ -30,6 +30,7 @@ from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..persistence.database import SqliteDatabase
 from .durable import _now, _parse_stamp, canonical_json
+from .schedule import shift, wake
 
 KIND_ASSIGNMENT = "assignment"
 KIND_CLARIFICATION = "clarification"
@@ -94,13 +95,17 @@ class MissionRequestStore:
         events: EventBus | None = None,
         clock: Callable[[], str] = _now,
         id_factory: Callable[[], str] = lambda: uuid.uuid4().hex,
+        lease_seconds: int = 60,
     ) -> None:
         if ttl_seconds <= 0:
             raise ValidationError("request ttl_seconds must be positive")
         if max_handoffs < 0:
             raise ValidationError("max_handoffs must be zero or more")
+        if lease_seconds <= 0:
+            raise ValidationError("lease_seconds must be positive")
         self._db = db
         self._ttl = ttl_seconds
+        self._lease = lease_seconds
         self._max_handoffs = max_handoffs
         self._events = events
         self._clock = clock
@@ -109,6 +114,10 @@ class MissionRequestStore:
     @property
     def ttl_seconds(self) -> int:
         return self._ttl
+
+    @property
+    def lease_seconds(self) -> int:
+        return self._lease
 
     # ------------------------------------------------------------ low level
     def _expiry(self) -> str:
@@ -234,6 +243,9 @@ class MissionRequestStore:
             self._append_event(
                 conn, row["request_id"], row["state"], to_state, actor, detail or {}, now
             )
+            # Same transaction as the state change: a worker report or answer always wakes
+            # its mission, and a crash cannot separate the change from the wake.
+            wake(conn, row["mission_id"], now)
         updated = self.get(row["request_id"])
         self._emit(updated, actor)
         return updated
@@ -250,6 +262,7 @@ class MissionRequestStore:
         request_hash: str,
         actor: str,
         state: str = OPEN,
+        lease: bool = False,
     ) -> dict[str, Any]:
         request_id = f"req_{self._new_id()}"
         now = self._clock()
@@ -283,6 +296,13 @@ class MissionRequestStore:
                     details={"correlation_id": cid},
                 ) from exc
             self._append_event(conn, request_id, None, state, actor, {"kind": kind}, now)
+            if lease:
+                conn.execute(
+                    "UPDATE mission_requests SET lease_expires_at = ?, last_heartbeat_at = ? "
+                    "WHERE request_id = ?",
+                    (shift(now, self._lease), now, request_id),
+                )
+            wake(conn, mission_id, now)
         row = self.get(request_id)
         self._emit(row, actor)
         return row
@@ -367,10 +387,100 @@ class MissionRequestStore:
             payload={},
             request_hash=_hash({"agent_id": agent_id, "step_id": step_id}),
             actor=actor,
+            lease=True,
         )
 
     def latest_assignment(self, mission_id: str, step_id: str) -> dict[str, Any] | None:
         return self.latest(mission_id, step_id, KIND_ASSIGNMENT)
+
+    def heartbeat(self, mission_id: str, step_id: str, agent_id: str) -> dict[str, Any]:
+        """Renew the lease on the step's open assignment. Only the assigned worker may renew.
+
+        Refused once the lease has lapsed. A worker that missed its window has lost the
+        step and must not keep acting on it.
+        """
+        assignment = self._assignment_for_worker(mission_id, step_id, agent_id)
+        now = self._clock()
+        until = shift(now, self._lease)
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE mission_requests SET lease_expires_at = ?, last_heartbeat_at = ? "
+                "WHERE request_id = ? AND state = 'open' AND agent_id = ? "
+                "AND (lease_expires_at IS NULL OR lease_expires_at >= ?)",
+                (until, now, assignment["request_id"], agent_id, now),
+            )
+            if cursor.rowcount != 1:
+                raise ConflictError(
+                    "lease has lapsed; the assignment is no longer held",
+                    details={"step_id": step_id},
+                )
+            conn.execute(
+                "INSERT INTO worker_health (agent_id, last_heartbeat_at, heartbeats, "
+                "lease_expiries, updated_at) VALUES (?, ?, 1, 0, ?) "
+                "ON CONFLICT(agent_id) DO UPDATE SET "
+                "last_heartbeat_at = excluded.last_heartbeat_at, "
+                "heartbeats = worker_health.heartbeats + 1, updated_at = excluded.updated_at",
+                (agent_id, now, now),
+            )
+        return {"request_id": assignment["request_id"], "lease_expires_at": until}
+
+    def expire_overdue_leases(self) -> list[dict[str, Any]]:
+        """Expire open assignments whose worker stopped heartbeating. Returns what moved.
+
+        The assignment is closed as ``expired`` through the normal compare-and-swap, so a
+        late result from that worker is refused afterwards (fencing). Whether the step is
+        retried or reconciled is decided by the dispatcher, from the step's idempotency.
+        """
+        now = self._clock()
+        rows = self._db.query_all(
+            "SELECT * FROM mission_requests WHERE kind = 'assignment' AND state = 'open' "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+            (now,),
+        )
+        expired: list[dict[str, Any]] = []
+        for row in rows:
+            item = self._decode(row)
+            try:
+                self._transition(
+                    item,
+                    EXPIRED,
+                    from_states=(OPEN,),
+                    actor="scheduler",
+                    detail={"reason": "lease_expired", "agent_id": item["agent_id"]},
+                )
+            except ConflictError:  # another writer moved it first
+                continue
+            with self._db.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO worker_health (agent_id, last_heartbeat_at, heartbeats, "
+                    "lease_expiries, last_expired_at, updated_at) VALUES (?, NULL, 0, 1, ?, ?) "
+                    "ON CONFLICT(agent_id) DO UPDATE SET "
+                    "lease_expiries = worker_health.lease_expiries + 1, "
+                    "last_expired_at = excluded.last_expired_at, updated_at = excluded.updated_at",
+                    (item["agent_id"], now, now),
+                )
+            expired.append(
+                {
+                    "mission_id": item["mission_id"],
+                    "step_id": item["step_id"],
+                    "request_id": item["request_id"],
+                    "agent_id": item["agent_id"],
+                }
+            )
+        return expired
+
+    def count_expired(self, mission_id: str, step_id: str) -> int:
+        """How many assignments of this step expired (lease or deadline). Bounds re-dispatch."""
+        row = self._db.query_one(
+            "SELECT COUNT(*) AS n FROM mission_requests WHERE mission_id = ? AND step_id = ? "
+            "AND kind = 'assignment' AND state = 'expired'",
+            (mission_id, step_id),
+        )
+        return int(row["n"]) if row is not None else 0
+
+    def worker_health(self, agent_id: str) -> dict[str, Any] | None:
+        row = self._db.query_one("SELECT * FROM worker_health WHERE agent_id = ?", (agent_id,))
+        return dict(row) if row is not None else None
 
     def close_assignment(
         self, assignment: dict[str, Any], to_state: str, *, actor: str, detail: dict[str, Any]

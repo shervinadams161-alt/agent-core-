@@ -64,6 +64,7 @@ class ApiServer:
         )
         self._httpd.daemon_threads = True
         self._thread: threading.Thread | None = None
+        self._serving = False
 
     @property
     def address(self) -> tuple[str, int]:
@@ -75,7 +76,11 @@ class ApiServer:
         return self.address[1]
 
     def serve_forever(self) -> None:
-        self._httpd.serve_forever()
+        self._serving = True
+        try:
+            self._httpd.serve_forever()
+        finally:
+            self._serving = False
 
     def start_background(self) -> None:
         self._thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -86,9 +91,14 @@ class ApiServer:
         self._httpd.server_close()
 
     def shutdown(self) -> None:
-        """Stop a running server (must only be called after serve_forever started)."""
-        if self._thread is not None:
+        """Stop the serve loop, whether it runs in a background thread or the foreground.
+
+        ``BaseServer.shutdown`` blocks until the loop exits, so it is called only while a loop
+        is actually running. Calling it otherwise would wait forever.
+        """
+        if self._serving or self._thread is not None:
             self._httpd.shutdown()
+        if self._thread is not None:
             self._thread.join(timeout=5)
         self._httpd.server_close()
 

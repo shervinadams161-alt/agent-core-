@@ -824,6 +824,45 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=16,
+        name="mission_scheduler_and_leases",
+        # Autonomous scheduling: one schedule row per active mission (due time, claim
+        # lease, backoff counters), worker leases on assignments, and worker health.
+        sql=(
+            """
+            CREATE TABLE mission_schedule (
+                mission_id TEXT PRIMARY KEY,
+                priority INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN 0 AND 100),
+                due_at TEXT NOT NULL,
+                deadline_at TEXT,
+                wake_seq INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                poll_count INTEGER NOT NULL DEFAULT 0 CHECK (poll_count >= 0),
+                claim_owner TEXT,
+                claim_token TEXT,
+                claim_expires_at TEXT,
+                last_advanced_at TEXT,
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX mission_schedule_due ON mission_schedule (due_at)",
+            "ALTER TABLE mission_requests ADD COLUMN lease_expires_at TEXT",
+            "ALTER TABLE mission_requests ADD COLUMN last_heartbeat_at TEXT",
+            "CREATE INDEX mission_requests_lease ON mission_requests (state, lease_expires_at)",
+            """
+            CREATE TABLE worker_health (
+                agent_id TEXT PRIMARY KEY,
+                last_heartbeat_at TEXT,
+                heartbeats INTEGER NOT NULL DEFAULT 0 CHECK (heartbeats >= 0),
+                lease_expiries INTEGER NOT NULL DEFAULT 0 CHECK (lease_expiries >= 0),
+                last_expired_at TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
 )
 
 
