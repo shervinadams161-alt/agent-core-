@@ -68,6 +68,12 @@ class Settings:
     mission_request_ttl_seconds: int = 3600
     # ---- Mission 4: autonomous scheduler, worker leases, retention ----
     mission_scheduler_enabled: bool = True
+    # Distributed dispatch: deliver mission assignments to bound worker nodes through the
+    # durable transport. Off by default; local execution is unchanged when disabled.
+    distributed_dispatch_enabled: bool = False
+    distributed_lease_seconds: float = 30.0
+    distributed_max_attempts: int = 3
+    distributed_node_timeout_seconds: float = 30.0
     mission_scheduler_concurrency: int = 4
     mission_scheduler_poll_interval_seconds: float = 1.0
     #: How long a scheduler holds a mission claim before another instance may take it over.
@@ -155,6 +161,14 @@ class Settings:
             "AGENT_CORE_MISSION_CLAIM_LEASE_SECONDS", self.mission_claim_lease_seconds, 1, 3600
         )
         _bounded("AGENT_CORE_MISSION_MAX_ATTEMPTS", self.mission_max_attempts, 1, 100)
+        _bounded("AGENT_CORE_DISTRIBUTED_LEASE_SECONDS", self.distributed_lease_seconds, 1, 3600)
+        _bounded("AGENT_CORE_DISTRIBUTED_MAX_ATTEMPTS", self.distributed_max_attempts, 1, 100)
+        _bounded(
+            "AGENT_CORE_DISTRIBUTED_NODE_TIMEOUT_SECONDS",
+            self.distributed_node_timeout_seconds,
+            1,
+            86400,
+        )
         _bounded(
             "AGENT_CORE_MISSION_BACKOFF_BASE_SECONDS", self.mission_backoff_base_seconds, 0, 3600
         )
@@ -297,6 +311,16 @@ class Settings:
                 source.get("AGENT_CORE_MISSION_SCHEDULER_ENABLED"),
                 default=True,
                 name="AGENT_CORE_MISSION_SCHEDULER_ENABLED",
+            ),
+            distributed_dispatch_enabled=_parse_bool(
+                source.get("AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED"),
+                default=False,
+                name="AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED",
+            ),
+            distributed_lease_seconds=_float("AGENT_CORE_DISTRIBUTED_LEASE_SECONDS", "30"),
+            distributed_max_attempts=_int("AGENT_CORE_DISTRIBUTED_MAX_ATTEMPTS", "3"),
+            distributed_node_timeout_seconds=_float(
+                "AGENT_CORE_DISTRIBUTED_NODE_TIMEOUT_SECONDS", "30"
             ),
             mission_scheduler_concurrency=_int("AGENT_CORE_MISSION_SCHEDULER_CONCURRENCY", "4"),
             mission_scheduler_poll_interval_seconds=_float(

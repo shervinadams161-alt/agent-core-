@@ -231,6 +231,14 @@ claims every active mission that is due, and a mission with no schedule row is s
   may run it: each due mission is claimed by compare-and-swap on a claim token, and a claim whose
   owner died expires and is taken over. This is not a distributed deployment. A deployment across
   hosts needs a shared database that this release does not provide.
+- **A lapsed worker cannot commit a result.** Once an assignment's lease has passed, the worker's
+  result is refused with `conflict` (`reason: lease_lapsed`), even before the lease sweep has moved
+  the assignment to `expired`. Previously the result was accepted until the sweep ran. A worker
+  that missed its window must not act on the step, and the mission does not record its output.
+- **Distributed delivery to nodes is optional.** With `AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED`,
+  assignments are also delivered through the transport. The assignment is still the source of
+  truth. See [DISTRIBUTED_TRANSPORT.md](DISTRIBUTED_TRANSPORT.md) for the guarantees and the
+  limits of the local adapter.
 - **Exactly-once external side effects are not promised.** A lapsed idempotent assignment is
   re-dispatched with the same idempotency key. That is safe only when the worker enforces the key
   on its side. Nothing in this service can make a worker that ignores the key idempotent.

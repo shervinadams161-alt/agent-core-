@@ -4,6 +4,7 @@
 2. **Live Provider Verification**: `AnthropicProvider` and `GeminiProvider` live API calls were **NOT EXECUTED** (`SKIPPED` in offline CI) because outbound network and real API credentials are unavailable in this environment.
 3. **Process/Container Sandboxing**: Tool and extension execution runs in-process with `ToolIdempotencyStore` and `ToolHealthMonitor`, not inside OS-level containers/seccomp/cgroups.
 4. **Distributed Multi-Node Workers**: `WorkflowEngine` and `TaskWorker` use bounded local concurrency (`ThreadPoolExecutor` + SQLite), not a multi-node distributed broker.
+   - Mission steps can be delivered to bound worker nodes on one host through the durable transport (`docs/DISTRIBUTED_TRANSPORT.md`). Not built: HTTP node endpoints, a remote artifact store, a production broker or shared database, and multi-host tests.
 5. **Encryption at Rest**: SQLite persistence relies on OS filesystem protections rather than application-level database encryption.
 6. **Multi-agent: not implemented** (see [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md)):
    - model-assisted quality judgement in review (review kinds are labels; reviewer agents judge, and the engine does not use a model);

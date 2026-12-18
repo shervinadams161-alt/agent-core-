@@ -246,6 +246,38 @@ class SqlTransport:
             if cur.rowcount == 0:
                 raise NotFoundError("node not found")
 
+    def bind_agent(self, node_id: str, agent_id: str) -> None:
+        """Allow ``node_id`` to execute work for ``agent_id``. Idempotent."""
+        if not agent_id.strip():
+            raise ValidationError("agent_id must be non-empty")
+        now = _stamp(self._now())
+        with self._db.transaction() as conn:
+            if (
+                conn.execute("SELECT 1 FROM worker_nodes WHERE node_id = ?", (node_id,)).fetchone()
+                is None
+            ):
+                raise NotFoundError("node not found")
+            conn.execute(
+                "INSERT OR IGNORE INTO worker_node_agents (node_id, agent_id, bound_at) "
+                "VALUES (?, ?, ?)",
+                (node_id, agent_id, now),
+            )
+
+    def unbind_agent(self, node_id: str, agent_id: str) -> None:
+        """Withdraw a binding. A node that loses it can no longer lease or complete that work."""
+        with self._db.transaction() as conn:
+            conn.execute(
+                "DELETE FROM worker_node_agents WHERE node_id = ? AND agent_id = ?",
+                (node_id, agent_id),
+            )
+
+    def is_bound(self, node_id: str, agent_id: str) -> bool:
+        row = self._db.query_one(
+            "SELECT 1 FROM worker_node_agents WHERE node_id = ? AND agent_id = ?",
+            (node_id, agent_id),
+        )
+        return row is not None
+
     def mark_unavailable_nodes(self, *, older_than_seconds: float) -> list[str]:
         """Mark nodes with stale heartbeats unavailable and expire their leases.
 
@@ -321,11 +353,14 @@ class SqlTransport:
         token: str,
         limit: int = 1,
         global_limit: int | None = None,
+        require_binding: bool = False,
     ) -> list[Lease]:
         """Lease up to ``limit`` ready messages to an authenticated, active node.
 
         Capacity is checked in the same transaction as the claim, so independent processes
-        cannot oversubscribe the node or the global limit.
+        cannot oversubscribe the node or the global limit. With ``require_binding`` the node
+        may claim only messages whose ``body.agent_id`` is bound to it (see :meth:`bind_agent`),
+        so a node never receives work, or artifact references, meant for another agent.
         """
         if limit < 1:
             raise ValidationError("limit must be at least 1")
@@ -357,14 +392,22 @@ class SqlTransport:
                 allowed = min(allowed, global_limit - in_flight_all)
             if allowed <= 0:
                 return []
+            binding_sql = ""
+            binding_params: tuple[Any, ...] = ()
+            if require_binding:
+                binding_sql = (
+                    " AND json_extract(body_json, '$.agent_id') IN "
+                    "(SELECT agent_id FROM worker_node_agents WHERE node_id = ?)"
+                )
+                binding_params = (node_id,)
             candidates = conn.execute(
-                """
+                f"""
                 SELECT message_id FROM transport_messages
-                WHERE queue = ? AND state = 'ready' AND visible_at <= ?
+                WHERE queue = ? AND state = 'ready' AND visible_at <= ?{binding_sql}
                 ORDER BY priority DESC, created_at, message_id
                 LIMIT ?
                 """,
-                (queue, now_s, allowed),
+                (queue, now_s, *binding_params, allowed),
             ).fetchall()
             leases: list[Lease] = []
             for candidate in candidates:

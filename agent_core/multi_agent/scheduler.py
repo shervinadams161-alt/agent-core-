@@ -94,8 +94,11 @@ class MissionScheduler:
         clock: Callable[[], str] | None = None,
         owner: str | None = None,
         logger: Any | None = None,
+        distributed: Any | None = None,
     ) -> None:
         self._db = db
+        # Node-loss maintenance (stale nodes, reclaimed deliveries). None in local mode.
+        self._distributed = distributed
         self._missions = missions
         self._requests = requests
         self._store = store
@@ -458,6 +461,8 @@ class MissionScheduler:
         return max(0, inserted)
 
     def _expire_leases(self, now: str) -> int:
+        if self._distributed is not None:
+            self._distributed.maintain()
         expired = self._requests.expire_overdue_leases()
         for item in expired:
             if self._registry is not None:

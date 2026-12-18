@@ -363,6 +363,15 @@ class MissionRequestStore:
                 "only the agent assigned to this step may report on it",
                 details={"step_id": step_id, "reason": "not_assigned_agent"},
             )
+        # The lease is the fence. An 'open' assignment whose lease has lapsed (not yet swept
+        # to 'expired') is no longer held, so this worker may not report on it. Same string
+        # comparison as ``heartbeat``; both timestamps use the store's format.
+        lease_until = assignment.get("lease_expires_at")
+        if lease_until is not None and lease_until < self._clock():
+            raise ConflictError(
+                "lease has lapsed; the assignment is no longer held",
+                details={"step_id": step_id, "reason": "lease_lapsed"},
+            )
         return assignment
 
     # ------------------------------------------------------------ assignments

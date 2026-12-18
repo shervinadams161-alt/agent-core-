@@ -604,6 +604,24 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   approvals created before risk levels existed backfill to the conservative
   level).
 
+## Distributed mission dispatch (optional)
+
+`agent_core/distributed/` adds delivery of mission steps to worker nodes. It is off by default.
+
+- **Source of truth.** The mission assignment (`mission_requests`) decides who holds a step and
+  what it reported. A transport delivery is a view on that assignment, keyed by the assignment's
+  `request_id`.
+- **Atomic dispatch.** `DistributedMissionDispatch.open_assignment` opens the assignment and
+  enqueues its delivery in one transaction. `MissionDispatch` calls it where it used to open the
+  assignment directly.
+- **Node path.** Lease (bound agents only, capacity checked) → work → single fenced commit. The
+  commit writes the mission result inside the same transaction as the transport's `done`
+  transition.
+- **Advancement.** The scheduler is still the only advancement path. Its tick runs node-loss
+  maintenance, and nothing else advances missions.
+
+See [DISTRIBUTED_TRANSPORT.md](DISTRIBUTED_TRANSPORT.md) for guarantees, security, and limits.
+
 ## Extensibility points
 
 - **Model providers**: implement the `ModelProvider` protocol

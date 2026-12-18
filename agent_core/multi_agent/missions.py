@@ -103,6 +103,7 @@ class MissionDispatch:
         actor: str = "supervisor",
         max_redispatch: int = 0,
         share: Callable[[Sequence[str], str], list[dict[str, Any]]] | None = None,
+        distributed: Any | None = None,
     ) -> None:
         self._mission_id = mission_id
         self._requests = requests
@@ -112,6 +113,21 @@ class MissionDispatch:
         self._max_redispatch = max_redispatch
         # Grants read access to artifacts for a worker before it is dispatched.
         self._share = share
+        # When set, opening an assignment also enqueues its delivery to a node, atomically.
+        self._distributed = distributed
+
+    def _open(self, step_id: str, agent_id: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+        if self._distributed is None:
+            return self._requests.open_assignment(
+                self._mission_id, step_id, agent_id, actor=self._actor, payload=payload
+            )
+        return self._distributed.open_assignment(
+            mission_id=self._mission_id,
+            step=self._steps[step_id],
+            agent_id=agent_id,
+            actor=self._actor,
+            payload=payload,
+        )
 
     def _grant_inputs(self, payload: Any, agent_id: str) -> dict[str, Any]:
         """Grant ``agent_id`` read access to the payload's artifacts and return their references.
@@ -152,7 +168,7 @@ class MissionDispatch:
         assignment = req.latest_assignment(mid, step_id)
         if assignment is None:
             grant = self._grant_inputs(payload, agent_id)
-            req.open_assignment(mid, step_id, agent_id, actor=self._actor, payload=grant)
+            self._open(step_id, agent_id, grant)
             raise AwaitingWorker(agent_id, "assigned")
         state = assignment["state"]
         if state == COMPLETED:
@@ -190,7 +206,7 @@ class MissionDispatch:
                     "no other worker is available to re-dispatch", code="assignment_expired"
                 )
             grant = self._grant_inputs(payload, recipient)
-            req.open_assignment(mid, step_id, recipient, actor=self._actor, payload=grant)
+            self._open(step_id, recipient, grant)
             raise AwaitingWorker(recipient, "redispatched")
         if state == CANCELLED:
             raise TerminalDelegationError("assignment cancelled", code="assignment_cancelled")
@@ -255,7 +271,7 @@ class MissionDispatch:
             raise
         req.assign_handoff(handoff["request_id"], recipient, actor=self._actor)
         req.close_assignment(assignment, HANDED_OFF, actor=self._actor, detail={"to": recipient})
-        req.open_assignment(mid, step.step_id, recipient, actor=self._actor, payload=inherited)
+        self._open(step.step_id, recipient, inherited)
         raise AwaitingWorker(recipient, "handed_off")
 
     def _choose_recipient(self, capability: str, held: set[str]) -> str | None:
@@ -288,6 +304,7 @@ class MissionService:
         max_redispatch: int = 2,
         artifacts: Any | None = None,
         artifact_ttl_seconds: float = 3600.0,
+        distributed: Any | None = None,
     ) -> None:
         if max_active_missions < 1:
             raise ValidationError("max_active_missions must be positive")
@@ -315,6 +332,12 @@ class MissionService:
         self._tasks = tasks
         self._missions = mission_store
         self._new_id = id_factory
+        self._distributed = distributed
+
+    @property
+    def distributed(self) -> Any | None:
+        """The node dispatcher, when distributed dispatch is enabled (else None)."""
+        return self._distributed
 
     @property
     def requests(self) -> MissionRequestStore:
@@ -507,6 +530,7 @@ class MissionService:
             steps=steps,
             max_redispatch=self._max_redispatch,
             share=self._share_for(mission_id),
+            distributed=self._distributed,
         )
         # The mission row exists from ``create``; every run continues it durably. The background
         # scheduler may advance the same mission at the same moment. Its write wins the CAS and

@@ -971,6 +971,23 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=20,
+        name="distributed_node_bindings",
+        # Which agents a node may execute for. A node can lease only transport messages whose
+        # agent is bound to it, enforced inside the same claim transaction.
+        sql=(
+            """
+            CREATE TABLE worker_node_agents (
+                node_id TEXT NOT NULL REFERENCES worker_nodes(node_id),
+                agent_id TEXT NOT NULL,
+                bound_at TEXT NOT NULL,
+                PRIMARY KEY (node_id, agent_id)
+            )
+            """,
+            "CREATE INDEX worker_node_agents_agent ON worker_node_agents(agent_id)",
+        ),
+    ),
 )
 
 

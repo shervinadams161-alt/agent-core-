@@ -199,8 +199,11 @@ as model intelligence or calibrated confidence.
 - **dev-environment integration** — the repository was audited read-only; no
   client or adapter is implemented and this repository makes no dev-environment
   calls.
-- **Production deployment automation / multi-process worker pools** — one
-  in-process worker; no leases, heartbeats or distributed queue.
+- **Production deployment automation / multi-host worker pools** — the in-process
+  worker is still the default. A local SQLite transport can deliver mission steps to worker
+  nodes on one host (`AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED`). There is no HTTP node surface,
+  no remote artifact store, and no production broker or shared database. See
+  [DISTRIBUTED_TRANSPORT.md](DISTRIBUTED_TRANSPORT.md).
 
 ## Mission-backed plan limitations (Mission 1)
 

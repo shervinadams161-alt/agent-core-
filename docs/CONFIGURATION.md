@@ -81,6 +81,10 @@ an error and it stays queued for the next cycle. See [`TASKS.md`](TASKS.md).
 | `AGENT_CORE_MISSION_MAX_ATTEMPTS` | `5` | Consecutive failed advances before a mission is quarantined. A new event re-arms it. Range `1..100` |
 | `AGENT_CORE_MISSION_BACKOFF_BASE_SECONDS` | `1` | Base of the exponential backoff between failed advances. Range `0..3600` |
 | `AGENT_CORE_MISSION_BACKOFF_MAX_SECONDS` | `300` | Cap of the failure backoff. Range `0..86400` |
+| `AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED` | `false` | Deliver mission assignments to bound worker nodes through the durable transport. Off keeps local execution. Nodes need migration 20 and an operator binding per agent |
+| `AGENT_CORE_DISTRIBUTED_LEASE_SECONDS` | `30` | Lease a node holds on a delivered step. Renew with heartbeats. Range `1..3600` |
+| `AGENT_CORE_DISTRIBUTED_MAX_ATTEMPTS` | `3` | Delivery attempts for an idempotent step before dead-letter. Non-idempotent steps always get one attempt. Range `1..100` |
+| `AGENT_CORE_DISTRIBUTED_NODE_TIMEOUT_SECONDS` | `30` | A node with no heartbeat for this long is unavailable, and its leases are reclaimed. Range `1..86400` |
 | `AGENT_CORE_MISSION_PARKED_POLL_MAX_SECONDS` | `30` | Longest gap between safety polls of a mission waiting on a worker or an approval. Range `1..86400` |
 | `AGENT_CORE_MISSION_WORKER_LEASE_SECONDS` | `60` | Worker lease: an assignment with no heartbeat for this long is expired. Workers renew with `POST .../heartbeat`. Range `1..86400` |
 | `AGENT_CORE_MISSION_MAX_REDISPATCH` | `2` | Extra dispatches of an idempotent step after its assignment expires, each to another worker when one exists. Range `0..10` |

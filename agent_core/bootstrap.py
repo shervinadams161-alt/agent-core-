@@ -562,6 +562,22 @@ def build_container(
         clock=lambda: format_iso(clock.now()),
         lease_seconds=settings.mission_worker_lease_seconds,
     )
+    distributed = None
+    if settings.distributed_dispatch_enabled:
+        from .distributed.mission_dispatch import DistributedMissionDispatch
+        from .distributed.transport import SqlTransport
+
+        distributed = DistributedMissionDispatch(
+            db=db,
+            transport=SqlTransport(
+                db,
+                clock=clock,
+                lease_seconds=settings.distributed_lease_seconds,
+                max_attempts=settings.distributed_max_attempts,
+            ),
+            requests=mission_requests,
+            node_timeout_seconds=settings.distributed_node_timeout_seconds,
+        )
     missions = MissionService(
         db=db,
         supervisor=supervisor,
@@ -572,6 +588,7 @@ def build_container(
         tasks=tasks,
         mission_store=mission_store,
         clock=lambda: format_iso(clock.now()),
+        distributed=distributed,
         max_active_missions=settings.mission_max_active,
         max_redispatch=settings.mission_max_redispatch,
     )
@@ -580,6 +597,7 @@ def build_container(
         missions=missions,
         requests=mission_requests,
         store=mission_store,
+        distributed=distributed,
         registry=supervisor.registry,
         budget_ledger=budget_ledger,
         artifact_store=artifact_store,
