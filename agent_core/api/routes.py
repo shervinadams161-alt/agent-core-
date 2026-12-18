@@ -584,6 +584,10 @@ def build_router(container: Container) -> Router:
     def register_agent(request: Request) -> Response:
         from ..agents.service import RegisterAgentRequest
 
+        # Creating an agent grants it tools and capabilities: an operator decision. A scoped
+        # agent token must not mint agents, even with agents:write. The static operator
+        # bearer keeps this route, as documented in docs/API.md.
+        _refuse_agent_token(request)
         body = request.json()
         name = _body_str(body, "name")
         if not name:
@@ -629,8 +633,10 @@ def build_router(container: Container) -> Router:
         return Response(status=200, body=ctx.agents.configuration(agent_id))
 
     def transition_agent(request: Request) -> Response:
+        # Lifecycle status is operator-controlled. An agent token must not reactivate itself
+        # after an operator suspended it, nor change its own or a peer's status.
+        _refuse_agent_token(request)
         agent_id = request.params["agent_id"]
-        _owned_agent(request, agent_id)
         body = request.json()
         target_raw = _body_str(body, "status")
         if target_raw is None:
@@ -1552,6 +1558,17 @@ def build_router(container: Container) -> Router:
         if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
             raise ValidationError("ttl_seconds must be a positive integer")
         tok = container.token_authority.issue(agent_id, scopes=tuple(scopes), ttl_seconds=ttl)
+        # Issuing a credential is a privileged change. The audit payload carries the agent,
+        # the scopes, and the TTL, never the token itself.
+        container.events.emit(
+            Event(
+                event_type=EventType.AGENT_TOKEN_ISSUED,
+                aggregate_type="agent",
+                aggregate_id=agent_id,
+                payload={"scopes": list(scopes), "ttl_seconds": ttl},
+                trace_id=_trace_id(request),
+            )
+        )
         return json_response(
             {"agent_id": agent_id, "token": tok, "scopes": list(scopes), "ttl_seconds": ttl},
             status=201,
@@ -2994,6 +3011,15 @@ def _has_operator_key(container: Container, request: Request) -> bool:
         return False
     supplied = request.header("x-operator-key") or ""
     return hmac.compare_digest(supplied.encode(), configured.encode())
+
+
+def _refuse_agent_token(request: Request) -> None:
+    """Refuse a scoped agent token. The static operator bearer is not affected."""
+    if request.agent_identity is not None:
+        raise PermissionDeniedError(
+            "this operation is for the operator, not for an agent token",
+            details={"reason": "agent_token_not_allowed"},
+        )
 
 
 def require_operator(container: Container, request: Request) -> None:

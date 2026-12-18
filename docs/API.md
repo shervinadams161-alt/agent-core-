@@ -1467,3 +1467,13 @@ Returns the artifact reference (id, digest, size, media type, producer, mission)
 ### `GET /v1/artifacts/{artifact_id}/content` — producer, unexpired grantee, or operator (`artifact:read`)
 
 Returns the reference and `content_base64`. The digest is verified before anything is returned.
+
+### Agent token restrictions (Mission 5)
+
+- `POST /v1/agents` and `POST /v1/agents/{id}/status` refuse scoped agent tokens with 403
+  `permission_denied` (`details.reason = agent_token_not_allowed`). The static operator bearer is still accepted.
+- Any scoped agent token whose agent is `suspended` or `archived` is refused with 403
+  `permission_denied` (`details.reason = agent_inactive`), whatever scopes the token carries.
+- `POST /v1/tokens` records an `agent.token_issued` audit event (agent, scopes, TTL). The token is never recorded.
+- `POST /v1/missions/{id}/steps/{step}/result`: a worker that did not take the assignment is refused with 403
+  `not_assigned_agent`, even when it presents a known `correlation_id`. Replays are served only to the owner.

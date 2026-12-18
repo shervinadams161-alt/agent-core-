@@ -587,3 +587,11 @@ executing one plan create one mission. These are process-tested, not simulated.
   but the audit trail must be reviewed.
 - **Not built:** agent-to-agent push, streaming transcripts, cross-host conversations, and
   multi-process load tests of the rate limit.
+
+## Security hardening limitations (Mission 5)
+
+- Token revocation is in-memory only and has no HTTP route. A revoked token is valid again after a restart
+  until it expires. Suspending the agent is the effective revocation until a persisted denylist exists.
+- Tool execution is in-process. It is not OS-level sandboxed.
+- Shared memory records with scope `shared` are readable by every agent. Only the operator can create them.
+- The static operator bearer may still register agents and change agent status. Only scoped agent tokens are refused.

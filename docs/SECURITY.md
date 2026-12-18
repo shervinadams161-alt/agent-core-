@@ -539,3 +539,28 @@ The following authorization and token-handling hardening controls are enforced a
   default). Turn budgets and deadlines bound each conversation.
 - **Not yet covered.** An agent token whose agent id is literally `supervisor` would be treated as
   the supervisor. Agent registration does not yet reserve that name. See the limitations.
+
+## Security hardening: multi-agent review (Mission 5)
+
+Verified defects, each with a regression test in `tests/unit/test_security_hardening.py`. The tests
+fail on the pre-fix code and pass after the fix. Evidence: `/tmp/m5/prefix.log` (pre-fix failures)
+and `/tmp/m5/r5.log` (post-fix pass).
+
+| Severity | Defect | Fix |
+| --- | --- | --- |
+| High | A token stayed valid after its agent was suspended or archived. Verification checked signature, expiry, and revocation only. | `_require_bearer` loads the agent and refuses suspended or archived agents with 403 `agent_inactive`. Unknown agents get 401. |
+| High | A worker with `mission:work` could replay a known `correlation_id` from another worker's result and learn the owner, step, and state (`replayed=true`). | `record_worker_result` serves a replay only to the row's owner. A foreign caller hits the ownership check and gets 403 `not_assigned_agent`. |
+| Medium | An agent token with `agents:write` could register new agents, and could change any agent's lifecycle status, including reactivating itself. | Agent tokens are refused on `POST /v1/agents` and `POST /v1/agents/{id}/status` (403 `agent_token_not_allowed`). The static operator bearer is unchanged, as documented. |
+| Low | Issuing an agent token was a privileged change with no audit event. | `POST /v1/tokens` emits `agent.token_issued` with the agent, scopes, and TTL. The token is never in the payload. |
+
+Confirmed-safe behaviour (checked, no change needed): the API rate limiter keys on the TCP peer address and
+runs before authentication; agent config and diagnostics expose secrets as presence flags only; node
+tokens are stored as SHA-256 hashes and compared in constant time; approval decisions are atomic
+compare-and-set; tool execution is in-process and gated by `check_tool_permission`.
+
+Not a sandbox: tool execution runs in-process. Nothing in `agent_core` isolates a tool at the OS level
+(no seccomp, namespace, or container). Do not describe tool execution as sandboxed.
+
+Known gap (not fixed in this change): token revocation is in-memory only (`TokenAuthority._revoked_jtis`).
+It has no HTTP route and is lost on restart, so a revoked token becomes valid again after a restart until
+it expires. Mitigation: keep token TTLs short and suspend the agent, which the new status check enforces.

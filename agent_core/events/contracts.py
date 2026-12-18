@@ -16,6 +16,7 @@ class EventType:
     AGENT_STATUS_CHANGED = "agent.status_changed"
     AGENT_PERMISSIONS_CHANGED = "agent.permissions_changed"
     AGENT_MODEL_CONFIG_CHANGED = "agent.model_config_changed"
+    AGENT_TOKEN_ISSUED = "agent.token_issued"
     SESSION_CREATED = "session.created"
     SESSION_STATUS_CHANGED = "session.status_changed"
     TASK_CREATED = "task.created"
@@ -164,6 +165,7 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.AGENT_REGISTERED,
         EventType.AGENT_PERMISSIONS_CHANGED,
         EventType.AGENT_MODEL_CONFIG_CHANGED,
+        EventType.AGENT_TOKEN_ISSUED,
         EventType.TOOL_ENABLED,
         EventType.TOOL_DISABLED,
         EventType.EXTENSION_ACTIVATED,

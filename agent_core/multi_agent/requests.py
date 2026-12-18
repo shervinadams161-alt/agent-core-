@@ -535,10 +535,21 @@ class MissionRequestStore:
             raise ValidationError("error exceeds the size limit")
         body = {"outcome": outcome, "output": output, "error": error}
         request_hash = _hash(body)
+        # The replay is served only to the agent that owns the stored row. Looking up the row
+        # first would let any worker with mission:work learn the owner, step, and state of a
+        # request it does not hold, by presenting a known correlation id. A foreign caller
+        # falls through to the ownership check below and is refused the same way as any
+        # other non-assignee.
         existing = self._by_correlation(mission_id, correlation_id)
-        if existing is not None:
+        if existing is not None and existing["agent_id"] == agent_id:
             return self._replay_or_conflict(existing, KIND_ASSIGNMENT, request_hash)
         assignment = self._assignment_for_worker(mission_id, step_id, agent_id)
+        if existing is not None:
+            # The caller holds the assignment but the correlation id belongs to another row.
+            raise ConflictError(
+                "correlation id was already used for a different request",
+                details={"correlation_id": correlation_id},
+            )
         pending = self._pending_block(mission_id, step_id)
         if pending is not None:
             raise ConflictError(

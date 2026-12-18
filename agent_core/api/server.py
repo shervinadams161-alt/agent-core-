@@ -248,6 +248,23 @@ class ApiServer:
                 identity = self.container.token_authority.verify(supplied)
             except PermissionDeniedError as exc:
                 raise AuthenticationError(exc.message, details={"reason": "invalid_token"}) from exc
+            # A valid, unexpired, unrevoked token is not enough: the agent it names must still
+            # be active. Suspended or archived agents keep no API access until an operator
+            # restores them, whatever scopes their token carries.
+            from ..errors import NotFoundError
+            from ..models import AgentStatus
+
+            try:
+                agent = self.container.agents.get(identity.agent_id)
+            except NotFoundError:
+                raise AuthenticationError(
+                    "token names an unknown agent", details={"reason": "invalid_token"}
+                ) from None
+            if agent.status in (AgentStatus.SUSPENDED, AgentStatus.ARCHIVED):
+                raise PermissionDeniedError(
+                    f"Agent {identity.agent_id!r} is {agent.status.value}",
+                    details={"reason": "agent_inactive", "agent_id": identity.agent_id},
+                )
             if not identity.has_scope(req_scope):
                 raise PermissionDeniedError(
                     f"Agent {identity.agent_id!r} lacks required scope {req_scope!r}",
