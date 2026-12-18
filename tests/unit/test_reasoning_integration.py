@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from agent_core.agents.service import RegisterAgentRequest
 from agent_core.bootstrap import Container
+from agent_core.providers.config import ProviderConfig
+from agent_core.providers.mock import MockProvider, MockScriptEntry
+from agent_core.providers.registry import ProviderRegistry
+from agent_core.providers.router import ModelRouter
 from agent_core.reasoning import (
     DeterministicPlanningStrategy,
     EvaluationCriteria,
@@ -19,6 +25,8 @@ from agent_core.reasoning import (
     TaskSpec,
 )
 from agent_core.reasoning.advanced import (
+    MAX_MODEL_PLANNING_INPUT_CHARS,
+    MODEL_REASONING_PLAN_SCHEMA,
     ConfidenceTracker,
     HierarchicalGoalPlanner,
     ModelBackedPlanningStrategy,
@@ -26,6 +34,7 @@ from agent_core.reasoning.advanced import (
 )
 from agent_core.reasoning.bridge import ThreadPoolPlanOrchestrator
 from agent_core.reasoning.models import PlanProposal
+from agent_core.reasoning.planning import PlanningRequest
 
 
 def test_hierarchical_goal_decomposition_and_budget() -> None:
@@ -182,8 +191,105 @@ def test_model_backed_planning_strategy_with_fallback(container: Container) -> N
     strat = ModelBackedPlanningStrategy(container.router, model="mock-fast")
     gm = GoalManager()
     goal = gm.create("Summarize logs")
-    from agent_core.reasoning.planning import PlanningRequest
-
     proposals = strat.propose(PlanningRequest(goal=goal, context=PlanningContext()))
     assert len(proposals) >= 1
     assert len(proposals[0].tasks) >= 1
+    assert "invalid_response:not_json" in proposals[0].rationale
+    assert "deterministic_fallback" in proposals[0].strategy_id
+
+
+def test_model_backed_planner_returns_verified_candidate_inputs_and_schema() -> None:
+    response = {
+        "alternatives": [
+            {
+                "strategy_id": "short_path",
+                "rationale": "One bounded retrieval step.",
+                "tasks": [
+                    {
+                        "id": "retrieve",
+                        "description": "Find relevant log lines",
+                        "action": "research",
+                    }
+                ],
+            },
+            {
+                "strategy_id": "staged_path",
+                "rationale": "Separate retrieval from synthesis.",
+                "tasks": [
+                    {
+                        "id": "retrieve",
+                        "description": "Find relevant log lines",
+                        "action": "research",
+                    },
+                    {
+                        "id": "summarize",
+                        "description": "Summarize retrieved log lines",
+                        "action": "analyze",
+                        "depends_on": ["retrieve"],
+                    },
+                ],
+            },
+        ]
+    }
+    provider = MockProvider(script=[MockScriptEntry(content=json.dumps(response))])
+    registry = ProviderRegistry()
+    registry.register(
+        provider,
+        ProviderConfig(name=provider.name, kind="mock", default_model="mock-fast"),
+    )
+    router = ModelRouter(
+        registry,
+        default_provider=provider.name,
+        default_model="mock-fast",
+        sleep=lambda _: None,
+    )
+    goal = GoalManager().create("Summarize logs")
+    request = PlanningRequest(
+        goal=goal,
+        context=PlanningContext(available_prerequisites=frozenset({"logs_access"})),
+        revision=1,
+        completed_results={"already_done": "prior output"},
+        additional_evidence=("fresh evidence",),
+        excluded_strategy_ids=frozenset({"already_failed"}),
+    )
+    proposals = ModelBackedPlanningStrategy(router).propose(request)
+    assert [item.strategy_id for item in proposals] == ["short_path", "staged_path"]
+    assert proposals[1].tasks[1].dependencies == ("retrieve",)
+    engine = PlanningEngine()
+    validations = [
+        (
+            proposal,
+            engine.validate(
+                goal,
+                proposal,
+                request.context,
+                completed_results=request.completed_results,
+            ),
+        )
+        for proposal in proposals
+    ]
+    selected, decision = engine.decisions.choose_plan(goal, validations, request.context)
+    assert validations[selected][0].strategy_id == "short_path"
+    assert decision.chosen_option == "short_path"
+    assert len(decision.considered_options) == 2
+    routed_request = provider.calls[0]
+    assert routed_request.requirements.structured_output is True
+    assert routed_request.response_format == {"json_schema": MODEL_REASONING_PLAN_SCHEMA}
+    prompt = routed_request.messages[0].content
+    assert "fresh evidence" in prompt and "prior output" in prompt
+    assert "already_failed" in prompt
+
+
+def test_reasoning_planner_bounds_prompt_and_trims_old_supporting_evidence() -> None:
+    payload = {
+        "objective": "Core goal " + "x" * 10_000,
+        "acceptance_criteria": {"required_terms": ["must remain"]},
+        "new_evidence": [f"evidence-{index}-" + "e" * 1000 for index in range(40)],
+        "recent_failures": [],
+        "completed_results": {},
+        "constraints": {},
+    }
+    prompt = ModelBackedPlanningStrategy._bounded_prompt(payload)
+    assert len(prompt) <= MAX_MODEL_PLANNING_INPUT_CHARS
+    assert "Core goal" in prompt and "must remain" in prompt
+    assert "evidence-39-" in prompt

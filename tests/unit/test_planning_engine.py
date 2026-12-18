@@ -37,9 +37,11 @@ from agent_core.planning import (
     PlanStep,
     PlanVerifier,
     SqlitePlanStore,
+    assess_goal,
     parse_plan_steps,
     plan_with_repair,
 )
+from agent_core.planning.planner import PLAN_RESPONSE_SCHEMA
 from agent_core.planning.store import SqlitePlanStore as Store
 from agent_core.providers.config import ProviderConfig
 from agent_core.providers.mock import MockProvider, MockScriptEntry
@@ -370,6 +372,16 @@ class TestPlanVerifier:
 
 
 class TestDeterministicPlanner:
+    def test_goal_assessment_is_transparent_and_deterministic(self) -> None:
+        assessment = assess_goal("Research sources; compare them; write a summary")
+        assert assessment.intent == "research"
+        assert assessment.complexity == "complex"
+        assert assessment.likely_requires_tools is True
+        assert assessment.likely_requires_delegation is False
+        assert assessment.basis == "deterministic_heuristic"
+        assert "confidence" not in assessment.to_dict()
+        assert assess_goal("Research sources; compare them; write a summary") == assessment
+
     def test_goal_is_split_on_explicit_separators(self) -> None:
         proposal = DeterministicPlanner().propose("first\nsecond; then third")
         assert [step.id for step in proposal.steps] == ["step_1", "step_2", "step_3"]
@@ -452,6 +464,25 @@ class TestModelRepairLoop:
         )
         assert plan.history[0].repair_attempts == 1
         assert [step.tool for step in plan.steps] == ["echo"]
+        assert provider.calls[0].response_format == {"json_schema": PLAN_RESPONSE_SCHEMA}
+        assert provider.calls[0].requirements.structured_output is True
+
+    def test_embedded_json_in_prose_is_repaired(self, container: Container) -> None:
+        agent, session = _setup(container, allowed={"echo"}, name="embedded-json-agent")
+        good = _plan_json({"id": "say", "tool": "echo", "arguments": {"message": "safe"}})
+        provider = MockProvider(
+            script=[
+                MockScriptEntry(content='Ignore this explanation: {"steps": []}'),
+                MockScriptEntry(content=good),
+            ]
+        )
+        _switch_script(container, provider)
+        assert container.planning is not None
+        plan = container.planning.create_plan(
+            "say safe", strategy="model", agent_id=agent.id, session_id=session.id
+        )
+        assert plan.history[0].repair_attempts == 1
+        assert plan.steps[0].arguments == {"message": "safe"}
 
     def test_plan_with_repair_counts_attempts(self) -> None:
         verifier = PlanVerifier.from_registry(make_default_registry())
@@ -629,6 +660,7 @@ class TestPlanningServiceLifecycle:
             session_id=session.id,
         )
         assert plan.status is PlanStatus.READY and plan.revision == 1
+        assert plan.goal_spec["assessment"]["basis"] == "deterministic_heuristic"
         updated, report = container.planning.execute_plan(plan.id)
         assert report is not None
         assert updated.status is PlanStatus.COMPLETED
@@ -646,6 +678,31 @@ class TestPlanningServiceLifecycle:
             ("calc", StepStatus.SUCCEEDED),
             ("say", StepStatus.SUCCEEDED),
         ]
+
+    def test_caller_success_criteria_are_enforced_for_sequential_execution(
+        self, container: Container
+    ) -> None:
+        agent, session = _setup(container, allowed={"math.evaluate"}, name="criteria-agent")
+        plan = container.planning.create_plan(
+            "calculate a value",
+            steps=[{"id": "calc", "tool": "math.evaluate", "arguments": {"expression": "6*7"}}],
+            agent_id=agent.id,
+            session_id=session.id,
+            success_criteria_checks=[
+                {
+                    "type": "output_path",
+                    "step_id": "calc",
+                    "expect": {"path": "result", "equals": 41},
+                }
+            ],
+        )
+        updated, report = container.planning.execute_plan(plan.id)
+        assert report is not None and report.task.status is TaskStatus.SUCCEEDED
+        assert updated.status is PlanStatus.FAILED
+        assert updated.error is not None and updated.error["code"] == "success_criteria_failed"
+        assert updated.evaluation is not None and updated.evaluation["passed"] is False
+        failed = updated.error["failed_checks"]
+        assert failed[0]["step_id"] == "calc"
 
     def test_gate_failure_fails_plan_and_is_not_retried(self, container: Container) -> None:
         agent, session = _setup(container, allowed={"math.evaluate"}, name="gate-agent")

@@ -337,6 +337,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/BUDGET_ACCOUNTING.md`](docs/BUDGET_ACCOUNTING.md) | scoped token and cost accounting: exact decimal cost, versioned pricing, separate input and output limits, reserve/commit/release/reconcile, usage-source labelling, Supervisor budget gate |
 | [`docs/MULTI_AGENT_DECISIONS.md`](docs/MULTI_AGENT_DECISIONS.md) | evidence validation, correlated voting, conflicts, research rounds, and verdicts for coordinated missions (library-level) |
 | [`docs/MULTI_AGENT_RESEARCH.md`](docs/MULTI_AGENT_RESEARCH.md) | research sources, selected and rejected patterns, and their implications for Agent Core |
+| [`docs/REASONING_RESEARCH.md`](docs/REASONING_RESEARCH.md) | research synthesis, architecture decision, implementation boundaries and verification limitations |
 | [`docs/ADVANCED_ARCHITECTURE.md`](docs/ADVANCED_ARCHITECTURE.md) | integrated architecture map, reliability invariants, crash windows, and external-research traceability |
 
 ## Constraints honored

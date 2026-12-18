@@ -1,11 +1,12 @@
 # Known limitations and missing functionality
 
-This is the honest list for the repository at **Phase 2 (model router & AI
-provider integration) plus Phase 3 Increments 1–5 and the deep-integration
-additions (reasoning/goals, workflow engine, multi-agent supervisor, scoped
-agent tokens, hybrid memory, persistent budget ledger)**. Nothing here is
-claimed to work; each item is either a deliberate scope boundary or a gap to
-close in a later phase.
+This is the honest list for the repository after **Phase 2 (model router & AI
+provider integration), Phase 3 Increments 1–5, and deep-integration additions
+(reasoning/goals, workflow engine, multi-agent supervisor, scoped agent
+tokens, hybrid memory, persistent budget ledger, and the reasoning-planner
+upgrade)**. The sections distinguish implemented behavior from deliberate
+scope boundaries and remaining gaps; a deterministic heuristic is not described
+as model intelligence or calibrated confidence.
 
 ## Implemented in Phase 2 (for contrast with the list below)
 
@@ -145,6 +146,39 @@ close in a later phase.
   plan → execute → evaluate → replan loop (`max_plan_revisions`,
   `max_evaluation_rounds`) driven by explicit strategies; there is no
   self-directed multi-turn model tool loop.
+
+## Reasoning and planning limitations (PR #7)
+
+  delegates declared steps to healthy capable agents through their own session
+  and canonical task, with a depth limit, result verification and failover;
+  `AgentMessageBus` is route-authorized and audited. Agents do not share
+  private state or plan jointly.
+- **Autonomous tool-feedback loops** — a normal model task calls the model
+  **once**. Tool results are recorded in the transcript for a *subsequent*
+  task in the same session, but are **not** fed back to the model within the
+  same task. The reasoning `GoalRunner` provides a bounded plan → execute →
+  evaluate → revise cycle (`max_plan_revisions`, `max_evaluation_rounds`);
+  model-backed planning receives structured outcomes during revisions, but
+  there is no self-directed per-tool model/tool/model loop with durable turn
+  state and approval-resume semantics.
+- **Intent classification is a heuristic** — `GoalSpec.assessment` uses
+  deterministic lexical rules for coarse intent, complexity, tool, and
+  delegation signals. It does not infer semantic intent reliably, estimate
+  calibrated probabilities, identify every missing requirement, choose an
+  execution strategy, or authorize a tool. Simple requests are not
+  automatically routed differently based on this label.
+- **Model-backed reasoning is plan generation, not a general reasoning oracle**
+  — `ModelBackedPlanningStrategy` can propose up to three structured task-plan
+  alternatives and receives bounded evidence on revision. It does not generate
+  independent verified facts, compare specialist agents, or prove final
+  correctness. Candidate plans are checked by deterministic graph/resource/
+  prerequisite/deadline policies before selection and still require host-side
+  tool mapping and the canonical permission/approval gates.
+- **Confidence values are heuristic** — `ConfidenceTracker`, `DecisionEngine`
+  and `SelfEvaluator` emit completion ratios, ranking margins or criterion
+  coverage. They are not statistically calibrated and must not be treated as
+  correctness probabilities or authorization signals. No calibration dataset
+  or held-out calibration evaluation is included.
 - **Real side-effect tools / external integrations** — built-ins remain safe
   mock tools (`echo`, `time.now`, `math.evaluate`, `text.summarize`, plus the
   sensitive simulation `mock.publish_report`). No shell, browser, terminal,

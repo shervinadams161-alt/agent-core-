@@ -144,7 +144,7 @@ parsed, so an invalid gate is never persisted or executed.
 | Strategy | Behaviour |
 |---|---|
 | `deterministic` | Explicit `steps` are parsed and verified.  Without `steps`, the goal is split on the same explicit separators the reasoning engine uses (newline, `;`, ` then `) into a linear chain of `echo` steps (at most 20). |
-| `model` | A `ModelRequest` asks the router for a single JSON object `{"rationale": "...", "steps": [...]}` with the available tools (enabled and, when an agent is bound, granted) and their input schemas.  The answer is extracted (raw or fenced JSON), parsed with `parse_plan_steps`, verified, and repaired with the exact issues up to `MAX_REPAIR_ATTEMPTS` times.  No silent fallback: an unrepairable plan is a typed `plan_invalid` failure. |
+| `model` | A `ModelRequest` asks a structured-output-capable routed model for one JSON-schema-constrained object `{"rationale": "...", "steps": [...]}` with available tools (enabled and, when an agent is bound, granted) and their input schemas. The response must be exactly one complete JSON object (or one fenced object with no surrounding prose), then is parsed with `parse_plan_steps`, independently verified, and repaired with exact issues up to `MAX_REPAIR_ATTEMPTS`. The rationale is a concise decision summary, not private chain-of-thought. No silent fallback: an unrepairable plan is a typed `plan_invalid` failure. |
 | `auto` | The model when a router is configured; falls back to the deterministic planner **only** when the model cannot be used at all (no compatible provider / provider error / still invalid after repair).  The returned plan records which path produced it in `strategy` and `history[].rationale`. |
 
 Model calls go through the same `ModelRouter` as every other model request
@@ -182,11 +182,15 @@ The sequential path:
    `executing` and emits `plan.started`;
 4. runs (or resumes) the task through `SequentialRuntime.execute` — the same
    code path as `POST /v1/tasks/{id}/execute`;
-5. mirrors the task outcome into the plan: `completed` (with the task result
-   `{steps_executed, outputs}`), `failed` (with the task error, e.g.
-   `expectation_failed`), `waiting_approval` (with the pending approval id),
-   `retry_scheduled`, or `cancelled` when a concurrent cancel won — emitting
-   the matching `plan.*` event.
+5. evaluates caller-supplied `success_criteria_checks` against the persisted
+   `task_steps` outputs with the same deterministic evaluator used by DAG
+   execution; an unmet or malformed criterion fails the plan closed as
+   `success_criteria_failed`, even if the task itself succeeded;
+6. mirrors the task outcome into the plan: `completed` (with the task result
+   `{steps_executed, outputs}` and evaluation), `failed` (with the task error,
+   e.g. `expectation_failed`, or failed criteria), `waiting_approval` (with
+   the pending approval id), `retry_scheduled`, or `cancelled` when a
+   concurrent cancel won — emitting the matching `plan.*` event.
 
 A `waiting_approval` plan is resumed by calling execute again after the
 approval decision (the pending approval is reported while undecided); a

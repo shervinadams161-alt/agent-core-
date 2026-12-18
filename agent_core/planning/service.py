@@ -248,6 +248,9 @@ class PlanningService:
             "success_criteria": list(understanding.success_criteria),
             "assumptions": list(understanding.assumptions),
             "context": dict(understanding.context),
+            "assessment": (
+                understanding.assessment.to_dict() if understanding.assessment is not None else None
+            ),
         }
         if criteria:
             payload["success_criteria_checks"] = [dict(item) for item in criteria]
@@ -265,6 +268,7 @@ class PlanningService:
                 "success_criteria",
                 "assumptions",
                 "context",
+                "assessment",
                 "success_criteria_checks",
             )
             if spec.get(key)
