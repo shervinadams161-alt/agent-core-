@@ -601,7 +601,12 @@ class TestRestartsAndResume:
             )[0]
             == 200
         )
-        assert _state(_run(restarted, mid), "b") == ("waiting", "assigned")
+        # The approval decision wakes the background scheduler, so the step may already be
+        # dispatched when this explicit run arrives. Both states mean "dispatched once, waiting".
+        assert _state(_run(restarted, mid), "b") in {
+            ("waiting", "assigned"),
+            ("waiting", "awaiting_result"),
+        }
 
     def test_crash_after_dispatch_resumes_without_redispatch(self, make_server: Any) -> None:
         s = make_server()

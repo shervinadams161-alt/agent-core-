@@ -511,22 +511,25 @@ class MissionService:
         return self._requests.heartbeat(mission_id, step_id, agent_id)
 
     def cancel(self, mission_id: str, *, actor: str) -> dict[str, Any]:
-        mission = self._missions.get(mission_id)
-        if mission.status in MissionStatus.TERMINAL:
-            raise ConflictError(
-                "mission has already finished",
-                details={"mission_id": mission_id, "status": mission.status},
+        # The mission check, the request cancellations, and the status change are one unit of
+        # work. A concurrent run that advanced the mission makes the CAS fail, and the request
+        # cancellations roll back with it. Requests are never cancelled under a live mission.
+        with self._mission_lock(mission_id), self._db.transaction():
+            mission = self._missions.get(mission_id)
+            if mission.status in MissionStatus.TERMINAL:
+                raise ConflictError(
+                    "mission has already finished",
+                    details={"mission_id": mission_id, "status": mission.status},
+                )
+            cancelled = self._requests.cancel_mission(mission_id, actor=actor)
+            self._missions.update(
+                mission_id,
+                expected_version=mission.version,
+                state=mission.state,
+                status=MissionStatus.CANCELLED,
             )
-        cancelled = self._requests.cancel_mission(mission_id, actor=actor)
-        self._missions.update(
-            mission_id,
-            expected_version=mission.version,
-            state=mission.state,
-            status=MissionStatus.CANCELLED,
-        )
-        with self._db.transaction() as conn:
             # A cancelled mission is never due again.
-            conn.execute("DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,))
+            self._db.execute("DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,))
         self._settle(mission_id)
         return {
             "mission_id": mission_id,

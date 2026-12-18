@@ -409,28 +409,32 @@ class MissionScheduler:
         failed = 0
         for row in rows:
             mission_id = str(row["mission_id"])
+            # Status change, recovery event, request cancellation, and schedule removal commit
+            # as one unit. A crash cannot leave open requests under a failed mission.
             try:
-                current = self._store.get(mission_id)
-                self._store.update(
-                    mission_id,
-                    expected_version=current.version,
-                    state=current.state,
-                    status=MissionStatus.FAILED,
-                )
+                with self._db.transaction():
+                    current = self._store.get(mission_id)
+                    self._store.update(
+                        mission_id,
+                        expected_version=current.version,
+                        state=current.state,
+                        status=MissionStatus.FAILED,
+                    )
+                    self._store.record_recovery_event(
+                        mission_id,
+                        action="deadline_exceeded",
+                        detail={"deadline_at": row["deadline_at"]},
+                        actor=self._owner,
+                    )
+                    self._requests.cancel_mission(mission_id, actor=self._owner)
+                    self._db.execute(
+                        "DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,)
+                    )
             except ConflictError:  # moved or already terminal: the next tick decides again
                 continue
-            self._store.record_recovery_event(
-                mission_id,
-                action="deadline_exceeded",
-                detail={"deadline_at": row["deadline_at"]},
-                actor=self._owner,
-            )
-            self._requests.cancel_mission(mission_id, actor=self._owner)
             if self._artifacts is not None:
                 # The mission has ended: its temporary artifact grants end with it.
                 self._artifacts.revoke_scope(mission_id, actor=MemoryActor.operator())
-            with self._db.transaction() as conn:
-                conn.execute("DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,))
             failed += 1
         self._counters["deadlines_failed"] += failed
         return failed

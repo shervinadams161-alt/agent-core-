@@ -2083,7 +2083,6 @@ class SupervisorAgent:
             route: StepRoute | None = None
             if step.model_policy is not None:
                 if self._model_router is None:
-                    self.registry.release(agent_id)
                     excluded.add(agent_id)
                     return _Attempt(
                         code="no_compatible_provider", error="no model router configured"
@@ -2101,7 +2100,7 @@ class SupervisorAgent:
                     )
                 except NoCompatibleProviderError as exc:
                     # Pre-execution: nothing has been sent to a worker, so failover is safe.
-                    self.registry.release(agent_id)
+                    # The reservation is released once, in the ``finally`` below.
                     excluded.add(agent_id)
                     st.model_routes.append(
                         {
