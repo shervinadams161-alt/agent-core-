@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from ..clock import format_iso
+from ..clock import format_iso, parse_iso
+from ..models import StepStatus, TaskStep
 from ..tasks.step_gates import evaluate_expectations, parse_expectations
 from .spec import PlanRecord, PlanStepRun, StepRunStatus
 
@@ -196,4 +197,72 @@ def evaluate_plan(
     )
 
 
-__all__ = ["EvaluationCheck", "PlanEvaluation", "evaluate_plan"]
+def evaluate_task_steps(
+    plan: PlanRecord,
+    steps: Sequence[TaskStep | Mapping[str, Any]],
+    *,
+    evaluated_at: datetime,
+    criteria: Sequence[Mapping[str, Any]] | None = None,
+) -> PlanEvaluation:
+    """Apply plan criteria to canonical sequential-task step checkpoints."""
+    status_map = {
+        StepStatus.PENDING: StepRunStatus.PENDING,
+        StepStatus.RUNNING: StepRunStatus.RUNNING,
+        StepStatus.AWAITING_APPROVAL: StepRunStatus.WAITING_APPROVAL,
+        StepStatus.SUCCEEDED: StepRunStatus.SUCCEEDED,
+        StepStatus.FAILED: StepRunStatus.FAILED,
+        StepStatus.CANCELLED: StepRunStatus.CANCELLED,
+    }
+    normalized: list[TaskStep] = []
+    for position, raw in enumerate(steps):
+        if isinstance(raw, TaskStep):
+            step = raw
+        elif isinstance(raw, Mapping):
+            try:
+                step = TaskStep(
+                    id=str(raw["id"]),
+                    task_id=str(raw.get("task_id") or plan.task_id or ""),
+                    position=int(raw.get("position", position)),
+                    step_id=str(raw["step_id"]) if raw.get("step_id") is not None else None,
+                    tool=str(raw.get("tool") or ""),
+                    arguments=dict(raw.get("arguments") or {}),
+                    depends_on=tuple(raw.get("depends_on") or ()),
+                    status=StepStatus(str(raw["status"])),
+                    updated_at=(
+                        parse_iso(str(raw["updated_at"])) if raw.get("updated_at") else evaluated_at
+                    ),
+                    attempt=int(raw.get("attempt") or 0),
+                    approval_id=raw.get("approval_id"),
+                    execution_id=raw.get("execution_id"),
+                    output=raw.get("output") if isinstance(raw.get("output"), dict) else None,
+                    error=raw.get("error") if isinstance(raw.get("error"), dict) else None,
+                    started_at=parse_iso(str(raw["started_at"])) if raw.get("started_at") else None,
+                    ended_at=parse_iso(str(raw["ended_at"])) if raw.get("ended_at") else None,
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        else:
+            continue
+        normalized.append(step)
+    runs = [
+        PlanStepRun(
+            plan_id=plan.id,
+            revision=plan.revision,
+            step_id=step.step_id or plan.steps[step.position].id,
+            status=status_map[step.status],
+            updated_at=step.updated_at,
+            task_id=plan.task_id,
+            approval_id=step.approval_id,
+            output=step.output,
+            error=step.error,
+            attempts=step.attempt,
+            started_at=step.started_at,
+            ended_at=step.ended_at,
+        )
+        for step in normalized
+        if 0 <= step.position < len(plan.steps)
+    ]
+    return evaluate_plan(plan, runs, evaluated_at=evaluated_at, criteria=criteria)
+
+
+__all__ = ["EvaluationCheck", "PlanEvaluation", "evaluate_plan", "evaluate_task_steps"]

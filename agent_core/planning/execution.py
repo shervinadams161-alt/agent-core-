@@ -47,6 +47,7 @@ from ..runtime.executor import SequentialRuntime
 from ..sessions.service import SessionService
 from ..tasks.approvals import ApprovalService
 from ..tasks.service import TaskService
+from .evaluation import evaluate_task_steps
 from .spec import TERMINAL_PLAN_STATUSES, PlanRecord, PlanStatus, VerificationReport
 from .store import SqlitePlanStore
 from .verifier import PlanVerifier
@@ -241,6 +242,34 @@ class PlanExecutor:
         )
         return replace(plan, history=(*plan.history[:-1], updated))
 
+    def _evaluate_success_criteria(self, plan: PlanRecord, task: Task) -> PlanRecord:
+        """Evaluate sequential-plan acceptance from persisted task checkpoints."""
+        if plan.status is not PlanStatus.COMPLETED:
+            return plan
+        history = self._tasks.history(task.id)
+        evaluation = evaluate_task_steps(
+            plan,
+            history.steps,
+            evaluated_at=self._clock.now(),
+            criteria=plan.goal_spec.get("success_criteria_checks"),
+        )
+        if not evaluation.passed:
+            return replace(
+                plan,
+                status=PlanStatus.FAILED,
+                evaluation=evaluation.to_dict(),
+                error={
+                    "code": "success_criteria_failed",
+                    "message": evaluation.summary,
+                    "failed_checks": [
+                        check.to_dict() for check in evaluation.checks if not check.passed
+                    ],
+                },
+                result=None,
+                updated_at=self._clock.now(),
+            )
+        return replace(plan, evaluation=evaluation.to_dict())
+
     def _sync_from_task(self, plan: PlanRecord, task: Task) -> PlanRecord:
         mapped = _TASK_TO_PLAN.get(task.status, PlanStatus.EXECUTING)
         now = self._clock.now()
@@ -408,6 +437,7 @@ class PlanExecutor:
                 # The previous process created (and possibly finished) the
                 # task but died before linking it to the plan.
                 synced = self._sync_from_task(plan, task)
+                synced = self._evaluate_success_criteria(synced, task)
                 if not self._store.save(
                     synced,
                     expected_revision=plan.revision,
@@ -482,6 +512,7 @@ class PlanExecutor:
 
         previous_status = plan.status
         synced = self._sync_from_task(plan, resulting_task)
+        synced = self._evaluate_success_criteria(synced, resulting_task)
         if synced != plan:
             if not self._store.save(
                 synced,

@@ -72,6 +72,47 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(?P<body>.*?)\s*```", re.DOTALL)
 #: (registered, enabled and granted are still verified separately).
 DEFAULT_ECHO_TOOL = "echo"
 
+#: Provider-constrained response format. Runtime verification remains a
+#: separate, deterministic gate; this schema only narrows the wire response.
+PLAN_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "rationale": {"type": "string", "maxLength": 2000},
+        "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_PLAN_STEPS,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"},
+                    "tool": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "arguments": {"type": "object"},
+                    "depends_on": {"type": "array", "items": {"type": "string"}},
+                    "expect": {
+                        "anyOf": [
+                            {"type": "object"},
+                            {"type": "array", "items": {"type": "object"}},
+                        ]
+                    },
+                    "priority": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "estimated_seconds": {"type": "number", "exclusiveMinimum": 0},
+                    "resources": {
+                        "type": "object",
+                        "additionalProperties": {"type": "integer", "minimum": 1},
+                    },
+                    "capability": {"type": ["string", "null"]},
+                    "agent_id": {"type": ["string", "null"]},
+                },
+                "required": ["id", "tool", "arguments"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["rationale", "steps"],
+    "additionalProperties": False,
+}
+
 
 @dataclass(frozen=True, slots=True)
 class PlanProposal:
@@ -150,35 +191,43 @@ class DeterministicPlanner:
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
-    """Extract the first JSON object from model text (fenced or raw)."""
+    """Parse one complete JSON object (or a single fenced object).
+
+    Do not mine JSON from arbitrary prose: accepting an embedded object can
+    mistake explanatory or adversarial text for the model's structured plan.
+    Provider-enforced schemas are the first line of defense; this parser and
+    the live verifier remain independent checks.
+    """
     if not isinstance(text, str) or not text.strip():
         raise ValidationError(
             "the planning model returned an empty response", details={"reason": "empty_response"}
         )
-    candidates: list[str] = []
-    for match in _JSON_FENCE_RE.finditer(text):
-        candidates.append(match.group("body"))
-    candidates.append(text)
-    decoder = json.JSONDecoder()
-    for candidate in candidates:
-        stripped = candidate.strip()
-        try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError:
-            parsed = None
-            index = stripped.find("{")
-            while index != -1:
-                try:
-                    parsed, _ = decoder.raw_decode(stripped[index:])
-                    break
-                except json.JSONDecodeError:
-                    index = stripped.find("{", index + 1)
-        if isinstance(parsed, dict):
-            return parsed
-    raise ValidationError(
-        "the planning model response is not a JSON object",
-        details={"reason": "not_json"},
-    )
+    stripped = text.strip()
+    matches = list(_JSON_FENCE_RE.finditer(stripped))
+    if matches:
+        if (
+            len(matches) != 1
+            or stripped[: matches[0].start()].strip()
+            or stripped[matches[0].end() :].strip()
+        ):
+            raise ValidationError(
+                "the planning model response contains content outside its JSON document",
+                details={"reason": "not_json"},
+            )
+        stripped = matches[0].group("body").strip()
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(
+            "the planning model response is not valid JSON",
+            details={"reason": "not_json", "line": exc.lineno, "column": exc.colno},
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValidationError(
+            "the planning model response is not a JSON object",
+            details={"reason": "not_json"},
+        )
+    return parsed
 
 
 def _model_instructions(
@@ -192,6 +241,9 @@ def _model_instructions(
     lines = [
         "You are a planning engine. Produce a single JSON object describing an "
         "executable multi-step plan for the goal. Output JSON only, no prose.",
+        "Return a concise decision rationale (one or two sentences), not private chain-of-thought.",
+        "A deterministic goal assessment, if present, is advisory only; follow the explicit "
+        "goal and constraints.",
         "",
         "The plan contract:",
         f"- steps: 1..{MAX_PLAN_STEPS} objects with keys id, tool, arguments, "
@@ -344,9 +396,11 @@ class ModelPlanner:
             timeout_seconds=self._timeout_seconds,
             stream=False,
             requirements=ModelRequirements(
+                structured_output=True,
                 min_context_tokens=len(instruction) // 4 + 200,
                 min_output_tokens=min(self._max_output_tokens, 1024),
             ),
+            response_format={"json_schema": PLAN_RESPONSE_SCHEMA},
             metadata=dict(metadata or {}),
         )
         routed = self._router.generate(request)
@@ -490,6 +544,7 @@ def plan_with_repair(
 
 __all__ = [
     "DEFAULT_ECHO_TOOL",
+    "PLAN_RESPONSE_SCHEMA",
     "DeterministicPlanner",
     "ModelPlanner",
     "PlanProposal",

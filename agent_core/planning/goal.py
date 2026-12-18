@@ -60,6 +60,126 @@ _CRITERION_RE = re.compile(
 )
 
 
+_ASSESSMENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("coordination", re.compile(r"\b(delegate|specialist|multiple agents|multi-agent)\b", re.I)),
+    ("coding", re.compile(r"\b(code|implement|refactor|debug|fix|bug|software)\b", re.I)),
+    ("research", re.compile(r"\b(research|search|look up|find sources|investigate)\b", re.I)),
+    ("analysis", re.compile(r"\b(analy[sz]e|compare|evaluate|assess|diagnos)\w*\b", re.I)),
+    ("planning", re.compile(r"\b(plan|roadmap|decompose|organize|schedule)\w*\b", re.I)),
+    (
+        "execution",
+        re.compile(
+            r"\b(create|delete|deploy|fetch|migrate|read|run|send|test|update|write)\b", re.I
+        ),
+    ),
+    ("information", re.compile(r"\b(explain|summari[sz]e|describe|what|why|how)\b", re.I)),
+)
+_TOOL_SIGNAL_RE = re.compile(
+    r"\b(search|look up|fetch|find|research|read|run|execute|test|deploy|migrate|"
+    r"send|update|delete)\b",
+    re.I,
+)
+_ACTION_SIGNAL_RE = re.compile(
+    r"\b(build|check|compare|compute|create|delete|deploy|evaluate|fetch|find|generate|"
+    r"implement|inspect|migrate|read|remove|research|run|search|send|test|update|validate|"
+    r"verify|write)\b",
+    re.I,
+)
+_COMPLEXITY_MARKER_RE = re.compile(
+    r"\b(end[- ]to[- ]end|comprehensive|architecture|multiple agents|multi-agent|"
+    r"cross[- ]functional|full system|several components)\b",
+    re.I,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class GoalAssessment:
+    """Transparent lexical assessment; labels are heuristics, not probabilities."""
+
+    intent: str
+    complexity: str
+    likely_requires_tools: bool
+    likely_requires_delegation: bool
+    signals: tuple[str, ...] = ()
+    basis: str = "deterministic_heuristic"
+
+    def __post_init__(self) -> None:
+        if self.intent not in {
+            "coordination",
+            "coding",
+            "research",
+            "analysis",
+            "planning",
+            "execution",
+            "information",
+            "unknown",
+        }:
+            raise ValidationError("goal assessment intent is invalid")
+        if self.complexity not in {"simple", "multi_step", "complex"}:
+            raise ValidationError("goal assessment complexity is invalid")
+        if not isinstance(self.likely_requires_tools, bool) or not isinstance(
+            self.likely_requires_delegation, bool
+        ):
+            raise ValidationError("goal assessment flags must be booleans")
+        if self.basis != "deterministic_heuristic":
+            raise ValidationError("goal assessment basis must identify the heuristic source")
+        if not isinstance(self.signals, tuple) or len(self.signals) > 12:
+            raise ValidationError("goal assessment signals must be a bounded tuple")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "intent": self.intent,
+            "complexity": self.complexity,
+            "likely_requires_tools": self.likely_requires_tools,
+            "likely_requires_delegation": self.likely_requires_delegation,
+            "signals": list(self.signals),
+            "basis": self.basis,
+        }
+
+
+def assess_goal(goal: str) -> GoalAssessment:
+    """Classify lexical signals without a model call or confidence claim."""
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValidationError("goal must be a non-empty string")
+    text = goal.strip()
+    intent = next(
+        (name for name, pattern in _ASSESSMENT_RULES if pattern.search(text)),
+        "unknown",
+    )
+    actions = tuple(
+        dict.fromkeys(match.group(0).casefold() for match in _ACTION_SIGNAL_RE.finditer(text))
+    )
+    explicit_parts = [
+        part for part in re.split(r"\n+|;|\bthen\b", text, flags=re.I) if part.strip()
+    ]
+    complex_marker = _COMPLEXITY_MARKER_RE.search(text) is not None
+    if complex_marker or len(actions) >= 3 or len(explicit_parts) >= 4:
+        complexity = "complex"
+    elif len(actions) >= 2 or len(explicit_parts) >= 2:
+        complexity = "multi_step"
+    else:
+        complexity = "simple"
+    delegation = intent == "coordination"
+    signals = [f"intent_rule:{intent}" if intent != "unknown" else "intent_rule:no_match"]
+    if len(actions) >= 2:
+        signals.append(f"distinct_actions:{len(actions)}")
+    if len(explicit_parts) >= 2:
+        signals.append(f"explicit_parts:{len(explicit_parts)}")
+    if complex_marker:
+        signals.append("complexity_marker:matched")
+    if _TOOL_SIGNAL_RE.search(text):
+        signals.append("tool_verb:matched")
+    if delegation:
+        signals.append("delegation_language:matched")
+    return GoalAssessment(
+        intent=intent,
+        complexity=complexity,
+        likely_requires_tools=_TOOL_SIGNAL_RE.search(text) is not None,
+        likely_requires_delegation=delegation,
+        signals=tuple(signals[:12]),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class GoalSpec:
     """Normalized understanding of what the caller wants."""
@@ -71,6 +191,7 @@ class GoalSpec:
     clarifications: tuple[str, ...] = ()
     context: dict[str, Any] = field(default_factory=dict)
     decomposition_depth: int = 0
+    assessment: GoalAssessment | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -91,6 +212,10 @@ class GoalSpec:
         ):
             raise ValidationError("goal decomposition_depth must be in [0, 8]")
         object.__setattr__(self, "context", dict(self.context))
+        if self.assessment is None:
+            object.__setattr__(self, "assessment", assess_goal(self.objective))
+        elif not isinstance(self.assessment, GoalAssessment):
+            raise ValidationError("goal assessment must be a GoalAssessment")
 
     @property
     def needs_clarification(self) -> bool:
@@ -105,6 +230,7 @@ class GoalSpec:
             "clarifications": list(self.clarifications),
             "context": dict(self.context),
             "decomposition_depth": self.decomposition_depth,
+            "assessment": self.assessment.to_dict() if self.assessment is not None else None,
             "needs_clarification": self.needs_clarification,
         }
 
@@ -191,6 +317,8 @@ def understand_goal(
 __all__ = [
     "MAX_CONSTRAINTS",
     "MAX_CRITERIA",
+    "GoalAssessment",
     "GoalSpec",
+    "assess_goal",
     "understand_goal",
 ]
