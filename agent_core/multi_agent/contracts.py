@@ -52,6 +52,13 @@ class MessageType(StrEnum):
     CANCELLATION = "cancellation"
     HANDOFF = "handoff"
     COORDINATION = "coordination"
+    # Peer collaboration. Carried only inside a conversation, never ad hoc between workers.
+    REQUEST = "request"
+    REPLY = "reply"
+    PROPOSAL = "proposal"
+    REVIEW = "review"
+    DISAGREEMENT = "disagreement"
+    COLLABORATION = "collaboration"
 
 
 class AgentHealth(StrEnum):
@@ -277,6 +284,10 @@ class AgentMessage:
     trace_id: str | None = None
     parent_task_id: str | None = None
     created_at: str = field(default_factory=_now_iso)
+    #: Set for peer messages. The bus authorises them against the conversation's participants.
+    conversation_id: str | None = None
+    #: Absolute deadline (ISO-8601 UTC). A message delivered after it is refused.
+    deadline_at: str | None = None
 
     def __post_init__(self) -> None:
         if not self.sender_id or not self.recipient_id:

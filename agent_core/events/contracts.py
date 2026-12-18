@@ -106,6 +106,10 @@ class EventType:
     PLAN_REPLANNED = "plan.replanned"
     # ---- Multi-agent coordination (ids and states only; never payloads) ----
     AGENT_MESSAGE_DELIVERED = "agent.message_delivered"
+    AGENT_CONVERSATION_OPENED = "agent.conversation_opened"
+    AGENT_CONVERSATION_CLOSED = "agent.conversation_closed"
+    AGENT_MESSAGE_ACCESS_DENIED = "agent.message_access_denied"
+    AGENT_MESSAGES_PRUNED = "agent.messages_pruned"
     COORDINATION_STARTED = "coordination.started"
     COORDINATION_COMPLETED = "coordination.completed"
     MISSION_REQUEST_CHANGED = "mission.request_changed"

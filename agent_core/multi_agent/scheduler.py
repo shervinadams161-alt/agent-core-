@@ -35,6 +35,7 @@ from typing import Any
 
 from ..clock import format_iso
 from ..errors import ConflictError, ValidationError
+from ..memory.permissions import MemoryActor
 from .durable import MissionStatus, MissionStore, PruneReport, StaleMissionVersion
 from .missions import MissionService
 from .requests import MissionRequestStore
@@ -425,6 +426,9 @@ class MissionScheduler:
                 actor=self._owner,
             )
             self._requests.cancel_mission(mission_id, actor=self._owner)
+            if self._artifacts is not None:
+                # The mission has ended: its temporary artifact grants end with it.
+                self._artifacts.revoke_scope(mission_id, actor=MemoryActor.operator())
             with self._db.transaction() as conn:
                 conn.execute("DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,))
             failed += 1

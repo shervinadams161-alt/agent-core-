@@ -475,6 +475,67 @@ class SharedMemoryHub:
             )
         return entries
 
+    # -- references -------------------------------------------------------
+    def reference(self, namespace: str, memory_id: str, *, agent_id: str) -> dict[str, Any]:
+        """A reference to one active entry, for a namespace member.
+
+        A reference is a pointer, not a copy. It names the namespace, the entry, and the entry's
+        version. Anyone who reads it later must still be a member, and the version must still be
+        current (see :meth:`read_reference`).
+        """
+        namespace = self._validate_namespace(namespace)
+        self._require(namespace, agent_id, frozenset({"reader", "writer", "admin"}), "reference")
+        row = self._db.query_one(
+            "SELECT written_by FROM shared_memory_entries WHERE namespace = ? AND memory_id = ? "
+            "AND status = 'active'",
+            (namespace, memory_id),
+        )
+        if row is None:
+            raise NotFoundError("shared entry not found", details={"memory_id": memory_id})
+        record = self._memory.get(memory_id, actor=MemoryActor.agent(agent_id))
+        return {
+            "kind": "shared_memory",
+            "namespace": namespace,
+            "memory_id": memory_id,
+            "version": record.version,
+            "written_by": row["written_by"],
+        }
+
+    def read_reference(self, reference: dict[str, Any], *, reader_agent_id: str) -> SharedEntry:
+        """Read what a reference names. Membership is checked now, not when it was made.
+
+        Raises ``PermissionDeniedError`` if the reader has left the namespace, and
+        ``ConflictError`` if the entry has changed since the reference was made.
+        """
+        if reference.get("kind") != "shared_memory":
+            raise ValidationError("not a shared-memory reference")
+        namespace = self._validate_namespace(str(reference.get("namespace", "")))
+        memory_id = str(reference.get("memory_id", ""))
+        self._require(namespace, reader_agent_id, frozenset({"reader", "writer", "admin"}), "read")
+        record = self._memory.get(memory_id, actor=MemoryActor.agent(reader_agent_id))
+        active = self._db.query_one(
+            "SELECT written_by FROM shared_memory_entries WHERE namespace = ? AND memory_id = ? "
+            "AND status = 'active'",
+            (namespace, memory_id),
+        )
+        if active is None or record.status is not MemoryStatus.ACTIVE:
+            raise NotFoundError(
+                "shared entry is no longer active", details={"memory_id": memory_id}
+            )
+        if record.version != reference.get("version"):
+            raise ConflictError(
+                "shared entry changed since the reference was made",
+                details={"memory_id": memory_id},
+            )
+        return SharedEntry(
+            namespace=namespace,
+            memory_id=record.id,
+            written_by=active["written_by"],
+            content=record.content,
+            key=record.key,
+            version=record.version,
+        )
+
     def delete(
         self,
         namespace: str,

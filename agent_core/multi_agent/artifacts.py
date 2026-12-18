@@ -12,6 +12,9 @@ Access rules (enforced here, not by callers):
 * An artifact is readable by its producer (``produced_by``), by agents holding an
   explicit grant, and by operators. Grants are the only way to share.
 * Only the producer or an operator may grant, revoke, or delete.
+* A grant may carry an expiry and a scope (a mission id). An expired grant grants nothing,
+  even before the sweep removes it. :meth:`revoke_scope` removes every grant of a scope when
+  its mission ends.
 * Any reader may pin. A pinned artifact cannot be deleted or purged.
 
 Storage rules:
@@ -31,9 +34,9 @@ import os
 import tempfile
 import threading
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -157,6 +160,33 @@ _COLUMNS = (
 )
 
 
+def _aware(value: str) -> datetime:
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValidationError("expires_at must be an ISO-8601 timestamp") from exc
+    if moment.tzinfo is None:
+        raise ValidationError("expires_at must include a timezone")
+    return moment
+
+
+def artifact_reference(record: ArtifactRecord) -> dict[str, Any]:
+    """The version-aware reference a worker receives: identity, digest, and provenance.
+
+    A reader passes ``sha256`` to :meth:`ArtifactStore.read` as ``expected_sha256``. A reference
+    to a version that has since changed then fails, instead of silently reading a different one.
+    """
+    return {
+        "artifact_id": record.artifact_id,
+        "sha256": record.sha256,
+        "version": record.version,
+        "size_bytes": record.size_bytes,
+        "produced_by": record.produced_by,
+        "mission_id": record.mission_id,
+        "name": record.name,
+    }
+
+
 def _record(row: Any) -> ArtifactRecord:
     return ArtifactRecord(
         artifact_id=row["artifact_id"],
@@ -184,6 +214,7 @@ class ArtifactStore:
         backend: BlobBackend | None = None,
         max_bytes: int = MAX_ARTIFACT_BYTES,
         events: Any | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if backend is None:
             if root is None:
@@ -195,6 +226,7 @@ class ArtifactStore:
         self._backend = backend
         self._max_bytes = max_bytes
         self._events = events
+        self._clock = clock or (lambda: datetime.now(UTC))
         # Serialises blob writes with blob collection in this process. Not a
         # cross-process lock; the database transaction covers row updates.
         self._lock = threading.Lock()
@@ -208,6 +240,9 @@ class ArtifactStore:
         return self._max_bytes
 
     # -- authorisation ----------------------------------------------------
+    def _now_iso(self) -> str:
+        return _iso(self._clock())
+
     def _can_read(self, row: Any, actor: MemoryActor) -> bool:
         if actor.is_operator:
             return True
@@ -215,9 +250,11 @@ class ArtifactStore:
             return False
         if row["produced_by"] == actor.agent_id:
             return True
+        # A grant past its expiry is not a grant. The sweep removes it later.
         grant = self._db.query_one(
-            "SELECT 1 FROM artifact_grants WHERE artifact_id = ? AND agent_id = ?",
-            (row["artifact_id"], actor.agent_id),
+            "SELECT 1 FROM artifact_grants WHERE artifact_id = ? AND agent_id = ? "
+            "AND (expires_at IS NULL OR expires_at > ?)",
+            (row["artifact_id"], actor.agent_id, self._now_iso()),
         )
         return grant is not None
 
@@ -377,7 +414,21 @@ class ArtifactStore:
     def metadata(self, artifact_id: str, *, actor: MemoryActor) -> ArtifactRecord:
         return _record(self._authorised_row(artifact_id, actor, "read_metadata"))
 
-    def read(self, artifact_id: str, *, actor: MemoryActor) -> bytes:
+    def read(
+        self, artifact_id: str, *, actor: MemoryActor, expected_sha256: str | None = None
+    ) -> bytes:
+        """Read all bytes. The digest is verified before anything is returned.
+
+        With ``expected_sha256`` the read also fails when the artifact is no longer the version
+        the reference names. That is the check for a stale reference after a new version.
+        """
+        if expected_sha256 is not None:
+            row = self._authorised_row(artifact_id, actor, "read")
+            if row["sha256"] != expected_sha256:
+                raise ConflictError(
+                    "artifact version does not match the reference",
+                    details={"artifact_id": artifact_id},
+                )
         return b"".join(self.stream(artifact_id, actor=actor))
 
     def stream(
@@ -472,24 +523,99 @@ class ArtifactStore:
         agent_id: str,
         actor: MemoryActor,
         trace_id: str | None = None,
+        expires_at: str | None = None,
+        scope_id: str | None = None,
     ) -> None:
         if not agent_id.strip():
             raise ValidationError("agent_id must be non-empty")
         row = self._owner_or_operator(artifact_id, actor, "grant", trace_id)
         if row["status"] != "active":
             raise NotFoundError("artifact not found", details={"artifact_id": artifact_id})
+        stamp: str | None = None
+        if expires_at is not None:
+            stamp = _iso(_aware(expires_at))
+            if stamp <= self._now_iso():
+                raise ValidationError("grant expires_at must be in the future")
         with self._db.transaction() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO artifact_grants (artifact_id, agent_id, granted_by, "
-                "created_at) VALUES (?, ?, ?, ?)",
-                (artifact_id, agent_id, actor.agent_id or "operator", _iso(datetime.now(UTC))),
+                "INSERT INTO artifact_grants (artifact_id, agent_id, granted_by, created_at, "
+                "expires_at, scope_id) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(artifact_id, agent_id) DO UPDATE SET "
+                "expires_at = excluded.expires_at, scope_id = excluded.scope_id",
+                (
+                    artifact_id,
+                    agent_id,
+                    actor.agent_id or "operator",
+                    self._now_iso(),
+                    stamp,
+                    scope_id,
+                ),
             )
             self._emit(
                 EventType.ARTIFACT_GRANTED,
                 artifact_id,
-                {"agent_id": agent_id, "granted_by": actor.agent_id or "operator"},
+                {
+                    "agent_id": agent_id,
+                    "granted_by": actor.agent_id or "operator",
+                    "expires_at": stamp,
+                    "scope_id": scope_id,
+                },
                 trace_id,
             )
+
+    def share_for_dispatch(
+        self,
+        artifact_ids: Sequence[str],
+        *,
+        agent_id: str,
+        scope_id: str,
+        ttl_seconds: float,
+        trace_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Grant a worker temporary read access to its inputs, then return their references.
+
+        Called before the worker is dispatched. A grant that fails stops the dispatch, so a
+        worker never receives a reference it cannot read. The grant ends at ``ttl_seconds``
+        or when ``scope_id`` is revoked, whichever comes first.
+        """
+        if ttl_seconds <= 0:
+            raise ValidationError("ttl_seconds must be positive")
+        expires = _iso(self._clock() + timedelta(seconds=ttl_seconds))
+        references: list[dict[str, Any]] = []
+        for artifact_id in artifact_ids:
+            self.grant(
+                artifact_id,
+                agent_id=agent_id,
+                actor=MemoryActor.operator(),
+                trace_id=trace_id,
+                expires_at=expires,
+                scope_id=scope_id,
+            )
+            references.append(
+                artifact_reference(self.metadata(artifact_id, actor=MemoryActor.operator()))
+            )
+        return references
+
+    def revoke_scope(
+        self, scope_id: str, *, actor: MemoryActor, trace_id: str | None = None
+    ) -> int:
+        """Remove every grant that belongs to ``scope_id`` (a mission that has ended)."""
+        if not actor.is_operator:
+            raise PermissionDeniedError("only an operator may revoke a scope")
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT artifact_id, agent_id FROM artifact_grants WHERE scope_id = ?",
+                (scope_id,),
+            ).fetchall()
+            conn.execute("DELETE FROM artifact_grants WHERE scope_id = ?", (scope_id,))
+            for row in rows:
+                self._emit(
+                    EventType.ARTIFACT_REVOKED,
+                    row["artifact_id"],
+                    {"agent_id": row["agent_id"], "reason": "scope_ended", "scope_id": scope_id},
+                    trace_id,
+                )
+        return len(rows)
 
     def revoke(
         self,
@@ -602,9 +728,27 @@ class ArtifactStore:
             )
 
     def expire_due(self, *, now: datetime | None = None) -> int:
-        """Soft-delete active artifacts whose expiry has passed and that are unreferenced."""
-        stamp = _iso(now or datetime.now(UTC))
+        """Soft-delete active artifacts whose expiry has passed and that are unreferenced.
+
+        Also removes temporary grants whose expiry has passed.
+        """
+        stamp = _iso(now or self._clock())
         with self._db.transaction() as conn:
+            for grant in conn.execute(
+                "SELECT artifact_id, agent_id FROM artifact_grants WHERE expires_at IS NOT NULL "
+                "AND expires_at <= ?",
+                (stamp,),
+            ).fetchall():
+                self._emit(
+                    EventType.ARTIFACT_REVOKED,
+                    grant["artifact_id"],
+                    {"agent_id": grant["agent_id"], "reason": "expired"},
+                    None,
+                )
+            conn.execute(
+                "DELETE FROM artifact_grants WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (stamp,),
+            )
             rows = conn.execute(
                 "SELECT artifact_id FROM coordination_artifacts WHERE status = 'active' "
                 "AND expires_at IS NOT NULL AND expires_at <= ?",

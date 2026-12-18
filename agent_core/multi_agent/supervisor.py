@@ -306,6 +306,10 @@ def _already_dispatched(executor: Any, step_id: str) -> bool:
     return bool(callable(probe) and probe(step_id))
 
 
+class _ArtifactGrantError(DelegationError):
+    """The worker could not be granted read access to an input artifact. No work was started."""
+
+
 @dataclass(slots=True)
 class _RunContext:
     coordination_id: str
@@ -553,7 +557,11 @@ class SupervisorAgent:
         artifacts: ArtifactStore | None = None,
         model_router: ModelRouter | None = None,
         selection_assistant: SelectionAssistant | None = None,
+        artifact_grant_ttl_seconds: float = 3600.0,
     ) -> None:
+        if artifact_grant_ttl_seconds <= 0:
+            raise ValidationError("artifact_grant_ttl_seconds must be positive")
+        self._grant_ttl = artifact_grant_ttl_seconds
         if not supervisor_id.strip():
             raise ValidationError("supervisor_id must be non-empty")
         self.supervisor_id = supervisor_id
@@ -2178,11 +2186,25 @@ class SupervisorAgent:
             t0 = time.monotonic()
             report: SpecialistReport | None = None
             try:
+                # Read access is granted before the worker is started, and it expires with the
+                # mission. A grant that fails never reaches the worker.
+                self._share_artifacts(
+                    ctx.artifact_inputs.get(step.step_id, ()),
+                    agent_id,
+                    scope_id=ctx.coordination_id,
+                )
                 report, output = _split_output(
                     executor(
                         candidate, step.step_id, self._executor_payload(step, ctx, route=route)
                     )
                 )
+            except _ArtifactGrantError as exc:
+                record.side_effects_possible = False
+                self._release_approval(ctx, step, st)
+                self._transition(record, DelegationState.FAILED, ctx, code="artifact_unavailable")
+                excluded.add(agent_id)
+                st.started.clear()
+                return _Attempt(code="artifact_unavailable", error=str(exc))
             except PreExecutionError as exc:
                 record.side_effects_possible = False
                 self._release_approval(ctx, step, st)
@@ -2469,18 +2491,26 @@ class SupervisorAgent:
             return result
         return replace(result, artifact_ids=(*result.artifact_ids, record.artifact_id))
 
-    def _share_artifacts(self, refs: Sequence[str], agent_id: str) -> None:
-        """Grant the chosen worker read access to its inputs. Failure rejects this candidate."""
-        if self._artifacts is None:
+    def _share_artifacts(self, refs: Sequence[str], agent_id: str, *, scope_id: str) -> None:
+        """Grant the chosen worker temporary read access to its inputs, scoped to the run.
+
+        Failure rejects this candidate. The grant expires after the configured TTL and is
+        revoked when the scope (the mission) ends.
+        """
+        if self._artifacts is None or not refs:
             return
-        for ref in refs:
-            try:
-                self._artifacts.grant(ref, agent_id=agent_id, actor=MemoryActor.operator())
-            except (NotFoundError, PermissionDeniedError, ConflictError) as exc:
-                raise DelegationError(
-                    "an input artifact is unavailable to this worker",
-                    details={"artifact_id": ref, "agent_id": agent_id},
-                ) from exc
+        try:
+            self._artifacts.share_for_dispatch(
+                list(refs),
+                agent_id=agent_id,
+                scope_id=scope_id,
+                ttl_seconds=self._grant_ttl,
+            )
+        except (NotFoundError, PermissionDeniedError, ConflictError, ValidationError) as exc:
+            raise _ArtifactGrantError(
+                "an input artifact is unavailable to this worker",
+                details={"agent_id": agent_id},
+            ) from exc
 
     def _delegation_message(
         self,
@@ -2489,7 +2519,11 @@ class SupervisorAgent:
         record: DelegationRecord,
         candidate: AgentProfile,
     ) -> AgentMessage:
-        self._share_artifacts(ctx.artifact_inputs.get(step.step_id, ()), candidate.agent_id)
+        self._share_artifacts(
+            ctx.artifact_inputs.get(step.step_id, ()),
+            candidate.agent_id,
+            scope_id=ctx.coordination_id,
+        )
         payload = self._delegation_payload(step, ctx)
         payload["delegation_id"] = record.delegation_id
         return AgentMessage(

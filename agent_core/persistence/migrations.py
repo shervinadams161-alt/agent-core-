@@ -863,6 +863,55 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=17,
+        name="agent_conversations_and_grant_scopes",
+        # Peer collaboration: bounded conversations with explicit participants, a persisted
+        # message log (dedupe and history survive restarts), and temporary, scoped artifact
+        # grants that expire and are revoked when their mission ends.
+        sql=(
+            """
+            CREATE TABLE agent_conversations (
+                conversation_id TEXT PRIMARY KEY,
+                mission_id TEXT,
+                created_by TEXT NOT NULL,
+                participants TEXT NOT NULL,
+                max_turns INTEGER NOT NULL CHECK (max_turns BETWEEN 1 AND 200),
+                turns_used INTEGER NOT NULL DEFAULT 0 CHECK (turns_used >= 0),
+                status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+                deadline_at TEXT,
+                close_reason TEXT,
+                trace_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE agent_messages (
+                message_id TEXT PRIMARY KEY,
+                conversation_id TEXT REFERENCES agent_conversations(conversation_id)
+                    ON DELETE CASCADE,
+                sender_id TEXT NOT NULL,
+                recipient_id TEXT NOT NULL,
+                message_type TEXT NOT NULL,
+                correlation_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reply_json TEXT,
+                deadline_at TEXT,
+                trace_id TEXT,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX agent_messages_sender ON agent_messages(sender_id, created_at)",
+            "CREATE INDEX agent_messages_conversation "
+            "ON agent_messages(conversation_id, created_at)",
+            "CREATE INDEX agent_messages_created ON agent_messages(created_at)",
+            "ALTER TABLE artifact_grants ADD COLUMN expires_at TEXT",
+            "ALTER TABLE artifact_grants ADD COLUMN scope_id TEXT",
+            "CREATE INDEX artifact_grants_scope ON artifact_grants(scope_id)",
+        ),
+    ),
 )
 
 

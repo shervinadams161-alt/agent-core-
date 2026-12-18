@@ -10,14 +10,15 @@ state is written from one place.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from ..agents.service import RegisterAgentRequest
 from ..clock import format_iso
-from ..errors import ConflictError, NotFoundError, ValidationError
+from ..errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
+from ..memory.permissions import MemoryActor
 from ..persistence.database import SqliteDatabase
 from .approval_gate import DelegationApprovalGate
 from .contracts import AwaitingWorker, DelegatedStep, TerminalDelegationError
@@ -100,6 +101,7 @@ class MissionDispatch:
         steps: dict[str, DelegatedStep],
         actor: str = "supervisor",
         max_redispatch: int = 0,
+        share: Callable[[Sequence[str], str], list[dict[str, Any]]] | None = None,
     ) -> None:
         self._mission_id = mission_id
         self._requests = requests
@@ -107,6 +109,35 @@ class MissionDispatch:
         self._steps = steps
         self._actor = actor
         self._max_redispatch = max_redispatch
+        # Grants read access to artifacts for a worker before it is dispatched.
+        self._share = share
+
+    def _grant_inputs(self, payload: Any, agent_id: str) -> dict[str, Any]:
+        """Grant ``agent_id`` read access to the payload's artifacts and return their references.
+
+        Runs before the assignment is written. A grant that fails stops the dispatch, so the
+        worker is never given a reference it cannot read.
+        """
+        ids = (
+            [str(ref) for ref in (payload.get("artifact_refs") or ())]
+            if isinstance(payload, Mapping)
+            else []
+        )
+        if not ids or self._share is None:
+            return {}
+        try:
+            references = self._share(ids, agent_id)
+        except (NotFoundError, ConflictError, PermissionDeniedError, ValidationError) as exc:
+            raise TerminalDelegationError(
+                "an input artifact is unavailable to this worker", code="artifact_unavailable"
+            ) from exc
+        return {"artifact_refs": ids, "artifact_references": references}
+
+    @staticmethod
+    def _inherited_inputs(assignment: dict[str, Any]) -> dict[str, Any]:
+        """The artifact inputs a handed-off or re-dispatched step was started with."""
+        prior = assignment.get("payload") or {}
+        return {"artifact_refs": list(prior.get("artifact_refs") or ())}
 
     # Used by the Supervisor to skip a second approval check for a dispatched step.
     def dispatched(self, step_id: str) -> bool:
@@ -119,7 +150,8 @@ class MissionDispatch:
         step = self._steps[step_id]
         assignment = req.latest_assignment(mid, step_id)
         if assignment is None:
-            req.open_assignment(mid, step_id, agent_id, actor=self._actor)
+            grant = self._grant_inputs(payload, agent_id)
+            req.open_assignment(mid, step_id, agent_id, actor=self._actor, payload=grant)
             raise AwaitingWorker(agent_id, "assigned")
         state = assignment["state"]
         if state == COMPLETED:
@@ -156,7 +188,8 @@ class MissionDispatch:
                 raise TerminalDelegationError(
                     "no other worker is available to re-dispatch", code="assignment_expired"
                 )
-            req.open_assignment(mid, step_id, recipient, actor=self._actor)
+            grant = self._grant_inputs(payload, recipient)
+            req.open_assignment(mid, step_id, recipient, actor=self._actor, payload=grant)
             raise AwaitingWorker(recipient, "redispatched")
         if state == CANCELLED:
             raise TerminalDelegationError("assignment cancelled", code="assignment_cancelled")
@@ -204,9 +237,24 @@ class MissionDispatch:
                 "no authorised recipient holds this capability",
                 code="handoff_no_recipient",
             )
+        # Transfer the step's artifact context to the recipient before it is assigned. If the
+        # recipient cannot be granted read access, the handoff fails here, not at the worker.
+        try:
+            inherited = self._grant_inputs(self._inherited_inputs(assignment), recipient)
+        except TerminalDelegationError:
+            req.cancel_request(
+                handoff["request_id"], actor=self._actor, reason="artifact_unavailable"
+            )
+            req.close_assignment(
+                assignment,
+                FAILED,
+                actor=self._actor,
+                detail={"reason": "handoff_artifact_unavailable"},
+            )
+            raise
         req.assign_handoff(handoff["request_id"], recipient, actor=self._actor)
         req.close_assignment(assignment, HANDED_OFF, actor=self._actor, detail={"to": recipient})
-        req.open_assignment(mid, step.step_id, recipient, actor=self._actor)
+        req.open_assignment(mid, step.step_id, recipient, actor=self._actor, payload=inherited)
         raise AwaitingWorker(recipient, "handed_off")
 
     def _choose_recipient(self, capability: str, held: set[str]) -> str | None:
@@ -237,11 +285,18 @@ class MissionService:
         clock: Callable[[], str] = lambda: format_iso(datetime.now(UTC)),
         max_active_missions: int = 1000,
         max_redispatch: int = 2,
+        artifacts: Any | None = None,
+        artifact_ttl_seconds: float = 3600.0,
     ) -> None:
         if max_active_missions < 1:
             raise ValidationError("max_active_missions must be positive")
         if max_redispatch < 0:
             raise ValidationError("max_redispatch must be zero or more")
+        if artifact_ttl_seconds <= 0:
+            raise ValidationError("artifact_ttl_seconds must be positive")
+        # Artifact grants made for a mission end with it (see _settle).
+        self._artifacts = artifacts
+        self._artifact_ttl = artifact_ttl_seconds
         self._clock = clock
         self._max_active = max_active_missions
         self._max_redispatch = max_redispatch
@@ -374,6 +429,33 @@ class MissionService:
 
     def run(self, mission_id: str, *, deadline_seconds: float | None = None) -> Any:
         """Advance a mission once. Every run continues the durable mission row."""
+        report = self._run(mission_id, deadline_seconds=deadline_seconds)
+        self._settle(mission_id)
+        return report
+
+    def _share_for(
+        self, mission_id: str
+    ) -> Callable[[Sequence[str], str], list[dict[str, Any]]] | None:
+        if self._artifacts is None:
+            return None
+        artifacts = self._artifacts
+        ttl = self._artifact_ttl
+
+        def share(ids: Sequence[str], agent_id: str) -> list[dict[str, Any]]:
+            return artifacts.share_for_dispatch(
+                list(ids), agent_id=agent_id, scope_id=mission_id, ttl_seconds=ttl
+            )
+
+        return share
+
+    def _settle(self, mission_id: str) -> None:
+        """Revoke the mission's temporary artifact grants once the mission has ended."""
+        if self._artifacts is None:
+            return
+        if self._missions.get(mission_id).status in MissionStatus.TERMINAL:
+            self._artifacts.revoke_scope(mission_id, actor=MemoryActor.operator())
+
+    def _run(self, mission_id: str, *, deadline_seconds: float | None = None) -> Any:
         steps = self.steps(mission_id)
         mission = self._missions.get(mission_id)
         if mission.status in MissionStatus.TERMINAL:
@@ -389,6 +471,7 @@ class MissionService:
             registry=self._supervisor.registry,
             steps=steps,
             max_redispatch=self._max_redispatch,
+            share=self._share_for(mission_id),
         )
         # The mission row exists from ``create``; every run continues it durably. The background
         # scheduler may advance the same mission at the same moment. Its write wins the CAS and
@@ -431,6 +514,7 @@ class MissionService:
         with self._db.transaction() as conn:
             # A cancelled mission is never due again.
             conn.execute("DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,))
+        self._settle(mission_id)
         return {
             "mission_id": mission_id,
             "status": MissionStatus.CANCELLED,

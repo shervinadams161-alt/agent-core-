@@ -367,9 +367,19 @@ class MissionRequestStore:
 
     # ------------------------------------------------------------ assignments
     def open_assignment(
-        self, mission_id: str, step_id: str, agent_id: str, *, actor: str = "supervisor"
+        self,
+        mission_id: str,
+        step_id: str,
+        agent_id: str,
+        *,
+        actor: str = "supervisor",
+        payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Assign a step to an agent (idempotent for the same agent while it is open)."""
+        """Assign a step to an agent (idempotent for the same agent while it is open).
+
+        ``payload`` carries what the worker is given to start with: artifact references.
+        It is stored with the assignment, so a worker that polls the assignment sees them.
+        """
         current = self.latest(mission_id, step_id, KIND_ASSIGNMENT)
         if current is not None and current["state"] == OPEN:
             if current["agent_id"] != agent_id:
@@ -384,7 +394,7 @@ class MissionRequestStore:
             kind=KIND_ASSIGNMENT,
             agent_id=agent_id,
             correlation_id=None,
-            payload={},
+            payload=dict(payload or {}),
             request_hash=_hash({"agent_id": agent_id, "step_id": step_id}),
             actor=actor,
             lease=True,
