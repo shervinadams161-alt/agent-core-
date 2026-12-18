@@ -21,14 +21,33 @@ class EmbeddingProvider(Protocol):
 
 
 def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    """Return a signed cosine score without overflowing extreme finite vectors.
+
+    Scaling each vector before calculating its norm keeps values such as
+    ``1e308`` and the smallest subnormal floats meaningful. Non-finite input is
+    not a usable embedding and produces a neutral score so lexical retrieval can
+    still proceed.
+    """
     if len(a) != len(b) or not a:
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=False))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
-    if na == 0.0 or nb == 0.0:
+    try:
+        a_scale = max(abs(float(value)) for value in a)
+        b_scale = max(abs(float(value)) for value in b)
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    return max(-1.0, min(1.0, dot / (na * nb)))
+    if not math.isfinite(a_scale) or not math.isfinite(b_scale):
+        return 0.0
+    if a_scale == 0.0 or b_scale == 0.0:
+        return 0.0
+
+    scaled_a = [float(value) / a_scale for value in a]
+    scaled_b = [float(value) / b_scale for value in b]
+    dot = math.fsum(x * y for x, y in zip(scaled_a, scaled_b, strict=True))
+    norm_a = math.sqrt(math.fsum(x * x for x in scaled_a))
+    norm_b = math.sqrt(math.fsum(y * y for y in scaled_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
 
 
 class DeterministicHashEmbedding:

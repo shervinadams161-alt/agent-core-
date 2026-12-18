@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from agent_core.agents.service import RegisterAgentRequest
@@ -28,6 +29,22 @@ def test_deterministic_hash_embedding_similarity() -> None:
     v3 = emb.embed("chocolate cake baking recipe")
     assert len(v1) == 128
     assert cosine_similarity(v1, v2) > cosine_similarity(v1, v3)
+
+
+def test_cosine_similarity_is_stable_for_extreme_finite_vectors() -> None:
+    expected = 1 / math.sqrt(2)
+    for value in (1e308, 1e-308, 5e-324):
+        assert math.isclose(
+            cosine_similarity([value, value], [value, 0.0]),
+            expected,
+            rel_tol=1e-12,
+        )
+        assert math.isclose(cosine_similarity([value, value], [value, value]), 1.0, rel_tol=1e-12)
+        assert math.isclose(cosine_similarity([value, 0.0], [-value, 0.0]), -1.0, rel_tol=1e-12)
+
+    assert cosine_similarity([0.0, 0.0], [1.0, 0.0]) == 0.0
+    assert cosine_similarity([float("inf"), 1.0], [1.0, 0.0]) == 0.0
+    assert cosine_similarity([float("nan"), 1.0], [1.0, 0.0]) == 0.0
 
 
 def test_hybrid_retrieval_respects_permissions_and_layers(container: Container) -> None:
