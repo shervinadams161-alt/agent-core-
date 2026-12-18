@@ -563,3 +563,27 @@ executing one plan create one mission. These are process-tested, not simulated.
   and `GET /v1/diagnostics` summarises an instance, but there is no
   OpenTelemetry exporter, no alerting and no log shipping.
 - No container image, systemd unit, or deployment manifests.
+
+## Peer collaboration (Mission 4)
+
+- **Client-chosen idempotency keys.** `message_id` is unique per sender, not globally. A refused
+  attempt uses its `message_id`, so another sender cannot reuse that id. The server does not
+  generate ids for peer messages.
+- **No task state machine.** Conversations are open or closed. They have no per-task lifecycle
+  (submitted, working, input-required, completed). Results travel as artifact references.
+- **Pull model.** Recipients read their transcript. Nothing pushes to a remote agent. The
+  `stored` status means "kept for the recipient", not "acknowledged by the recipient".
+- **Duplicate detection is per store.** Dedupe relies on the `message_id` row in the database. It
+  holds across restarts of one database file, but not across separate databases.
+- **Reserved names.** Agent ids are not checked against `supervisor`. An agent whose id is
+  `supervisor` would be treated as the supervisor by the bus. Reserve the name at registration
+  before exposing untrusted registration.
+- **Artifact content is returned as base64 in JSON.** It is bounded by the artifact size limit,
+  so large artifacts need a streaming route, which does not exist.
+- **Handoff grants are not atomic with the send.** The grant is made, then the message is sent,
+  and the grant is revoked if the send fails. A crash between the two leaves a grant that expires
+  within one hour or at the conversation deadline. It does not stay open.
+- **Operator reads.** The operator reads any conversation and any artifact. That is by design,
+  but the audit trail must be reviewed.
+- **Not built:** agent-to-agent push, streaming transcripts, cross-host conversations, and
+  multi-process load tests of the rate limit.

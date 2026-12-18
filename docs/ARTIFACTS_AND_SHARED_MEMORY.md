@@ -261,3 +261,20 @@ Status key: **Done** (implemented and tested), **Partial** (implemented with a s
 * Mission and task namespaces are not created automatically.
 * Artifact `produced_by` is trusted attribution from the caller. The store does not
   authenticate the caller; the surrounding API or supervisor must.
+
+## Sharing across a conversation (Mission 4)
+
+- **Artifact grants** are the only way an agent reads another agent's artifact. A grant has an
+  optional `expires_at` and an optional `scope_id`. An expired grant grants nothing, even before
+  the sweep removes it. Routes: `POST /v1/artifacts/{id}/grants`,
+  `DELETE /v1/artifacts/{id}/grants/{agent_id}`, `GET /v1/artifacts/{id}`,
+  `GET /v1/artifacts/{id}/content`.
+- **Handoff context** goes through `POST /v1/conversations/{id}/handoffs`. The sender must be able
+  to read each artifact it names. The recipient then receives a grant that ends at the earlier of
+  one hour or the conversation deadline, and ends when the conversation closes
+  (`scope_id = conversation:<id>`). If the handoff message is refused, the grants made for it are
+  revoked.
+- **Shared-memory references** in a handoff are checked against the sender's namespace membership.
+  They grant nothing. The recipient reads through the namespace only if it is a member.
+- **Clock**: the artifact store now follows the runtime clock, so grant expiry is tested by moving
+  time, not by sleeping.

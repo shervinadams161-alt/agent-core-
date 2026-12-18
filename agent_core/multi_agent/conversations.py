@@ -243,10 +243,14 @@ class ConversationStore:
         return int(row["n"]) if row is not None else 0
 
     def conversation_rows(self, conversation_id: str) -> list[dict[str, Any]]:
-        """Every message in a conversation. Callers must check who may read it."""
+        """Every delivered message in a conversation. Callers must check who may read it.
+
+        Denied and expired attempts are excluded. A message that was refused never entered the
+        conversation, so a participant must not see it, even one an outsider addressed here.
+        """
         rows = self._db.query_all(
-            "SELECT * FROM agent_messages WHERE conversation_id = ? ORDER BY created_at, "
-            "message_id",
+            "SELECT * FROM agent_messages WHERE conversation_id = ? "
+            "AND status NOT IN ('denied', 'expired') ORDER BY created_at, message_id",
             (conversation_id,),
         )
         return [dict(row) for row in rows]
@@ -254,11 +258,11 @@ class ConversationStore:
     def visible_to(
         self, agent_id: str, *, conversation_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """Messages an agent may see: those it sent or received.
+        """Messages an agent may see.
 
-        Conversation messages are only ever sent between participants, so this is the same as
-        visibility by participation. With ``conversation_id`` the caller must be a participant
-        of that conversation, otherwise the read is refused.
+        A sender sees every attempt it made, including refused ones. A recipient sees only
+        messages that were accepted for it. Refused and expired attempts never reach a recipient.
+        With ``conversation_id`` the caller must be a participant, otherwise the read is refused.
         """
         if conversation_id is not None:
             conversation = self.get(conversation_id)
@@ -267,17 +271,13 @@ class ConversationStore:
                     "agent is not a participant of this conversation",
                     details={"conversation_id": conversation_id},
                 )
-            rows = self._db.query_all(
-                "SELECT * FROM agent_messages WHERE conversation_id = ? ORDER BY created_at, "
-                "message_id",
-                (conversation_id,),
-            )
-        else:
-            rows = self._db.query_all(
-                "SELECT * FROM agent_messages WHERE sender_id = ? OR recipient_id = ? "
-                "ORDER BY created_at, message_id",
-                (agent_id, agent_id),
-            )
+            return self.conversation_rows(conversation_id)
+        rows = self._db.query_all(
+            "SELECT * FROM agent_messages WHERE sender_id = ? "
+            "OR (recipient_id = ? AND status NOT IN ('denied', 'expired')) "
+            "ORDER BY created_at, message_id",
+            (agent_id, agent_id),
+        )
         return [dict(row) for row in rows]
 
     # ---------------------------------------------------------------- retention

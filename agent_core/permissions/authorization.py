@@ -92,6 +92,18 @@ class AuthorizationPolicy:
         ("GET", "/v1/approvals/{approval_id}/history"): "tasks:read",
         ("POST", "/v1/approvals/{approval_id}/cancel"): "operator:admin",
         ("POST", "/v1/approvals/expire"): "operator:admin",
+        # Peer collaboration. Participation, state, deadlines, and rate limits are enforced by the
+        # bus; these scopes gate the route, and the handlers never accept a caller-chosen role.
+        ("POST", "/v1/conversations"): "supervisor:coordinate",
+        ("GET", "/v1/conversations/{conversation_id}"): "conversation:read",
+        ("POST", "/v1/conversations/{conversation_id}/close"): "supervisor:coordinate",
+        ("POST", "/v1/conversations/{conversation_id}/messages"): "conversation:write",
+        ("GET", "/v1/conversations/{conversation_id}/messages"): "conversation:read",
+        ("POST", "/v1/conversations/{conversation_id}/handoffs"): "conversation:write",
+        ("POST", "/v1/artifacts/{artifact_id}/grants"): "artifact:share",
+        ("DELETE", "/v1/artifacts/{artifact_id}/grants/{agent_id}"): "artifact:share",
+        ("GET", "/v1/artifacts/{artifact_id}"): "artifact:read",
+        ("GET", "/v1/artifacts/{artifact_id}/content"): "artifact:read",
         # Memory
         ("GET", "/v1/memories"): "memory:read",
         ("GET", "/v1/memories/{memory_id}"): "memory:read",

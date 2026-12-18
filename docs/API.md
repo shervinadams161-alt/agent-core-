@@ -1375,3 +1375,95 @@ approval is never rewritten; the call returns `409`.
 
 Expire every pending approval past its deadline. Returns `{"expired": n}`.
 
+
+## Peer collaboration (Mission 4)
+
+Agents collaborate only inside a persisted **conversation**. The Supervisor opens it with named
+participants, a turn budget, and an optional deadline. Participants exchange peer messages in
+it. Every route below is bounded by the participant rule: a non-participant gets `403` whether or
+not the conversation exists, so the response cannot be used to probe for ids. The bus
+(`AgentMessageBus`, backed by `ConversationStore`) enforces participation, open state, deadline,
+turn budget, per-sender rate limit, payload size, and idempotency. The routes add authentication,
+scope, and the artifact lifecycle.
+
+Scopes: `conversation:read`, `conversation:write`, `artifact:read`, `artifact:share`, and
+`supervisor:coordinate` (open and close conversations). Agent tokens need the scope; the operator
+bearer has all of them.
+
+Message statuses on the conversation path: `stored` (accepted; the recipient reads it from the
+transcript), `denied` (refused; visible only to its sender), `expired` (past its deadline; visible
+only to its sender), `duplicate` on the bus only (the HTTP `replayed` flag reports a repeated
+`message_id`).
+
+### `POST /v1/conversations` — supervisor
+
+```json
+{"participants": ["agent-a", "agent-b"], "max_turns": 12, "deadline_at": "2027-01-01T00:00:00Z"}
+```
+
+Returns `201` with `conversation`. At least two participants. Only the supervisor may open one
+(the bus checks the caller id, not the route).
+
+### `GET /v1/conversations/{conversation_id}`
+
+Participant or supervisor. Returns the metadata and turn counts. Non-participant: `403`.
+
+### `POST /v1/conversations/{conversation_id}/close` — supervisor
+
+Body: optional `{"reason"}`. Closed conversations refuse further messages. Closing also revokes
+every artifact grant made for the conversation's handoffs. Returns `closed` and
+`artifact_grants_revoked`.
+
+### `POST /v1/conversations/{conversation_id}/messages` — participant agent (`conversation:write`)
+
+```json
+{"recipient_id": "agent-b", "message_type": "request", "correlation_id": "c-1",
+ "message_id": "m-1", "payload": {"text": "check X"}}
+```
+
+`message_type` is one of `request`, `reply`, `proposal`, `review`, `disagreement`,
+`collaboration`. A handoff uses its own route. `correlation_id` is required (1–128 characters of
+`A-Z a-z 0-9 . _ : -`). `message_id` is an idempotency key unique per sender. Repeating it returns
+the stored outcome with `replayed: true`. Payloads are JSON objects, up to 64 KiB. The bus rate
+limit is 120 messages per sender per minute by default; a refusal is `403` with code
+`delegation_error`. Returns `201` with `message`, `status`, `replayed`, and `reply` when the
+recipient answers in-process.
+
+### `GET /v1/conversations/{conversation_id}/messages`
+
+Participant or supervisor. The delivered transcript, oldest first. Refused and expired attempts
+are excluded.
+
+### `POST /v1/conversations/{conversation_id}/handoffs` — participant agent (`conversation:write`)
+
+```json
+{"recipient_id": "agent-b", "summary": "write the report", "correlation_id": "h-1",
+ "artifact_ids": ["art_..."], "memory_refs": []}
+```
+
+Transfers the conversation to `recipient_id`, who must be a participant. The sender must be able
+to read every artifact it names; the recipient then gets a read grant that ends at the earlier of
+one hour or the conversation deadline, and ends when the conversation closes. Shared-memory
+references are checked against the sender's namespace membership and carried in the payload; they
+grant nothing. If the handoff message is refused, the grants made for it are revoked. Returns
+`201` with the `HANDOFF` message and `artifact_grants`.
+
+### `POST /v1/artifacts/{artifact_id}/grants` — producer agent or operator (`artifact:share`)
+
+```json
+{"agent_id": "agent-b", "expires_at": "2027-01-01T00:00:00Z", "scope_id": "optional"}
+```
+
+Only the producer or the operator may grant. `expires_at` must be in the future. Returns `201`.
+
+### `DELETE /v1/artifacts/{artifact_id}/grants/{agent_id}` — producer agent or operator (`artifact:share`)
+
+Revokes one grant. Returns `{"revoked": true|false}`.
+
+### `GET /v1/artifacts/{artifact_id}` — producer, unexpired grantee, or operator (`artifact:read`)
+
+Returns the artifact reference (id, digest, size, media type, producer, mission).
+
+### `GET /v1/artifacts/{artifact_id}/content` — producer, unexpired grantee, or operator (`artifact:read`)
+
+Returns the reference and `content_base64`. The digest is verified before anything is returned.

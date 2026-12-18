@@ -475,3 +475,46 @@ default-deny: a worker names an allowed capability, and the Supervisor picks the
 recipient. See [`MISSION_WORKERS.md`](MISSION_WORKERS.md) for the lifecycles, endpoints,
 security model, and limitations.
 
+
+## Peer collaboration lifecycle (Mission 4)
+
+The collaboration engine is the existing `AgentMessageBus` with its `ConversationStore`. Nothing
+else routes peer messages. The bus is wired to the store in `bootstrap.py`, so conversations and
+messages persist in the same SQLite database and survive a restart.
+
+Identity and correlation:
+
+- **Agent identity**: the `agent_id` in a scoped token. A token without a scope cannot reach the
+  route.
+- **Conversation identity**: `conversation_id`, created by the supervisor, with a participant
+  list, a turn budget, an optional deadline, and an optional `mission_id`.
+- **Message identity**: `message_id` (idempotency key, unique per sender), `correlation_id`
+  (required), and `conversation_id`.
+
+Lifecycle: `open` (created, participants fixed) → `closed` (supervisor close, or deadline).
+Closing refuses further messages and revokes artifact grants made for handoffs. Terminal
+conversations are kept for audit, not deleted, and the existing `prune` deletes closed
+conversations only.
+
+Permission boundaries (per operation):
+
+| Operation | Caller | Gate |
+| --- | --- | --- |
+| open or close a conversation | supervisor | scope `supervisor:coordinate`; the bus checks the caller is the supervisor |
+| send a peer message | participant agent | scope `conversation:write`; the bus requires both parties to be open participants |
+| read metadata or transcript | participant agent or supervisor | scope `conversation:read`; non-participants get the same `403` as a missing conversation |
+| handoff | participant agent | scope `conversation:write`; recipient must be a participant; sender must be able to read each artifact |
+| grant or revoke an artifact | producer agent or operator | scope `artifact:share`; the store checks the producer |
+| read an artifact | producer, unexpired grantee, or operator | scope `artifact:read`; the store checks the grant and its expiry |
+
+Internal history functions (`AgentMessageBus.history()` and `history_for()`) are not routed. The
+only public read paths are the participant-checked conversation routes.
+
+Peer-message statuses: `stored`, `denied`, `expired`, `rejected`, `duplicate`, and `undelivered`
+(the last only for non-conversation routes). A refused attempt is persisted for its sender only.
+
+Protocol note. The A2A protocol separates a conversation identifier (`contextId`) from a task
+identifier and treats messages as unreliable for critical results, so results travel as artifacts
+(A2A core specification, `a2a-protocol.org/latest/topics/life-of-a-task/`). Our conversations
+follow the same split: a transcript for coordination and artifact references for results. We have
+no task state machine on conversations. See the limitations.

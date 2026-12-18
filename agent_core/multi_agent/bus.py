@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import threading
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from enum import StrEnum
 from typing import Any
@@ -54,6 +54,9 @@ class DeliveryStatus(StrEnum):
     DELIVERED = "delivered"
     REJECTED = "rejected"
     UNDELIVERED = "undelivered"
+    #: A conversation message accepted and kept for its recipient, which reads it from the
+    #: transcript. No in-process handler is needed. Distinct from ``undelivered``.
+    STORED = "stored"
     DENIED = "denied"
     FAILED = "failed"
     DUPLICATE = "duplicate"
@@ -70,6 +73,20 @@ def _past(deadline: str, now: str) -> bool:
     return parse_iso(deadline) <= parse_iso(now)
 
 
+def plain_payload(value: Any) -> Any:
+    """A JSON-ready copy of a frozen payload. Frozen payloads are ``MappingProxyType``, which
+    ``json`` cannot encode, so every durable write goes through here."""
+    if isinstance(value, Mapping):
+        return {str(k): plain_payload(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [plain_payload(v) for v in value]
+    return value
+
+
+def _payload_json(payload: Any) -> str:
+    return json.dumps(plain_payload(payload), sort_keys=True, separators=(",", ":"))
+
+
 def _message_json(message: AgentMessage) -> str:
     return json.dumps(
         {
@@ -77,7 +94,7 @@ def _message_json(message: AgentMessage) -> str:
             "sender_id": message.sender_id,
             "recipient_id": message.recipient_id,
             "message_type": message.message_type.value,
-            "payload": message.payload,
+            "payload": plain_payload(message.payload),
             "correlation_id": message.correlation_id,
             "conversation_id": message.conversation_id,
             "deadline_at": message.deadline_at,
@@ -86,6 +103,22 @@ def _message_json(message: AgentMessage) -> str:
         },
         sort_keys=True,
         separators=(",", ":"),
+    )
+
+
+def _message_from_row(row: Any) -> AgentMessage:
+    """Rebuild a message from a ``agent_messages`` row. The row stores the payload alone."""
+    return AgentMessage(
+        sender_id=row["sender_id"],
+        recipient_id=row["recipient_id"],
+        message_type=MessageType(row["message_type"]),
+        payload=json.loads(row["payload_json"]),
+        correlation_id=row["correlation_id"],
+        message_id=row["message_id"],
+        conversation_id=row["conversation_id"],
+        deadline_at=row["deadline_at"],
+        trace_id=row["trace_id"],
+        created_at=row["created_at"],
     )
 
 
@@ -146,6 +179,10 @@ class AgentMessageBus:
         self._sent_times: dict[str, deque[str]] = defaultdict(deque)
 
     # ----------------------------------------------------------------- routes
+    @property
+    def supervisor_id(self) -> str:
+        return self._supervisor_id
+
     def allow_route(self, sender_id: str, recipient_id: str) -> None:
         with self._lock:
             self._restrict_routes = True
@@ -265,7 +302,11 @@ class AgentMessageBus:
                     )
                 if prior_status is DeliveryStatus.PENDING:
                     raise DelegationError(f"message {message.message_id!r} is already in flight")
-                if prior_status in (DeliveryStatus.DELIVERED, DeliveryStatus.REJECTED):
+                if prior_status in (
+                    DeliveryStatus.DELIVERED,
+                    DeliveryStatus.REJECTED,
+                    DeliveryStatus.STORED,
+                ):
                     self._emit_status(message, DeliveryStatus.DUPLICATE)
                     return prior_reply
 
@@ -288,9 +329,16 @@ class AgentMessageBus:
             handler = self._handlers.get(message.recipient_id)
 
         if handler is None:
+            # A conversation message is kept for the recipient, who reads it from the transcript.
+            # Other routes have no reader, so they stay undelivered.
+            outcome = (
+                DeliveryStatus.STORED
+                if message.conversation_id is not None
+                else DeliveryStatus.UNDELIVERED
+            )
             with self._lock:
-                self._remember(message, DeliveryStatus.UNDELIVERED, None)
-            self._emit_status(message, DeliveryStatus.UNDELIVERED)
+                self._remember(message, outcome, None)
+            self._emit_status(message, outcome)
             return None
 
         try:
@@ -357,17 +405,23 @@ class AgentMessageBus:
         with self._lock:
             if self._store is None:
                 return self.history(agent_id=agent_id)
-            return tuple(
-                _message_from_json(row["payload_json"]) for row in self._rows_for(agent_id)
-            )
+            return tuple(_message_from_row(row) for row in self._rows_for(agent_id))
 
-    def conversation_history(
-        self, requester_id: str, conversation_id: str
-    ) -> tuple[AgentMessage, ...]:
-        """Every message in a conversation: for a participant or the supervisor only."""
+    def conversation_for(self, requester_id: str, conversation_id: str) -> Conversation:
+        """A conversation's metadata, for a participant or the supervisor only.
+
+        A non-participant gets the same ``PermissionDenied`` whether or not the conversation
+        exists, so the reply cannot be used to probe for conversation ids.
+        """
         store = self._require_store()
-        conversation = store.get(conversation_id)
-        if requester_id != self._supervisor_id and not conversation.includes(requester_id):
+        is_supervisor = requester_id == self._supervisor_id
+        try:
+            conversation = store.get(conversation_id)
+        except NotFoundError:
+            if is_supervisor:
+                raise
+            conversation = None
+        if not is_supervisor and (conversation is None or not conversation.includes(requester_id)):
             self._emit_plain(
                 EventType.AGENT_MESSAGE_ACCESS_DENIED,
                 conversation_id,
@@ -378,10 +432,16 @@ class AgentMessageBus:
                 "agent is not a participant of this conversation",
                 details={"conversation_id": conversation_id},
             )
-        return tuple(
-            _message_from_json(row["payload_json"])
-            for row in store.conversation_rows(conversation_id)
-        )
+        assert conversation is not None
+        return conversation
+
+    def conversation_history(
+        self, requester_id: str, conversation_id: str
+    ) -> tuple[AgentMessage, ...]:
+        """Every delivered message in a conversation: for a participant or the supervisor only."""
+        self.conversation_for(requester_id, conversation_id)
+        rows = self._require_store().conversation_rows(conversation_id)
+        return tuple(_message_from_row(row) for row in rows)
 
     # ------------------------------------------------------------- retention
     def prune(self, *, before: str, limit: int = 100) -> int:
@@ -470,7 +530,7 @@ class AgentMessageBus:
                 recipient_id=message.recipient_id,
                 message_type=message.message_type.value,
                 correlation_id=message.correlation_id,
-                payload_json=json.dumps(message.payload, sort_keys=True, separators=(",", ":")),
+                payload_json=_payload_json(message.payload),
                 status=status.value,
                 deadline_at=message.deadline_at,
                 trace_id=message.trace_id,

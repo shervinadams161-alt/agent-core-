@@ -18,17 +18,21 @@ Auth model
 
 from __future__ import annotations
 
+import base64
 import hmac
 import math
+import uuid
 from dataclasses import replace
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .. import __version__
-from ..clock import parse_iso
+from ..clock import format_iso, parse_iso
 from ..errors import (
     AuthenticationError,
     ConfigurationError,
     ConflictError,
+    DelegationError,
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
@@ -36,6 +40,10 @@ from ..errors import (
 from ..events.contracts import AUDIT_CATEGORIES, Event, EventType
 from ..memory.permissions import MemoryActor
 from ..models import Agent, AgentStatus, Approval, ApprovalStatus, Session, Task, TaskStatus
+from ..multi_agent.artifacts import artifact_reference
+from ..multi_agent.bus import plain_payload
+from ..multi_agent.contracts import AgentMessage, MessageType
+from ..multi_agent.conversations import DEFAULT_MAX_TURNS
 from ..multi_agent.decision import DecisionPolicy, DecisionRecord
 from ..multi_agent.model_routing import StepModelPolicy
 from ..multi_agent.review import ReviewPolicy
@@ -285,6 +293,16 @@ def _parse_delegated_step(raw: Any, index: int, *, mission: bool = False) -> Any
         requires_approval=requires_approval,
         allowed_handoffs=allowed_handoffs,
     )
+
+
+_PEER_MESSAGE_TYPES = frozenset(
+    {"request", "reply", "proposal", "review", "disagreement", "collaboration"}
+)
+HANDOFF_GRANT_TTL_SECONDS = 3600
+
+
+def _new_message_id() -> str:
+    return f"m_{uuid.uuid4().hex}"
 
 
 def json_response(body: Any, *, status: int = 200) -> Response:
@@ -2587,6 +2605,288 @@ def build_router(container: Container) -> Router:
         scheduler = _require_service(container.mission_scheduler, "mission_scheduler")
         return json_response(scheduler.status())
 
+    # -- Peer collaboration: conversations, handoffs, artifact grants ----------
+    # Agents collaborate only inside a persisted conversation. Participation, the open state,
+    # deadlines, turn budgets, rate limits, and size limits are enforced by AgentMessageBus.
+    # These handlers add authentication, scope, and the artifact lifecycle around it.
+    def _bus() -> Any:
+        return _require_service(container.agent_bus, "agent_bus")
+
+    def _artifact_store() -> Any:
+        return _require_service(container.artifacts, "artifacts")
+
+    def _reader_id(request: Request) -> str:
+        identity = request.agent_identity
+        return identity.agent_id if identity is not None else _bus().supervisor_id
+
+    def _caller_actor(request: Request) -> MemoryActor:
+        identity = request.agent_identity
+        if identity is None:
+            return MemoryActor.operator()
+        return MemoryActor.agent(identity.agent_id)
+
+    def _conversation_view(conv: Any) -> dict[str, Any]:
+        return {
+            "conversation_id": conv.conversation_id,
+            "created_by": conv.created_by,
+            "participants": list(conv.participants),
+            "status": conv.status,
+            "max_turns": conv.max_turns,
+            "turns_used": conv.turns_used,
+            "turns_left": conv.turns_left,
+            "deadline_at": conv.deadline_at,
+            "close_reason": conv.close_reason,
+            "mission_id": conv.mission_id,
+            "created_at": conv.created_at,
+        }
+
+    def _message_view(msg: Any) -> dict[str, Any]:
+        return {
+            "message_id": msg.message_id,
+            "conversation_id": msg.conversation_id,
+            "sender_id": msg.sender_id,
+            "recipient_id": msg.recipient_id,
+            "message_type": msg.message_type.value,
+            "correlation_id": msg.correlation_id,
+            "payload": plain_payload(msg.payload),
+            "deadline_at": msg.deadline_at,
+            "created_at": msg.created_at,
+        }
+
+    def create_conversation_route(request: Request) -> Response:
+        body = request.json()
+        participants = _body_str_list(body, "participants")
+        if len(participants) < 2:
+            raise ValidationError(
+                "participants must name at least two agents",
+                details={"field": "participants"},
+            )
+        max_turns = body.get("max_turns")
+        if max_turns is not None and (
+            isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1
+        ):
+            raise ValidationError("max_turns must be a positive integer")
+        deadline = _body_str(body, "deadline_at")
+        conv = _bus().create_conversation(
+            created_by=_reader_id(request),
+            participants=participants,
+            max_turns=max_turns if max_turns is not None else DEFAULT_MAX_TURNS,
+            deadline_at=deadline,
+            mission_id=_body_str(body, "mission_id"),
+            trace_id=_trace_id(request),
+        )
+        return json_response({"conversation": _conversation_view(conv)}, status=201)
+
+    def get_conversation_route(request: Request) -> Response:
+        conv = _bus().conversation_for(_reader_id(request), request.params["conversation_id"])
+        return json_response({"conversation": _conversation_view(conv)})
+
+    def close_conversation_route(request: Request) -> Response:
+        conversation_id = request.params["conversation_id"]
+        body = request.json()
+        reason = _body_str(body, "reason", default="closed_by_supervisor") or "closed_by_supervisor"
+        bus = _bus()
+        closed = bus.close_conversation(conversation_id, actor=_reader_id(request), reason=reason)
+        # Artifacts shared for this conversation's handoffs end with it.
+        revoked = _artifact_store().revoke_scope(
+            f"conversation:{conversation_id}",
+            actor=MemoryActor.operator(),
+            trace_id=_trace_id(request),
+        )
+        conv = bus.conversation_for(bus.supervisor_id, conversation_id)
+        return json_response(
+            {
+                "conversation": _conversation_view(conv),
+                "closed": closed,
+                "artifact_grants_revoked": revoked,
+            }
+        )
+
+    def send_message_route(request: Request) -> Response:
+        sender = _worker_agent(request)
+        conversation_id = request.params["conversation_id"]
+        body = request.json()
+        recipient = _body_str(body, "recipient_id")
+        if not recipient:
+            raise ValidationError("recipient_id is required", details={"field": "recipient_id"})
+        raw_type = _body_str(body, "message_type")
+        if raw_type not in _PEER_MESSAGE_TYPES:
+            raise ValidationError(
+                "message_type must be one of " + ", ".join(sorted(_PEER_MESSAGE_TYPES)),
+                details={"field": "message_type"},
+            )
+        payload = body.get("payload", {})
+        if not isinstance(payload, dict):
+            raise ValidationError("payload must be a JSON object", details={"field": "payload"})
+        message = AgentMessage(
+            sender_id=sender,
+            recipient_id=recipient,
+            message_type=MessageType(raw_type),
+            payload=payload,
+            correlation_id=_correlation(body),
+            message_id=_body_str(body, "message_id") or _new_message_id(),
+            trace_id=_trace_id(request),
+            conversation_id=conversation_id,
+            deadline_at=_body_str(body, "deadline_at"),
+        )
+        bus = _bus()
+        replayed = bus.status(message.message_id) is not None
+        reply = bus.send(message)
+        status = bus.status(message.message_id)
+        return json_response(
+            {
+                "message": _message_view(message),
+                "status": status.value if status is not None else None,
+                "replayed": replayed,
+                "reply": _message_view(reply) if reply is not None else None,
+            },
+            status=201,
+        )
+
+    def conversation_messages_route(request: Request) -> Response:
+        rows = _bus().conversation_history(_reader_id(request), request.params["conversation_id"])
+        return json_response(
+            {
+                "conversation_id": request.params["conversation_id"],
+                "messages": [_message_view(m) for m in rows],
+            }
+        )
+
+    def handoff_route(request: Request) -> Response:
+        sender = _worker_agent(request)
+        conversation_id = request.params["conversation_id"]
+        body = request.json()
+        recipient = _body_str(body, "recipient_id")
+        if not recipient:
+            raise ValidationError("recipient_id is required", details={"field": "recipient_id"})
+        summary = _body_str(body, "summary")
+        if summary is None:
+            raise ValidationError("summary is required", details={"field": "summary"})
+        artifact_ids = _body_str_list(body, "artifact_ids")
+        memory_refs = body.get("memory_refs", [])
+        if not isinstance(memory_refs, list) or not all(
+            isinstance(ref, dict) for ref in memory_refs
+        ):
+            raise ValidationError("memory_refs must be a list of references")
+        bus = _bus()
+        conversation = bus.conversation_for(sender, conversation_id)
+        if not conversation.includes(recipient):
+            raise DelegationError("handoff recipient is not a participant of this conversation")
+        # Read access for the recipient is granted only for what the sender can already read.
+        store = _artifact_store()
+        shared = _require_service(container.shared_memory, "shared_memory")
+        now = container.clock.now()
+        expires = format_iso(now + timedelta(seconds=HANDOFF_GRANT_TTL_SECONDS))
+        if conversation.deadline_at is not None:
+            expires = min(expires, conversation.deadline_at)
+        scope = f"conversation:{conversation_id}"
+        references: list[dict[str, Any]] = []
+        granted: list[str] = []
+        try:
+            for artifact_id in artifact_ids:
+                record = store.metadata(artifact_id, actor=MemoryActor.agent(sender))
+                store.grant(
+                    artifact_id,
+                    agent_id=recipient,
+                    actor=MemoryActor.operator(),
+                    trace_id=_trace_id(request),
+                    expires_at=expires,
+                    scope_id=scope,
+                )
+                granted.append(artifact_id)
+                references.append(artifact_reference(record))
+            for ref in memory_refs:
+                shared.read_reference(ref, reader_agent_id=sender)
+            message = AgentMessage(
+                sender_id=sender,
+                recipient_id=recipient,
+                message_type=MessageType.HANDOFF,
+                payload={
+                    "summary": summary,
+                    "artifacts": references,
+                    "memory_refs": memory_refs,
+                },
+                correlation_id=_correlation(body),
+                message_id=_body_str(body, "message_id") or _new_message_id(),
+                trace_id=_trace_id(request),
+                conversation_id=conversation_id,
+                deadline_at=_body_str(body, "deadline_at"),
+            )
+            reply = bus.send(message)
+        except Exception:
+            # The handoff did not reach the recipient, so it must not keep read access.
+            for artifact_id in granted:
+                store.revoke(
+                    artifact_id,
+                    agent_id=recipient,
+                    actor=MemoryActor.operator(),
+                    trace_id=_trace_id(request),
+                )
+            raise
+        status = bus.status(message.message_id)
+        return json_response(
+            {
+                "message": _message_view(message),
+                "status": status.value if status is not None else None,
+                "reply": _message_view(reply) if reply is not None else None,
+                "artifact_grants": [
+                    {"artifact_id": a, "agent_id": recipient, "expires_at": expires}
+                    for a in granted
+                ],
+            },
+            status=201,
+        )
+
+    def grant_artifact_route(request: Request) -> Response:
+        actor = _caller_actor(request)
+        artifact_id = request.params["artifact_id"]
+        body = request.json()
+        agent_id = _body_str(body, "agent_id")
+        if not agent_id:
+            raise ValidationError("agent_id is required", details={"field": "agent_id"})
+        expires = _body_str(body, "expires_at")
+        scope_id = _body_str(body, "scope_id")
+        _artifact_store().grant(
+            artifact_id,
+            agent_id=agent_id,
+            actor=actor,
+            trace_id=_trace_id(request),
+            expires_at=expires,
+            scope_id=scope_id,
+        )
+        return json_response(
+            {"artifact_id": artifact_id, "agent_id": agent_id, "expires_at": expires},
+            status=201,
+        )
+
+    def revoke_artifact_route(request: Request) -> Response:
+        removed = _artifact_store().revoke(
+            request.params["artifact_id"],
+            agent_id=request.params["agent_id"],
+            actor=_caller_actor(request),
+            trace_id=_trace_id(request),
+        )
+        return json_response({"revoked": removed})
+
+    def artifact_metadata_route(request: Request) -> Response:
+        record = _artifact_store().metadata(
+            request.params["artifact_id"], actor=_caller_actor(request)
+        )
+        return json_response({"artifact": artifact_reference(record)})
+
+    def artifact_content_route(request: Request) -> Response:
+        artifact_id = request.params["artifact_id"]
+        actor = _caller_actor(request)
+        store = _artifact_store()
+        record = store.metadata(artifact_id, actor=actor)
+        data = store.read(artifact_id, actor=actor)
+        return json_response(
+            {
+                "artifact": artifact_reference(record),
+                "content_base64": base64.b64encode(data).decode("ascii"),
+            }
+        )
+
     router.add("POST", "/v1/missions", create_mission)
     router.add("GET", "/v1/missions/{mission_id}", get_mission)
     router.add("POST", "/v1/missions/{mission_id}/run", run_mission)
@@ -2604,6 +2904,16 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/approvals/{approval_id}/history", approval_history)
     router.add("POST", "/v1/approvals/{approval_id}/cancel", cancel_approval)
     router.add("POST", "/v1/approvals/expire", expire_approvals)
+    router.add("POST", "/v1/conversations", create_conversation_route)
+    router.add("GET", "/v1/conversations/{conversation_id}", get_conversation_route)
+    router.add("POST", "/v1/conversations/{conversation_id}/close", close_conversation_route)
+    router.add("POST", "/v1/conversations/{conversation_id}/messages", send_message_route)
+    router.add("GET", "/v1/conversations/{conversation_id}/messages", conversation_messages_route)
+    router.add("POST", "/v1/conversations/{conversation_id}/handoffs", handoff_route)
+    router.add("POST", "/v1/artifacts/{artifact_id}/grants", grant_artifact_route)
+    router.add("DELETE", "/v1/artifacts/{artifact_id}/grants/{agent_id}", revoke_artifact_route)
+    router.add("GET", "/v1/artifacts/{artifact_id}", artifact_metadata_route)
+    router.add("GET", "/v1/artifacts/{artifact_id}/content", artifact_content_route)
     router.add("GET", "/v1/evaluation/report", evaluation_report)
     router.add("GET", "/v1/budget/report", budget_report)
     router.add("PUT", "/v1/budget/scopes/{scope_key}", put_budget_scope)

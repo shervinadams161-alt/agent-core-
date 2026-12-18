@@ -521,3 +521,21 @@ The following authorization and token-handling hardening controls are enforced a
   re-dispatched.
 - Full details and tests: [`MISSION_WORKERS.md`](MISSION_WORKERS.md).
 
+
+## Peer collaboration (Mission 4)
+
+- **Participation is the access rule.** Only the supervisor opens conversations. Only a
+  participant reads a conversation or sends into it. A non-participant gets the same `403` for a
+  missing conversation and for one it is not in, so ids cannot be probed.
+- **Refused attempts stay private.** A message the bus refuses is stored only for its sender. It
+  never appears in a participant's transcript or in a recipient's history. This was a defect: a
+  refused outsider message had been visible to the participants (fixed, regression tests in
+  `tests/unit/test_peer_collaboration.py`).
+- **No caller-chosen roles.** The handlers never accept a role or a sender id. The sender is the
+  authenticated agent. The supervisor is the bus's configured supervisor id, checked by the bus.
+- **Artifacts are read only through a grant.** A grant can be revoked, expires, and ends with its
+  conversation. A refused handoff leaves no grant.
+- **Limits.** Payloads are capped at 64 KiB. Each sender is rate-limited (120 per minute by
+  default). Turn budgets and deadlines bound each conversation.
+- **Not yet covered.** An agent token whose agent id is literally `supervisor` would be treated as
+  the supervisor. Agent registration does not yet reserve that name. See the limitations.

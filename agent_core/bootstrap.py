@@ -30,6 +30,7 @@ from .memory.service import MemoryService
 from .memory.store import MemoryStore
 from .multi_agent import AgentMessageBus, CapabilityRegistry, MissionStore, SupervisorAgent
 from .multi_agent.artifacts import ArtifactStore
+from .multi_agent.conversations import ConversationStore
 from .multi_agent.missions import MissionService
 from .multi_agent.requests import MissionRequestStore
 from .multi_agent.scheduler import MissionScheduler, SchedulerConfig
@@ -537,12 +538,21 @@ def build_container(
     )
     capability_registry = CapabilityRegistry()
     # Default-deny: a sender may reach only the workers the supervisor registers.
-    agent_bus = AgentMessageBus(events=events, default_deny=True)
+    # Conversations persist in the same database, so peer history survives a restart.
+    conversation_store = ConversationStore(db, now=lambda: format_iso(clock.now()))
+    agent_bus = AgentMessageBus(
+        events=events,
+        default_deny=True,
+        store=conversation_store,
+        clock=lambda: format_iso(clock.now()),
+    )
     artifact_store = ArtifactStore(
         db,
         settings.artifact_root,
         max_bytes=settings.artifact_max_bytes,
         events=events,
+        # Grant expiry must follow the same clock as the rest of the runtime.
+        clock=lambda: clock.now(),
     )
     mission_store = MissionStore(db, resume_max_age_seconds=settings.mission_resume_max_age_seconds)
     supervisor = SupervisorAgent(
