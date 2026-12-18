@@ -80,8 +80,15 @@ The **deep-integration layer** adds a bounded reasoning engine
 evaluate → replan within configured limits), a persisted workflow engine
 (`agent_core/workflow/`: DAG steps with cooperative timeout/cancellation and
 crash recovery), an operator-triggered multi-agent supervisor
-(`agent_core/multi_agent/`: capability discovery, route-authorized message
-bus, delegated steps verified and failed over; `POST /v1/supervisor/coordinate`),
+(`agent_core/multi_agent/`: capability discovery with capacity reservation and
+health cooldowns, route-authorized idempotent message bus, dependency-ordered
+delegated steps with output contracts, deadlines, and failover only before a
+worker starts or for idempotent steps; `POST /v1/supervisor/coordinate`,
+`GET /v1/supervisor/roster`; durable missions with checkpoints and resume in the
+library, supervisor dispatch and attempt budgets, approval gates for delegated
+steps, clarification and handoff round-trips, namespaced shared memory and
+content-addressed artifacts, evidence comparison and weighted consensus, and
+coordination metrics; see `docs/MULTI_AGENT_ARCHITECTURE.md`),
 scoped HMAC-SHA256 per-agent tokens with an explicit route→scope policy
 (`POST /v1/tokens`), hybrid memory retrieval (BM25 plus a local
 feature-hashing embedding), and a persistent provider budget ledger.
@@ -120,11 +127,12 @@ curl -s -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" http://127.0.0.1:8430/v
 With `AGENT_CORE_API_TOKEN` set, every non-public route requires
 `Authorization: Bearer <token>`. Without a token the server refuses to bind
 any non-loopback address. `AGENT_CORE_OPERATOR_KEY` (sent as `X-Operator-Key`)
-is required for the thirteen operator-only routes — permission and
-model-config changes, agent shutdown, session expiry, task recovery, worker
-start/stop, approval decisions, tool enable/disable, the audit trail, token
-issuance, supervisor coordination and the budget-ledger reset — setting it is
-optional; it is **disabled** when unset.
+is required for the 28 operator-only routes (`auth=operator` in the OpenAPI
+spec, each calling `require_operator`) — permission and model-config changes,
+agent shutdown, session expiry, task recovery, worker start/stop, approval
+decisions, tool enable/disable, the audit trail, token issuance, mission
+scheduler and report, and the budget-ledger reset. Setting it is optional; it
+is **disabled** when unset.
 `AGENT_CORE_ENV=production` makes both mandatory, refuses `DEBUG` logging and
 never registers the implicit mock provider. Every response carries an
 `X-Request-Id` (yours when it is well formed, otherwise generated).
@@ -193,7 +201,8 @@ agent_core/
                    reasoning-orchestration bridge
   workflow/        DAG workflow spec, persisted workflow engine (cooperative timeout/cancel,
                    crash recovery), task-backed dispatch
-  multi_agent/     capability registry, route-authorized agent message bus, supervisor
+  multi_agent/     capability registry (capacity, health), route-authorized idempotent message bus,
+                   supervisor, durable missions, approval gates, shared memory, artifacts, consensus
   lifecycle/       explicit state machines for agents, sessions, tasks
   bootstrap.py     composition root (dependency injection)
   config.py        typed env configuration with safe defaults and validation
@@ -308,6 +317,9 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | local setup, tests, CI, conventions |
 | [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | provider integration guide (mock + Anthropic + Gemini, adding a provider) |
 | [`docs/GEMINI.md`](docs/GEMINI.md) | Google Gemini / AI Studio setup, key + model config, opt-in real tests, limits, rotation |
+| [`docs/MULTI_AGENT_ACCEPTANCE.md`](docs/MULTI_AGENT_ACCEPTANCE.md) | Mission 7 acceptance matrix: requirements mapped to code and tests, with live-provider and process-level status |
+| [`docs/MISSION6_ACCEPTANCE_MATRIX.md`](docs/MISSION6_ACCEPTANCE_MATRIX.md) | Mission 6 matrix: observability, reporting and documentation, each requirement mapped to code, route, test and status |
+| [`docs/DISTRIBUTED_TRANSPORT.md`](docs/DISTRIBUTED_TRANSPORT.md) | durable fenced transport, node bindings, and mission delivery to nodes on one host (local adapter; HTTP node surface, remote storage, and production brokers not built) |
 | [`docs/ROUTING.md`](docs/ROUTING.md) | model routing guide (selection, capabilities, fallback, explanations) |
 | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | configuration reference (all environment variables) |
 | [`docs/REQUEST_LIFECYCLE.md`](docs/REQUEST_LIFECYCLE.md) | end-to-end request lifecycle for model tasks |
@@ -317,7 +329,16 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/REPOSITORY_INVESTIGATION.md`](docs/REPOSITORY_INVESTIGATION.md) | baseline investigation: architecture, findings and evidence |
 | [`docs/TECHNICAL_RESEARCH.md`](docs/TECHNICAL_RESEARCH.md) | technical research behind the remediation decisions |
 | [`docs/REMEDIATION_PLAN.md`](docs/REMEDIATION_PLAN.md) | remediation plan, executed changes and verification |
-| [`docs/PLANNING_ENGINE.md`](docs/PLANNING_ENGINE.md) | multi-step planning engine: verified DAG plans, deterministic verifier, bounded repair, gates, API |
+| [`docs/PLANNING_ENGINE.md`](docs/PLANNING_ENGINE.md) | multi-step planning engine: verified DAG plans, deterministic verifier, bounded repair, gates, API; `execution_mode = "mission"` runs a plan as one durable mission (implemented, HTTP-integrated, process-tested; see the limitations in [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md)) |
+| [`docs/MULTI_AGENT_ARCHITECTURE.md`](docs/MULTI_AGENT_ARCHITECTURE.md) | multi-agent coordination: lifecycle, selection, capacity, failure rules, verification, limits and known gaps |
+| [`docs/ARTIFACTS_AND_SHARED_MEMORY.md`](docs/ARTIFACTS_AND_SHARED_MEMORY.md) | namespaced shared memory and the artifact store: storage contracts, access model, lifecycle, migration 13, acceptance matrix and limits |
+| [`docs/RECOVERY.md`](docs/RECOVERY.md) | mission checkpoints (schema v2), crash recovery, idempotency keys, uncertain-outcome reconciliation, recovery history, and the test split (process-level vs simulated) |
+| [`docs/RECOVERY_OPERATIONS.md`](docs/RECOVERY_OPERATIONS.md) | operator runbook: reconciling uncertain steps, resuming, investigating refusals, stale budget reservations, retention |
+| [`docs/MISSION_WORKERS.md`](docs/MISSION_WORKERS.md) | external-worker missions over HTTP: assignments, clarifications, handoffs, approvals, lifecycle diagrams, failure semantics, limitations |
+| [`docs/MULTI_AGENT_RUNTIME.md`](docs/MULTI_AGENT_RUNTIME.md) | how the supervisor is wired to AgentService, TaskService, SequentialRuntime, planning, and the API |
+| [`docs/BUDGET_ACCOUNTING.md`](docs/BUDGET_ACCOUNTING.md) | scoped token and cost accounting: exact decimal cost, versioned pricing, separate input and output limits, reserve/commit/release/reconcile, usage-source labelling, Supervisor budget gate |
+| [`docs/MULTI_AGENT_DECISIONS.md`](docs/MULTI_AGENT_DECISIONS.md) | evidence validation, correlated voting, conflicts, research rounds, and verdicts for coordinated missions (library-level) |
+| [`docs/MULTI_AGENT_RESEARCH.md`](docs/MULTI_AGENT_RESEARCH.md) | research sources, selected and rejected patterns, and their implications for Agent Core |
 | [`docs/REASONING_RESEARCH.md`](docs/REASONING_RESEARCH.md) | research synthesis, architecture decision, implementation boundaries and verification limitations |
 | [`docs/ADVANCED_ARCHITECTURE.md`](docs/ADVANCED_ARCHITECTURE.md) | integrated architecture map, reliability invariants, crash windows, and external-research traceability |
 
@@ -341,6 +362,9 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 - [Reasoning Engine](docs/REASONING_ENGINE.md)
 - [Memory Architecture](docs/MEMORY_ARCHITECTURE.md)
 - [Multi-Agent Architecture](docs/MULTI_AGENT_ARCHITECTURE.md)
+- [Artifacts and Shared Memory](docs/ARTIFACTS_AND_SHARED_MEMORY.md)
+- [Multi-Agent Decisions](docs/MULTI_AGENT_DECISIONS.md)
+- [Budget Accounting](docs/BUDGET_ACCOUNTING.md)
 - [Orchestration Architecture](docs/ORCHESTRATION_ARCHITECTURE.md)
 - [Provider Runtime](docs/PROVIDER_RUNTIME.md)
 - [Security Review](docs/SECURITY_REVIEW.md)

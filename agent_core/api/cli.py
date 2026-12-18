@@ -85,6 +85,8 @@ def _serve(args: argparse.Namespace) -> int:
     host, port = server.address
     if settings.worker_enabled and container.worker is not None:
         container.worker.start()
+    if settings.mission_scheduler_enabled and container.mission_scheduler is not None:
+        container.mission_scheduler.start()
     print(
         json.dumps(
             {
@@ -95,15 +97,26 @@ def _serve(args: argparse.Namespace) -> int:
                 "auth_enforced": bool(settings.api_token),
                 "operator_actions_enabled": bool(settings.operator_key),
                 "worker_enabled": bool(settings.worker_enabled),
+                "mission_scheduler_enabled": bool(settings.mission_scheduler_enabled),
             }
         ),
         flush=True,
     )
+
+    def _request_stop(signum: int, _frame: object) -> None:
+        # Runs inside serve_forever, so shutdown() must be called from another thread or it
+        # would wait on itself. serve_forever then returns and the finally block below runs.
+        print(json.dumps({"event": "server.stopping", "signal": signum}), flush=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _request_stop)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print(json.dumps({"event": "server.stopping"}), flush=True)
     finally:
+        if container.mission_scheduler is not None:
+            container.mission_scheduler.stop()
         if container.worker is not None:
             container.worker.stop()
         server.shutdown()

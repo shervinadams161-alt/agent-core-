@@ -502,3 +502,102 @@ class TestBudgetResetEndpoint:
         audit = _call(server, "GET", "/v1/audit?category=budget", headers=OPERATOR)
         assert audit.status == 200
         assert [event["type"] for event in audit.body["events"]] == ["budget.reset"]
+
+
+class TestBudgetReportEndpoint:
+    URL = "/v1/budget/report"
+
+    def test_requires_the_operator_key(self, server: ApiServer) -> None:
+        response = _call(server, "GET", self.URL, headers=AUTH)
+        assert response.status == 401
+
+    def test_report_separates_provider_and_estimated_usage(
+        self, server: ApiServer, container: Container
+    ) -> None:
+        assert container.budget_ledger is not None
+        ledger = container.budget_ledger
+        ledger.reserve("req_report_provider", tokens=20, cost_usd="0.02")
+        ledger.commit(
+            "req_report_provider",
+            actual_tokens=20,
+            actual_cost_usd="0.02",
+            usage_source="provider",
+        )
+        ledger.reserve("req_report_estimated", tokens=10, cost_usd="0.01")
+        ledger.commit(
+            "req_report_estimated",
+            actual_tokens=10,
+            estimated_cost_usd="0.01",
+            usage_source="estimated",
+        )
+        response = _call(server, "GET", self.URL, headers=OPERATOR)
+        assert response.status == 200
+        body = response.body
+        assert body["usage_sources"] == {"provider": 1, "estimated": 1, "unknown": 0}
+        # Both calls are spend: 0.02 provider-reported plus 0.01 estimated.
+        assert body["global"]["snapshot"]["used_cost_decimal"] == "0.03000000"
+        assert body["global"]["snapshot"]["reported_actual_cost_usd"] == 0.02
+        assert body["global"]["snapshot"]["estimated_cost_usd"] == 0.03
+        assert body["global"]["snapshot"]["estimated_usage_requests"] == 1
+        assert "scopes" in body and "by_provider_model" in body and "warnings" in body
+
+
+class TestBudgetScopeEndpoint:
+    def _url(self, scope: str) -> str:
+        return f"/v1/budget/scopes/{scope}"
+
+    def test_requires_the_operator_key(self, server: ApiServer) -> None:
+        response = _call(
+            server,
+            "PUT",
+            self._url("agent:a1"),
+            body={"reason": "cap", "max_total_tokens": 10},
+            headers=AUTH,
+        )
+        assert response.status == 401
+
+    def test_reason_is_required(self, server: ApiServer) -> None:
+        response = _call(
+            server,
+            "PUT",
+            self._url("agent:a1"),
+            body={"max_total_tokens": 10},
+            headers=OPERATOR,
+        )
+        assert response.status == 400
+        assert response.body["error"]["details"]["field"] == "reason"
+
+    def test_invalid_limits_are_rejected_with_a_validation_error(self, server: ApiServer) -> None:
+        for bad in ({"max_total_tokens": -1}, {"max_cost_usd": "nan"}, {"max_input_tokens": True}):
+            response = _call(
+                server,
+                "PUT",
+                self._url("agent:a1"),
+                body={"reason": "cap", **bad},
+                headers=OPERATOR,
+            )
+            assert response.status == 400, bad
+
+    def test_limit_is_stored_audited_and_enforced_on_the_next_reservation(
+        self, server: ApiServer, container: Container
+    ) -> None:
+        assert container.budget_ledger is not None
+        response = _call(
+            server,
+            "PUT",
+            self._url("agent:cap-1"),
+            body={"reason": "daily cap", "max_total_tokens": 5, "max_cost_usd": "0.25"},
+            headers=OPERATOR,
+        )
+        assert response.status == 200
+        assert response.body["limit"]["max_total_tokens"] == 5
+        assert response.body["limit"]["max_cost_usd"] == "0.25000000"
+
+        audit = [e for e in container.budget_ledger.audit_log() if e["action"] == "limit_set"]
+        assert audit and audit[0]["reason"] == "daily cap"
+
+        from agent_core.errors import BudgetExceededError
+
+        with __import__("pytest").raises(BudgetExceededError) as refused:
+            container.budget_ledger.reserve("req_cap_1", tokens=6, scopes=["agent:cap-1"])
+        assert refused.value.details["scope_key"] == "agent:cap-1"

@@ -31,10 +31,12 @@ Guarantees
 
 from __future__ import annotations
 
+import contextlib
 import math
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any
 
 from ..errors import (
@@ -63,6 +65,10 @@ from .intelligence import (
     PricingCatalog,
     ProviderPerformanceTracker,
     UsageRecord,
+    money_str,
+    quantize_cost,
+    scope_key,
+    to_decimal,
 )
 from .registry import ProviderRegistry
 from .retry import run_with_retries
@@ -96,6 +102,184 @@ def _request_agent_id(request: ModelRequest) -> str | None:
     return normalized or None
 
 
+_SCOPE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("agent_id", "agent"),
+    ("task_id", "task"),
+    ("role", "role"),
+    ("supervisor_id", "supervisor"),
+    ("coordination_id", "coordination"),
+    ("mission_id", "mission"),
+)
+
+
+def _request_scopes(request: ModelRequest, provider: str) -> tuple[str, ...]:
+    """Budget scope keys for one call: provider plus any identifiers in metadata.
+
+    Identifiers that are not safe scope identifiers are skipped (never truncated).
+    """
+    keys: list[str] = []
+    metadata = request.metadata if isinstance(request.metadata, dict) else {}
+    for field_name, kind in _SCOPE_FIELDS:
+        value = metadata.get(field_name)
+        if isinstance(value, str) and value.strip():
+            try:
+                keys.append(scope_key(kind, value.strip()))
+            except ValueError:
+                continue
+    with contextlib.suppress(ValueError):
+        keys.append(scope_key("provider", provider))
+    return tuple(sorted(set(keys)))
+
+
+@dataclass(frozen=True, slots=True)
+class _Settlement:
+    """Normalised, labelled outcome of one provider call (for ledger and response)."""
+
+    usage: ModelUsage
+    usage_source: str
+    pricing_version: str | None
+    pricing_status: str
+    cost_status: str
+    cost_known: bool
+    estimated_cost: Decimal | None
+    actual_cost: Decimal | None
+    input_tokens: int
+    output_tokens: int
+    cached_input_tokens: int
+    total_tokens: int
+
+    def commit_kwargs(self, request: ModelRequest, provider: str, model: str) -> dict[str, Any]:
+        return {
+            "actual_tokens": self.total_tokens,
+            "actual_input_tokens": self.input_tokens,
+            "actual_output_tokens": self.output_tokens,
+            "actual_cost_usd": self.actual_cost,
+            "estimated_cost_usd": self.estimated_cost,
+            "cost_known": self.cost_known,
+            "cached_input_tokens": self.cached_input_tokens,
+            "usage_source": self.usage_source,
+            "pricing_version": self.pricing_version,
+            "pricing_status": self.pricing_status,
+            "scopes": _request_scopes(request, provider),
+            "provider": provider,
+            "model": model,
+            "usage_record": UsageRecord(
+                request_id=request.request_id,
+                provider=provider,
+                model=model,
+                input_tokens=self.input_tokens,
+                output_tokens=self.output_tokens,
+                cached_input_tokens=self.cached_input_tokens,
+                total_tokens=self.total_tokens,
+                pricing_version=self.pricing_version,
+                estimated_cost_usd=float(self.estimated_cost)
+                if self.estimated_cost is not None
+                else None,
+                actual_cost_usd=float(self.actual_cost) if self.actual_cost is not None else None,
+                cost_known=self.cost_known,
+                cost_status=self.cost_status,
+                agent_id=_request_agent_id(request),
+                usage_source=self.usage_source,
+                pricing_status=self.pricing_status,
+                scopes=_request_scopes(request, provider),
+                estimated_cost_decimal=money_str(self.estimated_cost)
+                if self.estimated_cost is not None
+                else None,
+                actual_cost_decimal=money_str(self.actual_cost)
+                if self.actual_cost is not None
+                else None,
+            ),
+        }
+
+
+def _settle_usage(
+    usage: ModelUsage,
+    *,
+    request: ModelRequest,
+    provider: str,
+    model: str,
+    estimated_input_tokens: int,
+    content: str,
+    capabilities: Any | None,
+    pricing: PricingCatalog,
+) -> _Settlement:
+    """Label and price one call's usage.
+
+    Provider-reported counts are used as given and labelled ``provider``.  When the
+    provider reports no counts, locally estimated counts are used and labelled
+    ``estimated`` so they are never presented as provider-confirmed.  Cost comes
+    from a provider-reported actual when present, else from the versioned catalog
+    (or the model spec), else it is unknown.  Nothing is fabricated.
+    """
+    reported_in = _non_negative_int(usage.input_tokens)
+    reported_out = _non_negative_int(usage.output_tokens)
+    reported_total = _non_negative_int(usage.total_tokens)
+    reported_cached = _non_negative_int(usage.cached_input_tokens)
+    if reported_in or reported_out or reported_total:
+        source = "estimated" if usage.usage_source == "estimated" else "provider"
+        in_tok = reported_in
+        out_tok = reported_out
+        if reported_total > in_tok + out_tok:
+            # Provider gave a total with no split: attribute the rest to output.
+            out_tok = reported_total - in_tok
+        total = in_tok + out_tok
+    else:
+        source = "estimated"
+        in_tok = estimated_input_tokens
+        out_tok = estimate_tokens(content) if content else 0
+        total = in_tok + out_tok
+    cached = min(reported_cached, in_tok)
+
+    quote = pricing.price(
+        provider,
+        model,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cached_input_tokens=cached,
+        fallback_capabilities=capabilities,
+    )
+    supplied_actual = _non_negative_cost(usage.actual_cost_usd)
+    supplied_estimate = _non_negative_cost(usage.estimated_cost_usd)
+    actual: Decimal | None = None
+    if supplied_actual is not None:
+        actual = quantize_cost(to_decimal(supplied_actual, field="actual_cost_usd"))
+    estimated: Decimal | None = quote.cost_usd
+    pricing_status = quote.pricing_status
+    pricing_version = quote.pricing_version
+    if estimated is None and supplied_estimate is not None:
+        estimated = quantize_cost(to_decimal(supplied_estimate, field="estimated_cost_usd"))
+        pricing_status = "provider_reported"
+        pricing_version = usage.pricing_version
+    if actual is None:
+        cost_status = "estimated" if estimated is not None else "unknown"
+    else:
+        cost_status = "actual_reported"
+    cost_known = cost_status != "unknown"
+    final_usage = ModelUsage(
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cached_input_tokens=cached,
+        estimated_cost_usd=float(estimated) if estimated is not None else None,
+        actual_cost_usd=float(actual) if actual is not None else None,
+        pricing_version=pricing_version,
+        usage_source=source,
+    )
+    return _Settlement(
+        usage=final_usage,
+        usage_source=source,
+        pricing_version=pricing_version,
+        pricing_status=pricing_status,
+        cost_status=cost_status,
+        cost_known=cost_known,
+        estimated_cost=estimated,
+        actual_cost=actual,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cached_input_tokens=cached,
+        total_tokens=total,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class FallbackPolicy:
     """Explicit fallback configuration.  Empty by default — no silent substitution."""
@@ -117,12 +301,32 @@ class FallbackPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class RouteConstraints:
+    """Per-request limits checked during planning, before any provider is called.
+
+    ``max_estimated_cost_usd`` is compared with a pre-call estimate (declared input tokens plus
+    the requested output cap, priced with the model's declared rates). A candidate whose price
+    is not declared cannot be checked against a cap, so it is rejected with ``pricing_unknown``
+    instead of being assumed affordable.
+    """
+
+    max_estimated_cost_usd: Decimal | None = None
+    require_known_pricing: bool = False
+
+    @property
+    def prices_matter(self) -> bool:
+        return self.max_estimated_cost_usd is not None or self.require_known_pricing
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateEvaluation:
     provider: str
     model: str
     source: str  # "requested" | "agent_preference" | "default" | "fallback"
     compatible: bool
     reasons: tuple[str, ...] = ()
+    #: Pre-call cost estimate as a decimal string, when constraints asked for one.
+    estimated_cost_usd: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +335,7 @@ class CandidateEvaluation:
             "source": self.source,
             "compatible": self.compatible,
             "reasons": list(self.reasons),
+            "estimated_cost_usd": self.estimated_cost_usd,
         }
 
 
@@ -299,7 +504,11 @@ class ModelRouter:
                 return auto_provider, model, "default"
         return None, None, "default"
 
-    def _candidate_list(self, request: ModelRequest) -> list[tuple[str, str, str]]:
+    def _candidate_list(
+        self,
+        request: ModelRequest,
+        extra_fallback: tuple[tuple[str, str], ...] = (),
+    ) -> list[tuple[str, str, str]]:
         provider, model, source = self._requested_identity(request)
         candidates: list[tuple[str, str, str]] = []
         seen: set[tuple[str, str]] = set()
@@ -327,9 +536,18 @@ class ModelRouter:
                     add(name, model, source)
         for fb_provider, fb_model in self._fallback.candidates:
             add(fb_provider, fb_model, "fallback")
+        # A request's own chain is explicit too: it is only tried after the requested model.
+        for fb_provider, fb_model in extra_fallback:
+            add(fb_provider, fb_model, "fallback")
         return candidates
 
-    def _evaluate(self, provider: str, model: str, request: ModelRequest) -> list[str]:
+    def _evaluate(
+        self,
+        provider: str,
+        model: str,
+        request: ModelRequest,
+        constraints: RouteConstraints | None = None,
+    ) -> list[str]:
         """Return the list of reasons this candidate cannot serve the request."""
         reasons: list[str] = []
         try:
@@ -357,14 +575,64 @@ class ModelRouter:
             reasons.append(
                 f"max_output_tokens_exceeds_model_limit:{request.max_output_tokens}>{caps.max_output_tokens}"
             )
+        if constraints is not None and constraints.prices_matter:
+            reasons.extend(self._cost_reasons(caps, request, constraints))
         _ = config
         return reasons
 
-    def plan(self, request: ModelRequest) -> RoutingDecision:
-        """Compute the routing decision without calling any provider."""
+    @staticmethod
+    def _estimate_cost(caps: ModelCapabilities, request: ModelRequest) -> Decimal | None:
+        """Pre-call estimate from declared rates. ``None`` when either rate is undeclared."""
+        if caps.input_cost_per_1k_tokens is None or caps.output_cost_per_1k_tokens is None:
+            return None
+        rate_in = to_decimal(caps.input_cost_per_1k_tokens, field="input_cost_per_1k_tokens")
+        rate_out = to_decimal(caps.output_cost_per_1k_tokens, field="output_cost_per_1k_tokens")
+        total = (
+            Decimal(request.estimated_input_tokens()) * rate_in
+            + Decimal(request.max_output_tokens) * rate_out
+        ) / Decimal(1000)
+        return quantize_cost(total)
+
+    @classmethod
+    def _cost_reasons(
+        cls,
+        caps: ModelCapabilities,
+        request: ModelRequest,
+        constraints: RouteConstraints,
+    ) -> list[str]:
+        estimate = cls._estimate_cost(caps, request)
+        if estimate is None:
+            return ["pricing_unknown"]
+        limit = constraints.max_estimated_cost_usd
+        if limit is not None and estimate > limit:
+            return [f"estimated_cost_exceeds_limit:{money_str(estimate)}>{money_str(limit)}"]
+        return []
+
+    def plan(
+        self,
+        request: ModelRequest,
+        *,
+        fallback: tuple[tuple[str, str], ...] = (),
+        constraints: RouteConstraints | None = None,
+    ) -> RoutingDecision:
+        """Compute the routing decision without calling any provider.
+
+        Order: the requested model, then the configured fallback chain, then ``fallback`` (this
+        request's explicit chain). ``constraints`` adds cost checks per candidate. Calling
+        without them behaves exactly as before.
+        """
         evaluations: list[CandidateEvaluation] = []
-        for provider, model, source in self._candidate_list(request):
-            reasons = self._evaluate(provider, model, request)
+        for provider, model, source in self._candidate_list(request, fallback):
+            reasons = self._evaluate(provider, model, request, constraints)
+            estimate: str | None = None
+            if constraints is not None and constraints.prices_matter:
+                try:
+                    caps = self._registry.capabilities(provider, model)
+                except Exception:
+                    caps = None
+                if caps is not None:
+                    value = self._estimate_cost(caps, request)
+                    estimate = None if value is None else money_str(value)
             evaluations.append(
                 CandidateEvaluation(
                     provider=provider,
@@ -372,6 +640,7 @@ class ModelRouter:
                     source=source,
                     compatible=not reasons,
                     reasons=tuple(reasons),
+                    estimated_cost_usd=estimate,
                 )
             )
         for evaluation in evaluations:
@@ -460,6 +729,17 @@ class ModelRouter:
         except Exception:
             return self._retry_policy
 
+    def _log_budget_warnings(
+        self, request: ModelRequest, warnings: tuple[dict[str, Any], ...]
+    ) -> None:
+        """Surface limits that are close to exhaustion (before any refusal)."""
+        for warning in warnings:
+            self._log.warning(
+                "router.budget_warning",
+                request_id=request.request_id,
+                **warning,
+            )
+
     def generate(self, request: ModelRequest, *, trace: TraceContext | None = None) -> RoutedResult:
         """Route, call the provider with bounded retries, and fall back explicitly."""
         decision = self.plan(request)
@@ -518,7 +798,7 @@ class ModelRouter:
             model_caps = spec_obj.capabilities if spec_obj is not None else None
             est_in_tokens = request.estimated_input_tokens()
             est_out_tokens = max(1, _non_negative_int(request.max_output_tokens) or 256)
-            est_cost, est_pricing_ver = self._pricing.calculate_cost(
+            quote = self._pricing.price(
                 candidate.provider,
                 candidate.model,
                 input_tokens=est_in_tokens,
@@ -526,12 +806,19 @@ class ModelRouter:
                 fallback_capabilities=model_caps,
             )
             if self._budget_ledger is not None:
-                self._budget_ledger.reserve(
+                # Raises BudgetExceededError before any provider call when a limit is hit.
+                warnings = self._budget_ledger.reserve(
                     res_id,
                     tokens=est_in_tokens + est_out_tokens,
-                    cost_usd=est_cost,
-                    cost_known=(est_cost is not None),
+                    input_tokens=est_in_tokens,
+                    output_tokens=est_out_tokens,
+                    cost_usd=quote.cost_usd,
+                    cost_known=quote.known,
+                    scopes=_request_scopes(request, candidate.provider),
+                    provider=candidate.provider,
+                    model=candidate.model,
                 )
+                self._log_budget_warnings(request, warnings)
             try:
                 with span_cm:
                     response, outcome = run_with_retries(
@@ -551,72 +838,22 @@ class ModelRouter:
                         succeeded=True,
                         latency_ms=lat_ms,
                     )
-                in_tok = _non_negative_int(response.usage.input_tokens)
-                out_tok = _non_negative_int(response.usage.output_tokens)
-                cached_tok = _non_negative_int(response.usage.cached_input_tokens)
-                if in_tok == 0 and out_tok == 0:
-                    in_tok = est_in_tokens
-                    out_tok = estimate_tokens(response.content) if response.content else 0
-                actual_tok = _non_negative_int(response.usage.total_tokens) or (in_tok + out_tok)
-                supplied_actual = _non_negative_cost(response.usage.actual_cost_usd)
-                supplied_estimate = _non_negative_cost(response.usage.estimated_cost_usd)
-                calculated_estimate, pricing_version = self._pricing.calculate_cost(
-                    candidate.provider,
-                    candidate.model,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    cached_input_tokens=cached_tok,
-                    fallback_capabilities=model_caps,
+                settled = _settle_usage(
+                    response.usage,
+                    request=request,
+                    provider=candidate.provider,
+                    model=candidate.model,
+                    estimated_input_tokens=est_in_tokens,
+                    content=response.content,
+                    capabilities=model_caps,
+                    pricing=self._pricing,
                 )
-                estimated_cost = (
-                    calculated_estimate if calculated_estimate is not None else supplied_estimate
-                )
-                pricing_version = (
-                    pricing_version or response.usage.pricing_version or est_pricing_ver
-                )
-                cost_status = (
-                    "actual_reported"
-                    if supplied_actual is not None
-                    else "estimated"
-                    if estimated_cost is not None
-                    else "unknown"
-                )
-                response = replace(
-                    response,
-                    usage=replace(
-                        response.usage,
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                        cached_input_tokens=cached_tok,
-                        estimated_cost_usd=estimated_cost,
-                        actual_cost_usd=supplied_actual,
-                        pricing_version=pricing_version,
-                    ),
-                )
-                cost_known = cost_status != "unknown"
+                response = replace(response, usage=settled.usage)
+                pricing_version = settled.pricing_version
                 if self._budget_ledger is not None:
-                    usage_rec = UsageRecord(
-                        request_id=request.request_id,
-                        provider=candidate.provider,
-                        model=candidate.model,
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                        cached_input_tokens=cached_tok,
-                        total_tokens=actual_tok,
-                        pricing_version=pricing_version,
-                        estimated_cost_usd=estimated_cost,
-                        actual_cost_usd=supplied_actual,
-                        cost_known=cost_known,
-                        cost_status=cost_status,
-                        agent_id=_request_agent_id(request),
-                    )
                     self._budget_ledger.commit(
                         res_id,
-                        actual_tokens=actual_tok,
-                        actual_cost_usd=supplied_actual,
-                        estimated_cost_usd=estimated_cost,
-                        cost_known=cost_known,
-                        usage_record=usage_rec,
+                        **settled.commit_kwargs(request, candidate.provider, candidate.model),
                     )
             except ProviderError as exc:
                 lat_ms = (time.perf_counter() - t_start) * 1000.0
@@ -713,9 +950,9 @@ class ModelRouter:
                 decision=serving,
                 attempts=total_attempts,
                 retries=total_retries,
-                cost_estimate_usd=estimated_cost,
-                actual_cost_usd=supplied_actual,
-                cost_status=cost_status,
+                cost_estimate_usd=settled.usage.estimated_cost_usd,
+                actual_cost_usd=settled.usage.actual_cost_usd,
+                cost_status=settled.cost_status,
                 pricing_version=pricing_version,
                 attempted=tuple((c.provider, c.model) for c in ordered[: index + 1]),
             )
@@ -766,7 +1003,7 @@ class ModelRouter:
                 try:
                     model_spec = self._model_spec(candidate.provider, candidate.model)
                     model_caps = model_spec.capabilities if model_spec is not None else None
-                    reserved_cost, reserved_pricing_version = self._pricing.calculate_cost(
+                    quote = self._pricing.price(
                         candidate.provider,
                         candidate.model,
                         input_tokens=estimated_input_tokens,
@@ -774,12 +1011,19 @@ class ModelRouter:
                         fallback_capabilities=model_caps,
                     )
                     if self._budget_ledger is not None:
-                        self._budget_ledger.reserve(
+                        # Raises BudgetExceededError before the stream opens.
+                        warnings = self._budget_ledger.reserve(
                             request.request_id,
                             tokens=estimated_input_tokens + estimated_output_tokens,
-                            cost_usd=reserved_cost,
-                            cost_known=reserved_cost is not None,
+                            input_tokens=estimated_input_tokens,
+                            output_tokens=estimated_output_tokens,
+                            cost_usd=quote.cost_usd,
+                            cost_known=quote.known,
+                            scopes=_request_scopes(request, candidate.provider),
+                            provider=candidate.provider,
+                            model=candidate.model,
                         )
+                        self._log_budget_warnings(request, warnings)
                     stream_started = True
                     for chunk in provider.stream(pinned):
                         if chunk.done:
@@ -801,76 +1045,21 @@ class ModelRouter:
                             latency_ms=(time.perf_counter() - started) * 1000.0,
                             streamed=True,
                         )
-                    input_tokens = _non_negative_int(final.usage.input_tokens)
-                    output_tokens = _non_negative_int(final.usage.output_tokens)
-                    cached_tokens = _non_negative_int(final.usage.cached_input_tokens)
-                    if input_tokens == 0 and output_tokens == 0:
-                        input_tokens = estimated_input_tokens
-                        output_tokens = estimate_tokens(final.content) if final.content else 0
-                    actual_cost = _non_negative_cost(final.usage.actual_cost_usd)
-                    reported_estimate = _non_negative_cost(final.usage.estimated_cost_usd)
-                    calculated_estimate, pricing_version = self._pricing.calculate_cost(
-                        candidate.provider,
-                        candidate.model,
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        cached_input_tokens=cached_tokens,
-                        fallback_capabilities=model_caps,
+                    settled = _settle_usage(
+                        final.usage,
+                        request=request,
+                        provider=candidate.provider,
+                        model=candidate.model,
+                        estimated_input_tokens=estimated_input_tokens,
+                        content=final.content,
+                        capabilities=model_caps,
+                        pricing=self._pricing,
                     )
-                    estimated_cost = (
-                        calculated_estimate
-                        if calculated_estimate is not None
-                        else reported_estimate
-                    )
-                    pricing_version = (
-                        pricing_version or final.usage.pricing_version or reserved_pricing_version
-                    )
-                    cost_status = (
-                        "actual_reported"
-                        if actual_cost is not None
-                        else "estimated"
-                        if estimated_cost is not None
-                        else "unknown"
-                    )
-                    final = replace(
-                        final,
-                        streamed=True,
-                        usage=replace(
-                            final.usage,
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            cached_input_tokens=cached_tokens,
-                            estimated_cost_usd=estimated_cost,
-                            actual_cost_usd=actual_cost,
-                            pricing_version=pricing_version,
-                        ),
-                    )
+                    final = replace(final, streamed=True, usage=settled.usage)
                     if self._budget_ledger is not None:
-                        total_tokens = _non_negative_int(final.usage.total_tokens)
-                        if total_tokens == 0:
-                            total_tokens = input_tokens + output_tokens
-                        usage_record = UsageRecord(
-                            request_id=request.request_id,
-                            provider=candidate.provider,
-                            model=candidate.model,
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            cached_input_tokens=cached_tokens,
-                            total_tokens=total_tokens,
-                            pricing_version=pricing_version,
-                            estimated_cost_usd=estimated_cost,
-                            actual_cost_usd=actual_cost,
-                            cost_known=cost_status != "unknown",
-                            cost_status=cost_status,
-                            agent_id=_request_agent_id(request),
-                        )
                         self._budget_ledger.commit(
                             request.request_id,
-                            actual_tokens=total_tokens,
-                            actual_cost_usd=actual_cost,
-                            estimated_cost_usd=estimated_cost,
-                            cost_known=cost_status != "unknown",
-                            usage_record=usage_record,
+                            **settled.commit_kwargs(request, candidate.provider, candidate.model),
                         )
                     release_on_exit = False
                     self._registry.record_success(candidate.provider, latency_ms=final.latency_ms)

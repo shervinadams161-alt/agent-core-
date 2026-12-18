@@ -21,6 +21,10 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .multi_agent.decision import DecisionPolicy
 
 #: Accepted values of ``AGENT_CORE_ENV``.
 ENVIRONMENTS = frozenset({"development", "test", "production"})
@@ -55,6 +59,57 @@ class Settings:
     worker_batch_size: int = 10
     # ---- Phase 3: memory and session expiry ----
     memory_max_records_per_agent: int = 500
+    # ---- Mission 3: artifact store (local backend only) ----
+    artifact_root: str = "var/artifacts"
+    artifact_max_bytes: int = 262144
+    # ---- Mission 4: resume window (unset = no expiry, the default) ----
+    mission_resume_max_age_seconds: float | None = None
+    #: Lifetime of an open worker request (clarification, handoff, assignment).
+    mission_request_ttl_seconds: int = 3600
+    # ---- Mission 4: autonomous scheduler, worker leases, retention ----
+    mission_scheduler_enabled: bool = True
+    # Distributed dispatch: deliver mission assignments to bound worker nodes through the
+    # durable transport. Off by default; local execution is unchanged when disabled.
+    distributed_dispatch_enabled: bool = False
+    distributed_lease_seconds: float = 30.0
+    distributed_max_attempts: int = 3
+    distributed_node_timeout_seconds: float = 30.0
+    mission_scheduler_concurrency: int = 4
+    mission_scheduler_poll_interval_seconds: float = 1.0
+    #: How long a scheduler holds a mission claim before another instance may take it over.
+    mission_claim_lease_seconds: float = 30.0
+    #: Consecutive failed advances before a mission is quarantined (an event re-arms it).
+    mission_max_attempts: int = 5
+    mission_backoff_base_seconds: float = 1.0
+    mission_backoff_max_seconds: float = 300.0
+    #: Longest gap between safety polls of a mission that waits on a worker or approval.
+    mission_parked_poll_max_seconds: float = 30.0
+    #: Worker lease: an assignment with no heartbeat for this long is treated as expired.
+    mission_worker_lease_seconds: int = 60
+    #: Extra dispatches after an idempotent assignment expires (bounded retry).
+    mission_max_redispatch: int = 2
+    #: Backpressure: refuse new missions while this many are active.
+    mission_max_active: int = 1000
+    #: Finished missions older than this are pruned. Unset disables pruning.
+    mission_retention_seconds: float | None = 2592000.0
+    mission_prune_batch: int = 100
+    #: Budget reservations left by a dead process are quarantined after this long.
+    budget_reservation_stale_seconds: float = 3600.0
+    # ---- Decision policy (evidence, consensus and quorum) ----
+    #: When True, coordinations without a request-level decision_policy use the
+    #: configured defaults below. When False they are not evaluated (no decision).
+    decision_enabled: bool = False
+    decision_min_specialists: int = 2
+    decision_min_voters: int = 2
+    decision_threshold: float = 2.0 / 3.0
+    decision_min_sources_per_key: int = 2
+    decision_min_quality: float = 0.2
+    decision_require_all_specialists: bool = False
+    decision_required_keys: tuple[str, ...] = ()
+    decision_research_capability: str | None = None
+    decision_research_tool: str | None = None
+    decision_max_research_rounds: int = 1
+    decision_research_requires_approval: bool = False
     memory_max_tokens: int = 1024
     memory_retrieval_limit: int = 8
     session_ttl_seconds: int = 0
@@ -85,6 +140,63 @@ class Settings:
     planning_max_plan_tokens: int = 0
     planning_max_plan_cost_usd: float | None = None
     planning_max_plan_seconds: float | None = None
+
+    def _validate_mission_scheduling(self) -> None:
+        from .errors import ConfigError
+
+        def _bounded(name: str, value: float, low: float, high: float) -> None:
+            if not (low <= value <= high):
+                raise ConfigError(f"{name} must be in [{low}, {high}]", details={"field": name})
+
+        _bounded(
+            "AGENT_CORE_MISSION_SCHEDULER_CONCURRENCY", self.mission_scheduler_concurrency, 1, 64
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_SCHEDULER_POLL_INTERVAL_SECONDS",
+            self.mission_scheduler_poll_interval_seconds,
+            0.01,
+            60,
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_CLAIM_LEASE_SECONDS", self.mission_claim_lease_seconds, 1, 3600
+        )
+        _bounded("AGENT_CORE_MISSION_MAX_ATTEMPTS", self.mission_max_attempts, 1, 100)
+        _bounded("AGENT_CORE_DISTRIBUTED_LEASE_SECONDS", self.distributed_lease_seconds, 1, 3600)
+        _bounded("AGENT_CORE_DISTRIBUTED_MAX_ATTEMPTS", self.distributed_max_attempts, 1, 100)
+        _bounded(
+            "AGENT_CORE_DISTRIBUTED_NODE_TIMEOUT_SECONDS",
+            self.distributed_node_timeout_seconds,
+            1,
+            86400,
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_BACKOFF_BASE_SECONDS", self.mission_backoff_base_seconds, 0, 3600
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_BACKOFF_MAX_SECONDS", self.mission_backoff_max_seconds, 0, 86400
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_PARKED_POLL_MAX_SECONDS",
+            self.mission_parked_poll_max_seconds,
+            1,
+            86400,
+        )
+        _bounded(
+            "AGENT_CORE_MISSION_WORKER_LEASE_SECONDS", self.mission_worker_lease_seconds, 1, 86400
+        )
+        _bounded("AGENT_CORE_MISSION_MAX_REDISPATCH", self.mission_max_redispatch, 0, 10)
+        _bounded("AGENT_CORE_MISSION_MAX_ACTIVE", self.mission_max_active, 1, 1_000_000)
+        _bounded("AGENT_CORE_MISSION_PRUNE_BATCH", self.mission_prune_batch, 1, 10_000)
+        _bounded(
+            "AGENT_CORE_BUDGET_RESERVATION_STALE_SECONDS",
+            self.budget_reservation_stale_seconds,
+            1,
+            86400 * 30,
+        )
+        if self.mission_retention_seconds is not None:
+            _bounded(
+                "AGENT_CORE_MISSION_RETENTION_SECONDS", self.mission_retention_seconds, 60, 3e9
+            )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -163,6 +275,74 @@ class Settings:
             worker_poll_interval_seconds=_float("AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS", "1"),
             worker_batch_size=_int("AGENT_CORE_WORKER_BATCH_SIZE", "10"),
             memory_max_records_per_agent=_int("AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT", "500"),
+            artifact_root=source.get("AGENT_CORE_ARTIFACT_ROOT", "var/artifacts"),
+            artifact_max_bytes=_int("AGENT_CORE_ARTIFACT_MAX_BYTES", "262144"),
+            mission_request_ttl_seconds=_int("AGENT_CORE_MISSION_REQUEST_TTL_SECONDS", "3600"),
+            decision_enabled=_parse_bool(
+                source.get("AGENT_CORE_DECISION_ENABLED"),
+                default=False,
+                name="AGENT_CORE_DECISION_ENABLED",
+            ),
+            decision_min_specialists=_int("AGENT_CORE_DECISION_MIN_SPECIALISTS", "2"),
+            decision_min_voters=_int("AGENT_CORE_DECISION_MIN_VOTERS", "2"),
+            decision_threshold=_float("AGENT_CORE_DECISION_THRESHOLD", str(2.0 / 3.0)),
+            decision_min_sources_per_key=_int("AGENT_CORE_DECISION_MIN_SOURCES_PER_KEY", "2"),
+            decision_min_quality=_float("AGENT_CORE_DECISION_MIN_QUALITY", "0.2"),
+            decision_require_all_specialists=_parse_bool(
+                source.get("AGENT_CORE_DECISION_REQUIRE_ALL_SPECIALISTS"),
+                default=False,
+                name="AGENT_CORE_DECISION_REQUIRE_ALL_SPECIALISTS",
+            ),
+            decision_required_keys=_parse_list(source.get("AGENT_CORE_DECISION_REQUIRED_KEYS")),
+            decision_research_capability=(
+                source.get("AGENT_CORE_DECISION_RESEARCH_CAPABILITY") or None
+            ),
+            decision_research_tool=source.get("AGENT_CORE_DECISION_RESEARCH_TOOL") or None,
+            decision_max_research_rounds=_int("AGENT_CORE_DECISION_MAX_RESEARCH_ROUNDS", "1"),
+            decision_research_requires_approval=_parse_bool(
+                source.get("AGENT_CORE_DECISION_RESEARCH_REQUIRES_APPROVAL"),
+                default=False,
+                name="AGENT_CORE_DECISION_RESEARCH_REQUIRES_APPROVAL",
+            ),
+            mission_resume_max_age_seconds=_optional_float(
+                "AGENT_CORE_MISSION_RESUME_MAX_AGE_SECONDS"
+            ),
+            mission_scheduler_enabled=_parse_bool(
+                source.get("AGENT_CORE_MISSION_SCHEDULER_ENABLED"),
+                default=True,
+                name="AGENT_CORE_MISSION_SCHEDULER_ENABLED",
+            ),
+            distributed_dispatch_enabled=_parse_bool(
+                source.get("AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED"),
+                default=False,
+                name="AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED",
+            ),
+            distributed_lease_seconds=_float("AGENT_CORE_DISTRIBUTED_LEASE_SECONDS", "30"),
+            distributed_max_attempts=_int("AGENT_CORE_DISTRIBUTED_MAX_ATTEMPTS", "3"),
+            distributed_node_timeout_seconds=_float(
+                "AGENT_CORE_DISTRIBUTED_NODE_TIMEOUT_SECONDS", "30"
+            ),
+            mission_scheduler_concurrency=_int("AGENT_CORE_MISSION_SCHEDULER_CONCURRENCY", "4"),
+            mission_scheduler_poll_interval_seconds=_float(
+                "AGENT_CORE_MISSION_SCHEDULER_POLL_INTERVAL_SECONDS", "1"
+            ),
+            mission_claim_lease_seconds=_float("AGENT_CORE_MISSION_CLAIM_LEASE_SECONDS", "30"),
+            mission_max_attempts=_int("AGENT_CORE_MISSION_MAX_ATTEMPTS", "5"),
+            mission_backoff_base_seconds=_float("AGENT_CORE_MISSION_BACKOFF_BASE_SECONDS", "1"),
+            mission_backoff_max_seconds=_float("AGENT_CORE_MISSION_BACKOFF_MAX_SECONDS", "300"),
+            mission_parked_poll_max_seconds=_float(
+                "AGENT_CORE_MISSION_PARKED_POLL_MAX_SECONDS", "30"
+            ),
+            mission_worker_lease_seconds=_int("AGENT_CORE_MISSION_WORKER_LEASE_SECONDS", "60"),
+            mission_max_redispatch=_int("AGENT_CORE_MISSION_MAX_REDISPATCH", "2"),
+            mission_max_active=_int("AGENT_CORE_MISSION_MAX_ACTIVE", "1000"),
+            mission_retention_seconds=_optional_float("AGENT_CORE_MISSION_RETENTION_SECONDS")
+            if "AGENT_CORE_MISSION_RETENTION_SECONDS" in source
+            else 2592000.0,
+            mission_prune_batch=_int("AGENT_CORE_MISSION_PRUNE_BATCH", "100"),
+            budget_reservation_stale_seconds=_float(
+                "AGENT_CORE_BUDGET_RESERVATION_STALE_SECONDS", "3600"
+            ),
             memory_max_tokens=_int("AGENT_CORE_MEMORY_MAX_TOKENS", "1024"),
             memory_retrieval_limit=_int("AGENT_CORE_MEMORY_RETRIEVAL_LIMIT", "8"),
             session_ttl_seconds=_int("AGENT_CORE_SESSION_TTL_SECONDS", "0"),
@@ -284,6 +464,30 @@ class Settings:
             raise ConfigError("AGENT_CORE_WORKER_POLL_INTERVAL_SECONDS must be in (0, 60]")
         if not (1 <= self.worker_batch_size <= 100):
             raise ConfigError("AGENT_CORE_WORKER_BATCH_SIZE must be 1..100")
+        if not (1 <= self.artifact_max_bytes <= 64 * 1024 * 1024):
+            raise ConfigError("AGENT_CORE_ARTIFACT_MAX_BYTES must be 1..67108864")
+        if not self.artifact_root.strip():
+            raise ConfigError("AGENT_CORE_ARTIFACT_ROOT must be non-empty")
+        from .errors import ConfigError
+
+        if not 1 <= self.mission_request_ttl_seconds <= 30 * 86400:
+            raise ConfigError("AGENT_CORE_MISSION_REQUEST_TTL_SECONDS must be 1..2592000")
+        from .errors import ValidationError
+
+        try:
+            self.decision_policy_defaults()
+        except ValidationError as exc:
+            raise ConfigError(f"invalid decision setting: {exc}") from exc
+        if self.decision_research_capability and not self.decision_research_tool:
+            raise ConfigError(
+                "AGENT_CORE_DECISION_RESEARCH_TOOL is required when "
+                "AGENT_CORE_DECISION_RESEARCH_CAPABILITY is set"
+            )
+        self._validate_mission_scheduling()
+        if self.mission_resume_max_age_seconds is not None and not (
+            0 < self.mission_resume_max_age_seconds <= 365 * 86400
+        ):
+            raise ConfigError("AGENT_CORE_MISSION_RESUME_MAX_AGE_SECONDS must be in (0, 31536000]")
         if not (1 <= self.memory_max_records_per_agent <= 100_000):
             raise ConfigError("AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT must be 1..100000")
         if not (0 <= self.memory_max_tokens <= 32000):
@@ -462,6 +666,24 @@ class Settings:
         if include_paths:
             snapshot["db_path"] = self.db_path
         return snapshot
+
+    def decision_policy_defaults(self) -> DecisionPolicy:
+        """The configured DecisionPolicy. Raises ValidationError when a value is invalid."""
+        from .multi_agent.decision import DecisionPolicy
+
+        return DecisionPolicy(
+            min_specialists=self.decision_min_specialists,
+            min_voters=self.decision_min_voters,
+            threshold=self.decision_threshold,
+            min_sources_per_key=self.decision_min_sources_per_key,
+            min_quality=self.decision_min_quality,
+            require_all_specialists=self.decision_require_all_specialists,
+            required_keys=tuple(self.decision_required_keys),
+            research_capability=self.decision_research_capability,
+            research_tool=self.decision_research_tool,
+            max_research_rounds=self.decision_max_research_rounds,
+            research_requires_approval=self.decision_research_requires_approval,
+        )
 
 
 def _parse_list(raw: str | None) -> tuple[str, ...]:

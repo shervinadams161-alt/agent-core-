@@ -503,6 +503,491 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ALTER TABLE plans ADD COLUMN delegation_allowed INTEGER NOT NULL DEFAULT 1",
         ),
     ),
+    Migration(
+        version=11,
+        name="multi_agent_durable_state",
+        sql=(
+            # One versioned row per coordination mission. Updates use
+            # compare-and-swap on ``version`` so two writers cannot both win.
+            """
+            CREATE TABLE IF NOT EXISTS coordination_missions (
+                mission_id TEXT PRIMARY KEY,
+                trace_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+                state_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            # Append-only checkpoints. Each stores a sha256 of its payload so a
+            # corrupted or tampered checkpoint is detected before resume.
+            """
+            CREATE TABLE IF NOT EXISTS coordination_checkpoints (
+                checkpoint_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL REFERENCES coordination_missions(mission_id),
+                seq INTEGER NOT NULL CHECK (seq >= 1),
+                mission_version INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (mission_id, seq)
+            )
+            """,
+            # Shared memory namespaces: a namespace names a set of memory
+            # records that several agents may read; ownership stays in
+            # MemoryService.
+            """
+            CREATE TABLE IF NOT EXISTS shared_memory_namespaces (
+                namespace TEXT PRIMARY KEY,
+                owner_agent_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS shared_memory_entries (
+                namespace TEXT NOT NULL REFERENCES shared_memory_namespaces(namespace),
+                memory_id TEXT NOT NULL,
+                written_by TEXT NOT NULL,
+                trace_id TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (namespace, memory_id)
+            )
+            """,
+            # Namespace membership: only listed agents may publish to a namespace.
+            """
+            CREATE TABLE IF NOT EXISTS shared_memory_members (
+                namespace TEXT NOT NULL REFERENCES shared_memory_namespaces(namespace),
+                agent_id TEXT NOT NULL,
+                PRIMARY KEY (namespace, agent_id)
+            )
+            """,
+            # Content-addressed artifacts: metadata only; bytes live in the
+            # artifact store backend keyed by sha256.
+            """
+            CREATE TABLE IF NOT EXISTS coordination_artifacts (
+                artifact_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                media_type TEXT NOT NULL,
+                produced_by TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_coordination_artifacts_mission "
+            "ON coordination_artifacts(mission_id)",
+        ),
+    ),
+    Migration(
+        version=12,
+        name="scoped_budget_accounting",
+        # Additive only: legacy REAL cost columns stay readable.  New exact cost
+        # values are kept as decimal TEXT alongside them.  Rows written before this
+        # migration have NULL/0 defaults and are read as "split unknown".
+        sql=(
+            "ALTER TABLE provider_budget_ledger ADD COLUMN reserved_input_tokens "
+            "INTEGER NOT NULL DEFAULT 0 CHECK (reserved_input_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN reserved_output_tokens "
+            "INTEGER NOT NULL DEFAULT 0 CHECK (reserved_output_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN reserved_split_known "
+            "INTEGER NOT NULL DEFAULT 0 CHECK (reserved_split_known IN (0, 1))",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN reserved_cost_text TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN estimated_cost_text TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN actual_input_tokens INTEGER "
+            "CHECK (actual_input_tokens IS NULL OR actual_input_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN actual_output_tokens INTEGER "
+            "CHECK (actual_output_tokens IS NULL OR actual_output_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN actual_cost_text TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN cached_input_tokens "
+            "INTEGER NOT NULL DEFAULT 0 CHECK (cached_input_tokens >= 0)",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN usage_source TEXT "
+            "CHECK (usage_source IS NULL OR usage_source IN ('provider', 'estimated', 'unknown'))",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN pricing_version TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN pricing_status TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN overrun INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN cost_known INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN provider TEXT",
+            "ALTER TABLE provider_budget_ledger ADD COLUMN model TEXT",
+            # Budget scopes attached to each reservation (agent, task, role, ...).
+            """
+            CREATE TABLE IF NOT EXISTS provider_budget_scopes (
+                reservation_id TEXT NOT NULL,
+                scope_key TEXT NOT NULL,
+                PRIMARY KEY (reservation_id, scope_key)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_provider_budget_scopes_key "
+            "ON provider_budget_scopes(scope_key)",
+            # Per-scope hard limits; any NULL dimension is unlimited.
+            """
+            CREATE TABLE IF NOT EXISTS budget_scope_limits (
+                scope_key TEXT PRIMARY KEY,
+                max_total_tokens INTEGER CHECK (max_total_tokens IS NULL OR max_total_tokens >= 0),
+                max_input_tokens INTEGER CHECK (max_input_tokens IS NULL OR max_input_tokens >= 0),
+                max_output_tokens INTEGER CHECK (
+                    max_output_tokens IS NULL OR max_output_tokens >= 0
+                ),
+                max_cost_text TEXT,
+                warn_fraction REAL NOT NULL CHECK (warn_fraction > 0 AND warn_fraction <= 1),
+                updated_at TEXT NOT NULL
+            )
+            """,
+            # Append-only trail of limit changes, reallocations, resets and ignored
+            # conflicting settlements.
+            """
+            CREATE TABLE IF NOT EXISTS budget_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at TEXT NOT NULL,
+                action TEXT NOT NULL,
+                scope_key TEXT,
+                actor TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                detail_json TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
+    Migration(
+        version=13,
+        name="shared_memory_and_artifact_security",
+        # Additive only. Shared memory gains namespace kinds, member roles and a
+        # namespace-unique active key (versions live in memory_records). Artifacts gain
+        # names, versions, task association, expiry and soft deletion, plus grant, pin
+        # and lineage tables.
+        sql=(
+            "ALTER TABLE shared_memory_namespaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'team' "
+            "CHECK (kind IN ('team', 'mission', 'task', 'private'))",
+            "ALTER TABLE shared_memory_namespaces ADD COLUMN scope_id TEXT",
+            "ALTER TABLE shared_memory_members ADD COLUMN role TEXT NOT NULL DEFAULT 'writer' "
+            "CHECK (role IN ('reader', 'writer', 'admin'))",
+            "ALTER TABLE shared_memory_entries ADD COLUMN key TEXT",
+            "ALTER TABLE shared_memory_entries ADD COLUMN status TEXT NOT NULL DEFAULT 'active' "
+            "CHECK (status IN ('active', 'deleted'))",
+            # Backfill legacy rows before the unique index exists. Owners become admins
+            # (the column default is writer); each binding takes its record's key.
+            "UPDATE shared_memory_members SET role = 'admin' WHERE EXISTS (SELECT 1 FROM "
+            "shared_memory_namespaces n WHERE n.namespace = shared_memory_members.namespace "
+            "AND n.owner_agent_id = shared_memory_members.agent_id)",
+            "UPDATE shared_memory_entries SET key = (SELECT m.key FROM memories m "
+            "WHERE m.id = shared_memory_entries.memory_id)",
+            "CREATE UNIQUE INDEX ux_shared_memory_active_key "
+            "ON shared_memory_entries(namespace, key) "
+            "WHERE status = 'active' AND key IS NOT NULL",
+            "ALTER TABLE coordination_artifacts ADD COLUMN name TEXT",
+            "ALTER TABLE coordination_artifacts ADD COLUMN version INTEGER NOT NULL DEFAULT 1 "
+            "CHECK (version >= 1)",
+            "ALTER TABLE coordination_artifacts ADD COLUMN task_id TEXT",
+            "ALTER TABLE coordination_artifacts ADD COLUMN status TEXT NOT NULL DEFAULT 'active' "
+            "CHECK (status IN ('active', 'deleted'))",
+            "ALTER TABLE coordination_artifacts ADD COLUMN expires_at TEXT",
+            "ALTER TABLE coordination_artifacts ADD COLUMN deleted_at TEXT",
+            "ALTER TABLE coordination_artifacts ADD COLUMN storage_backend TEXT NOT NULL "
+            "DEFAULT 'local'",
+            "CREATE UNIQUE INDEX ux_coordination_artifacts_version ON "
+            "coordination_artifacts(mission_id, name, version) WHERE name IS NOT NULL",
+            "CREATE INDEX ix_coordination_artifacts_task ON coordination_artifacts(task_id)",
+            "CREATE INDEX ix_coordination_artifacts_sha ON coordination_artifacts(sha256)",
+            # Read access granted to one agent by the artifact's owner or an operator.
+            """
+            CREATE TABLE artifact_grants (
+                artifact_id TEXT NOT NULL REFERENCES coordination_artifacts(artifact_id)
+                    ON DELETE CASCADE,
+                agent_id TEXT NOT NULL,
+                granted_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (artifact_id, agent_id)
+            )
+            """,
+            # A pin is a live reference (task result, checkpoint, memory). Pinned
+            # artifacts are never purged.
+            """
+            CREATE TABLE artifact_pins (
+                artifact_id TEXT NOT NULL REFERENCES coordination_artifacts(artifact_id),
+                holder_kind TEXT NOT NULL,
+                holder_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (artifact_id, holder_kind, holder_id)
+            )
+            """,
+            # child was derived from parent. A parent with children is not purged.
+            """
+            CREATE TABLE artifact_lineage (
+                child_id TEXT NOT NULL REFERENCES coordination_artifacts(artifact_id)
+                    ON DELETE CASCADE,
+                parent_id TEXT NOT NULL REFERENCES coordination_artifacts(artifact_id),
+                PRIMARY KEY (child_id, parent_id)
+            )
+            """,
+            "CREATE INDEX ix_artifact_lineage_parent ON artifact_lineage(parent_id)",
+        ),
+    ),
+    Migration(
+        version=14,
+        name="mission_recovery_history",
+        # Append-only record of resumes, reconciliations and failed recovery attempts.
+        sql=(
+            """
+            CREATE TABLE coordination_recovery_events (
+                event_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL REFERENCES coordination_missions(mission_id),
+                seq INTEGER NOT NULL CHECK (seq >= 1),
+                action TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (mission_id, seq)
+            )
+            """,
+        ),
+    ),
+    Migration(
+        version=15,
+        name="mission_requests",
+        # Durable worker assignments, clarification requests and handoffs, plus an
+        # append-only history of their state transitions.
+        sql=(
+            """
+            CREATE TABLE mission_requests (
+                request_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL REFERENCES coordination_missions(mission_id),
+                step_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('assignment', 'clarification', 'handoff')),
+                state TEXT NOT NULL CHECK (state IN (
+                    'open', 'answered', 'delivered', 'accepted', 'assigned',
+                    'completed', 'failed', 'cancelled', 'expired', 'handed_off'
+                )),
+                agent_id TEXT NOT NULL,
+                to_agent_id TEXT,
+                correlation_id TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (mission_id, correlation_id)
+            )
+            """,
+            "CREATE INDEX ix_mission_requests_step ON mission_requests(mission_id, step_id, "
+            "kind, state)",
+            """
+            CREATE TABLE mission_steps (
+                mission_id TEXT NOT NULL REFERENCES coordination_missions(mission_id),
+                step_id TEXT NOT NULL,
+                definition_json TEXT NOT NULL,
+                PRIMARY KEY (mission_id, step_id)
+            )
+            """,
+            """
+            CREATE TABLE mission_gate_contexts (
+                mission_id TEXT PRIMARY KEY REFERENCES coordination_missions(mission_id),
+                requester_agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                task_id TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE mission_request_events (
+                event_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL REFERENCES mission_requests(request_id),
+                seq INTEGER NOT NULL CHECK (seq >= 1),
+                from_state TEXT,
+                to_state TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (request_id, seq)
+            )
+            """,
+            """
+            CREATE TRIGGER mission_request_events_no_update
+            BEFORE UPDATE ON mission_request_events
+            BEGIN
+                SELECT RAISE(ABORT, 'mission_request_events is append-only');
+            END
+            """,
+            """
+            CREATE TABLE mission_history_purge (
+                request_id TEXT PRIMARY KEY REFERENCES mission_requests(request_id)
+            )
+            """,
+            """
+            CREATE TRIGGER mission_request_events_no_delete
+            BEFORE DELETE ON mission_request_events
+            WHEN NOT EXISTS (
+                SELECT 1 FROM mission_history_purge WHERE request_id = OLD.request_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'mission_request_events is append-only');
+            END
+            """,
+        ),
+    ),
+    Migration(
+        version=16,
+        name="mission_scheduler_and_leases",
+        # Autonomous scheduling: one schedule row per active mission (due time, claim
+        # lease, backoff counters), worker leases on assignments, and worker health.
+        sql=(
+            """
+            CREATE TABLE mission_schedule (
+                mission_id TEXT PRIMARY KEY,
+                priority INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN 0 AND 100),
+                due_at TEXT NOT NULL,
+                deadline_at TEXT,
+                wake_seq INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                poll_count INTEGER NOT NULL DEFAULT 0 CHECK (poll_count >= 0),
+                claim_owner TEXT,
+                claim_token TEXT,
+                claim_expires_at TEXT,
+                last_advanced_at TEXT,
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX mission_schedule_due ON mission_schedule (due_at)",
+            "ALTER TABLE mission_requests ADD COLUMN lease_expires_at TEXT",
+            "ALTER TABLE mission_requests ADD COLUMN last_heartbeat_at TEXT",
+            "CREATE INDEX mission_requests_lease ON mission_requests (state, lease_expires_at)",
+            """
+            CREATE TABLE worker_health (
+                agent_id TEXT PRIMARY KEY,
+                last_heartbeat_at TEXT,
+                heartbeats INTEGER NOT NULL DEFAULT 0 CHECK (heartbeats >= 0),
+                lease_expiries INTEGER NOT NULL DEFAULT 0 CHECK (lease_expiries >= 0),
+                last_expired_at TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
+    Migration(
+        version=17,
+        name="agent_conversations_and_grant_scopes",
+        # Peer collaboration: bounded conversations with explicit participants, a persisted
+        # message log (dedupe and history survive restarts), and temporary, scoped artifact
+        # grants that expire and are revoked when their mission ends.
+        sql=(
+            """
+            CREATE TABLE agent_conversations (
+                conversation_id TEXT PRIMARY KEY,
+                mission_id TEXT,
+                created_by TEXT NOT NULL,
+                participants TEXT NOT NULL,
+                max_turns INTEGER NOT NULL CHECK (max_turns BETWEEN 1 AND 200),
+                turns_used INTEGER NOT NULL DEFAULT 0 CHECK (turns_used >= 0),
+                status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+                deadline_at TEXT,
+                close_reason TEXT,
+                trace_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE agent_messages (
+                message_id TEXT PRIMARY KEY,
+                conversation_id TEXT REFERENCES agent_conversations(conversation_id)
+                    ON DELETE CASCADE,
+                sender_id TEXT NOT NULL,
+                recipient_id TEXT NOT NULL,
+                message_type TEXT NOT NULL,
+                correlation_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reply_json TEXT,
+                deadline_at TEXT,
+                trace_id TEXT,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX agent_messages_sender ON agent_messages(sender_id, created_at)",
+            "CREATE INDEX agent_messages_conversation "
+            "ON agent_messages(conversation_id, created_at)",
+            "CREATE INDEX agent_messages_created ON agent_messages(created_at)",
+            "ALTER TABLE artifact_grants ADD COLUMN expires_at TEXT",
+            "ALTER TABLE artifact_grants ADD COLUMN scope_id TEXT",
+            "CREATE INDEX artifact_grants_scope ON artifact_grants(scope_id)",
+        ),
+    ),
+    Migration(
+        version=18,
+        name="distributed_transport",
+        # Durable work transport and node registry for distributed workers. Timestamps are
+        # fixed-width UTC strings (%Y-%m-%dT%H:%M:%S.%fZ) so they compare correctly in SQL.
+        sql=(
+            """
+            CREATE TABLE transport_messages (
+                message_id TEXT PRIMARY KEY,
+                queue TEXT NOT NULL,
+                body_json TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('ready', 'leased', 'done', 'dead')),
+                priority INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                max_attempts INTEGER NOT NULL CHECK (max_attempts >= 1),
+                fence INTEGER NOT NULL DEFAULT 0 CHECK (fence >= 0),
+                lease_owner TEXT,
+                lease_expires_at TEXT,
+                visible_at TEXT NOT NULL,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX transport_messages_ready ON transport_messages(queue, state, visible_at)",
+            "CREATE INDEX transport_messages_owner ON transport_messages(lease_owner, state)",
+            """
+            CREATE TABLE worker_nodes (
+                node_id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL,
+                capacity INTEGER NOT NULL CHECK (capacity >= 0),
+                state TEXT NOT NULL CHECK (
+                    state IN ('active', 'draining', 'unavailable', 'retired')
+                ),
+                last_heartbeat_at TEXT NOT NULL,
+                registered_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
+    Migration(
+        version=19,
+        name="plan_missions",
+        # Links one plan revision to the durable mission that executes it. One mission per
+        # (plan, revision) is the duplicate-execution guard; mission_id is unique so the
+        # reverse lookup from a mission advance is unambiguous.
+        sql=(
+            """
+            CREATE TABLE plan_missions (
+                plan_id TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 1),
+                mission_id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (plan_id, revision)
+            )
+            """,
+        ),
+    ),
+    Migration(
+        version=20,
+        name="distributed_node_bindings",
+        # Which agents a node may execute for. A node can lease only transport messages whose
+        # agent is bound to it, enforced inside the same claim transaction.
+        sql=(
+            """
+            CREATE TABLE worker_node_agents (
+                node_id TEXT NOT NULL REFERENCES worker_nodes(node_id),
+                agent_id TEXT NOT NULL,
+                bound_at TEXT NOT NULL,
+                PRIMARY KEY (node_id, agent_id)
+            )
+            """,
+            "CREATE INDEX worker_node_agents_agent ON worker_node_agents(agent_id)",
+        ),
+    ),
 )
 
 

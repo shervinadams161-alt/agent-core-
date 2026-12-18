@@ -48,7 +48,13 @@ from ..sessions.service import SessionService
 from ..tasks.approvals import ApprovalService
 from ..tasks.service import TaskService
 from .evaluation import evaluate_task_steps
-from .spec import TERMINAL_PLAN_STATUSES, PlanRecord, PlanStatus, VerificationReport
+from .spec import (
+    DAG_EXECUTION_MODES,
+    TERMINAL_PLAN_STATUSES,
+    PlanRecord,
+    PlanStatus,
+    VerificationReport,
+)
 from .store import SqlitePlanStore
 from .verifier import PlanVerifier
 
@@ -133,9 +139,17 @@ class PlanExecutor:
         self._clock = clock or SystemClock()
         self._log = logger or get_logger("agent_core.planning")
         self._dag = dag_executor
+        self._mission: Any | None = None
 
     def set_dag_executor(self, dag_executor: Any) -> None:
         self._dag = dag_executor
+
+    def set_mission_bridge(self, bridge: Any) -> None:
+        self._mission = bridge
+
+    @property
+    def mission_bridge(self) -> Any | None:
+        return self._mission
 
     def _current_verifier(self) -> PlanVerifier:
         """Verify against the live registry, not a construction-time snapshot."""
@@ -331,7 +345,11 @@ class PlanExecutor:
         replan_callback: Any | None = None,
     ) -> tuple[PlanRecord, ExecutionReport | None]:
         """Run (or resume) ``plan``; returns the synced plan and the runtime report."""
-        if plan.execution_mode == "dag":
+        if plan.execution_mode == "mission":
+            if self._mission is None:
+                raise ConfigurationError("mission plan executor is not configured")
+            return self._mission.start(plan, trace_id=trace_id), None
+        if plan.execution_mode in DAG_EXECUTION_MODES:
             if self._dag is None:
                 raise ConfigurationError("DAG plan executor is not configured")
             return self._dag.execute(

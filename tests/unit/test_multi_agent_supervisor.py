@@ -15,6 +15,7 @@ from agent_core.multi_agent import (
     DelegatedStep,
     DelegationPolicy,
     MessageType,
+    PreExecutionError,
     SupervisorAgent,
 )
 
@@ -61,7 +62,8 @@ def test_supervisor_delegates_verifies_and_fails_over_to_backup() -> None:
 
     def executor(agent: AgentProfile, step_id: str, payload) -> str:
         if agent.agent_id == "a_primary":
-            raise RuntimeError("primary crashed")
+            # Refusal before any work started: failover is safe.
+            raise PreExecutionError("primary refused before starting")
         return f"verified result from {agent.agent_id} for {step_id}"
 
     report = sup.coordinate(

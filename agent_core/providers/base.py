@@ -200,6 +200,14 @@ class ModelUsage:
     cached_input_tokens: int = 0
     actual_cost_usd: float | None = None
     pricing_version: str | None = None
+    # Where the token counts came from: "provider" (reported by the provider),
+    # "estimated" (computed locally), or "unknown" (not stated).  The router
+    # overwrites this on settlement; providers may set it when they know.
+    usage_source: str = "unknown"
+
+    def __post_init__(self) -> None:
+        if self.usage_source not in ("provider", "estimated", "unknown"):
+            raise ValueError("usage_source must be provider, estimated, or unknown")
 
     @property
     def cost_status(self) -> str:
@@ -223,6 +231,7 @@ class ModelUsage:
             "actual_cost_usd": self.actual_cost_usd,
             "cost_status": self.cost_status,
             "pricing_version": self.pricing_version,
+            "usage_source": self.usage_source,
         }
 
 

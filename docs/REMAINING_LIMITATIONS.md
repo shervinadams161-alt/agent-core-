@@ -1,5 +1,48 @@
 # Remaining Limitations & Honest Scope
 
+1. **GitHub Branch / Push**: Work was performed on extracted branch archives in an offline sandbox without outbound internet or `git push` access; changes are packaged for review and push to a new branch (never `main`).
+2. **Live Provider Verification**: `AnthropicProvider` and `GeminiProvider` live API calls were **NOT EXECUTED** (`SKIPPED` in offline CI) because outbound network and real API credentials are unavailable in this environment.
+3. **Process/Container Sandboxing**: Tool and extension execution runs in-process with `ToolIdempotencyStore` and `ToolHealthMonitor`, not inside OS-level containers/seccomp/cgroups.
+4. **Distributed Multi-Node Workers**: `WorkflowEngine` and `TaskWorker` use bounded local concurrency (`ThreadPoolExecutor` + SQLite), not a multi-node distributed broker.
+   - Mission steps can be delivered to bound worker nodes on one host through the durable transport (`docs/DISTRIBUTED_TRANSPORT.md`). Not built: HTTP node endpoints, a remote artifact store, a production broker or shared database, and multi-host tests.
+5. **Encryption at Rest**: SQLite persistence relies on OS filesystem protections rather than application-level database encryption.
+6. **Multi-agent: not implemented** (see [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md)):
+   - model-assisted quality judgement in review (review kinds are labels; reviewer agents judge, and the engine does not use a model);
+   - dynamic agent selection and distributed reviewers (reviewers are picked from the registry by capability, on one host);
+   - conflict resolution beyond the bounded review rounds (`max_resolution_rounds`, at most 3): a claim still disputed after them is escalated, not resolved; see [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md));
+   - model-assisted agent selection and per-step model routing;
+   - token and cost budgets enforced at the supervisor (planning runs have `PlanBudget`; the supervisor budget counts dispatches and attempts only);
+   - peer-to-peer messaging beyond the request and reply pattern (clarification and handoff are worker-signalled, not peer chat);
+   - automatic attachment of artifacts or shared-memory entries to worker payloads.
+7. **Multi-agent: implemented, but limited to the library API unless stated**:
+   - durable missions with checkpoints and resume, supervisor budgets, approval gates, clarification and handoff, shared memory, artifacts, consensus, and metrics are implemented and tested;
+   - over HTTP, coordinations are durable, budgeted, and metered, and step fields are validated strictly. Gates, resume, clarification answers, handoff, shared memory, and artifacts are **not** exposed over HTTP;
+   - a worker that raises a clarification or handoff signal must do so before any external side effect. The supervisor cannot verify this;
+   - the resume path is tested with explicitly constructed crash states. No test kills a real worker process mid-step;
+   - missions and checkpoints are removed only by an explicit `MissionStore.prune` call. Nothing schedules it, so growth continues until an operator or job calls it. Pruning is limited to terminal missions and does not preserve an audit trail beyond metrics;
+   - `MemoryService` enforces namespace membership for namespaced `SHARED` records on `get` and `search`, but only when the gate is injected. A `SHARED` record with no namespace binding is readable by any agent;
+   - approval gates consume an approval at the commit point, just before the worker runs. A failure before the worker starts restores it. A worker that started and then failed leaves it consumed, and a release refused after expiry also leaves it consumed. The expiry branch of the release has no direct test.
+8. **Multi-agent: limits of the guarantees**: a worker thread cannot be killed, so an expired step may complete in the background (reported as unknown outcome); the bus is default-deny in bootstrap, but `history()` is not filtered by reader, so any caller can read every message; a bare bus built outside bootstrap is default-permissive unless `default_deny=True`; the in-process capacity model covers one process only; the artifact store is local-filesystem only and is not shared across nodes.
+
+## Mission-backed plan limitations (Mission 1)
+
+Scope: `execution_mode = "mission"` only. Full detail is in
+[`LIMITATIONS.md`](LIMITATIONS.md#mission-backed-plan-limitations-mission-1).
+
+1. **Opt-in, all-delegated.** Mixed plans are refused. Use `dag` for mixed plans.
+2. **No replan or revise of a mission plan** while it is executing. Dynamic replanning
+   refuses mission plans.
+3. **Plan token and cost budgets are not enforced** on the mission path. Only the time
+   limit maps to the mission deadline.
+4. **At-least-once dispatch.** Exactly-once external effects need a worker-side
+   idempotency key that the external system enforces. The platform does not provide one.
+5. **Approval expiry on the mission path is not tested end to end.**
+6. **One intermittent decision-integration failure** (`test_plain_text_step_output_is_not_evidence_on_a_plan`)
+   failed once in a full-suite run and passed on rerun. Not reproduced; the likely cause is
+   shared selector state, not confirmed.
+
+## Reasoning and planning limitations (PR #7)
+
 **Reviewed:** 2026-12-17. This file describes current technical gaps, not a roadmap promise. The reasoning upgrade reuses the existing planning/runtime systems; it does not claim general autonomy.
 
 1. **No per-tool autonomous model feedback loop.** A normal `ModelTaskRunner` task makes one model call, then persists any tool proposals behind the normal permission/approval gates. Tool results are not sent back to the model in that same task. The reasoning `GoalRunner` supports bounded plan → execute → evaluate → revise, and a model-backed planner can receive structured prior outcomes on a later revision, but this is not a durable multi-turn conversational tool loop.

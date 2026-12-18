@@ -379,6 +379,38 @@ levels existed backfill to the conservative level).
 - A configuration write (`AgentRepository.update_config`) is column-scoped:
   it never touches `status`, which stays compare-and-set.
 
+### Mission-backed plan execution (Mission 1)
+
+A plan with `execution_mode = "mission"` runs as one durable mission. The layering
+is:
+
+```
+plan API ──► PlanExecutor ──► MissionPlanBridge ──► MissionService.create / run
+                                    ▲                        │
+                                    │ observer (after each   ▼
+                                    │ state change)     MissionScheduler
+                                    └──── mirror ◄──── (the only advancer)
+```
+
+Rules that the code enforces:
+
+* **One advancer.** Only `MissionScheduler` advances a mission after its first
+  start. The bridge calls `MissionService.run` once to start it. It never runs a
+  step, and it has no timer of its own.
+* **One state machine per execution.** The mission row is the authority. The plan's
+  step runs and plan status are a read model, rebuilt from the mission each time it
+  changes. They are written only through the store's compare-and-set.
+* **One link.** `plan_missions` (migration 19) maps `(plan_id, revision)` to exactly
+  one mission. The check, the mission creation, and the link insert run in one
+  `BEGIN IMMEDIATE` transaction, so concurrent starts in one process or across
+  processes create one mission.
+* **Approval goes through the mission.** A step whose tool requires approval uses the
+  existing `DelegationApprovalGate`. The bridge does not implement its own gate.
+
+What this does not change: `sequential` and `dag` plans keep their existing paths.
+The mission layer is not the only route for delegated work. It is the route a plan
+opts into.
+
 ### Responsibility of each module
 
 | Module | Responsibility | Does **not** do |
@@ -396,7 +428,7 @@ levels existed backfill to the conservative level).
 | `providers/` | `ModelProvider` protocol, request/response models, `MockProvider`, `AnthropicProvider`, `GeminiProvider` (Google AI Studio; both stdlib HTTP + SSE), `ProviderRegistry` with health, `ModelRouter` (deterministic selection, capabilities, explicit fallback, bounded retries), retry policy, HTTP transport abstraction | Contain agent/task business rules; decide permissions |
 | `context/` | Phase 1 structural `ExecutionContext` + Phase 2 `ModelContextBuilder` (token budget, truncation strategies, secret redaction) | Persist state; call providers |
 | `tasks/proposals.py` | Persist model tool-call proposals, ordered per task, CAS status transitions, cancellation | Execute proposals |
-| `planning/` | Multi-step planning engine: verified plans (`spec.py`, deterministic `verifier.py`), deterministic/model planners with bounded repair (`planner.py`), `PlanGraph` over the reasoning `DependencyGraph` (`graph.py`), SQLite plan/step store (`store.py`, migrations v8–v10), sequential task compilation (`execution.py`), bounded DAG scheduling (`dag_executor.py`), success-preserving atomic replanning (`replanning.py`), goal/evaluation contracts and plan budgets; see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) and [`ADVANCED_ARCHITECTURE.md`](ADVANCED_ARCHITECTURE.md) | Execute tools directly; bypass the permission/approval gate; maintain a second task runtime |
+| `planning/` | Multi-step planning engine: verified plans (`spec.py`, deterministic `verifier.py`), deterministic/model planners with bounded repair (`planner.py`), `PlanGraph` over the reasoning `DependencyGraph` (`graph.py`), SQLite plan/step store (`store.py`, migrations v8–v10), sequential task compilation (`execution.py`), bounded DAG scheduling (`dag_executor.py`), mission-backed execution that mirrors one durable mission per plan revision (`mission_bridge.py`), success-preserving atomic replanning (`replanning.py`), goal/evaluation contracts and plan budgets; see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) and [`ADVANCED_ARCHITECTURE.md`](ADVANCED_ARCHITECTURE.md) | Execute tools directly; bypass the permission/approval gate; maintain a second task runtime |
 | `observability/` | Structured JSON logger, centralized redaction (`redaction.py`), request identity (`context.py`), `Tracer` with trace ids and timed spans, in-process metrics + Prometheus exposition (`metrics.py`), persisted statistics (`statistics.py`), rate limiter (`ratelimit.py`), diagnostics (`diagnostics.py`) | Ship to external collectors; hold domain state |
 | `api/` | Versioned `/v1` HTTP surface, request id, rate limit, auth, body-size limit, paging (`pagination.py`), declarative route table + OpenAPI (`openapi.py`), JSON error mapping, CLI | Contain domain logic |
 | `lifecycle/` | Immutable transition tables + `StateMachine.require` | Mutate entities |
@@ -572,6 +604,24 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   approvals created before risk levels existed backfill to the conservative
   level).
 
+## Distributed mission dispatch (optional)
+
+`agent_core/distributed/` adds delivery of mission steps to worker nodes. It is off by default.
+
+- **Source of truth.** The mission assignment (`mission_requests`) decides who holds a step and
+  what it reported. A transport delivery is a view on that assignment, keyed by the assignment's
+  `request_id`.
+- **Atomic dispatch.** `DistributedMissionDispatch.open_assignment` opens the assignment and
+  enqueues its delivery in one transaction. `MissionDispatch` calls it where it used to open the
+  assignment directly.
+- **Node path.** Lease (bound agents only, capacity checked) → work → single fenced commit. The
+  commit writes the mission result inside the same transaction as the transport's `done`
+  transition.
+- **Advancement.** The scheduler is still the only advancement path. Its tick runs node-loss
+  maintenance, and nothing else advances missions.
+
+See [DISTRIBUTED_TRANSPORT.md](DISTRIBUTED_TRANSPORT.md) for guarantees, security, and limits.
+
 ## Extensibility points
 
 - **Model providers**: implement the `ModelProvider` protocol
@@ -624,6 +674,6 @@ The unified `agent_core` runtime connects all subsystems into one canonical exec
 - **Persisted multi-step plans (`agent_core/planning/`)**: `PlanningService` remains the public persisted planning entry point. Both its sequential executor and DAG executor materialize work through canonical task/runtime controls. Caller acceptance checks are evaluated against persisted step outputs before a plan is marked complete.
 - **Reasoning feedback boundary**: `GoalRunner` provides a bounded plan → execute → evaluate → revise cycle. The ordinary `ModelTaskRunner` remains single-call-per-task; tool results are not fed into an autonomous model loop in the same task.
 - **Hybrid Memory in Model Context (`agent_core/runtime/model_executor.py`)**: `ModelTaskRunner._memory_section` queries `HybridMemoryRetriever` + `ContextOptimizer` before model calls, enforces `MemoryPermissions`, falls back gracefully to lexical `MemoryService.search()`, and safeguards critical/high-importance records during `MemoryConsolidator.consolidate()`.
-- **Multi-Agent & Workflow Runtime**: `CapabilityRegistry.sync_from_agent_service()` discovers registered agents; `SupervisorAgent.coordinate_runtime()` executes delegated steps through `TaskService` + `SequentialRuntime`; `WorkflowEngine` applies `WorkflowStep.timeout_s` deadlines via `ThreadPoolExecutor`, persists checkpoints to `SqliteWorkflowStore`, and supports `run_with_tasks(...)`. Workflow actions receive cooperative cancellation signals; a non-cooperative action may continue in its thread after a timed-out result, so this is not process isolation (see [`WORKFLOW_EXECUTION.md`](WORKFLOW_EXECUTION.md)).
+- **Multi-Agent & Workflow Runtime**: `CapabilityRegistry.sync_from_agent_service()` discovers registered agents; `SupervisorAgent.coordinate()` runs a validated step graph with capacity-reserved workers, deadlines, cancellation, safe failover, supervisor dispatch and attempt budgets, approval holds, clarification and handoff signals, and durable mission checkpoints with resume (migration 11, `coordination_missions` and `coordination_checkpoints`); `SupervisorAgent.coordinate_runtime()` executes delegated steps through `TaskService` + `SequentialRuntime` (see [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md)); `WorkflowEngine` applies `WorkflowStep.timeout_s` deadlines via `ThreadPoolExecutor`, persists checkpoints to `SqliteWorkflowStore`, and supports `run_with_tasks(...)`. Workflow actions receive cooperative cancellation signals; a non-cooperative action may continue in its thread after a timed-out result, so this is not process isolation (see [`WORKFLOW_EXECUTION.md`](WORKFLOW_EXECUTION.md)).
 - **Provider & Tool Intelligence**: `ModelRouter` integrates `CircuitBreaker`, `BudgetLedger`, and `ProviderPerformanceTracker`. `SequentialRuntime` integrates `ToolHealthMonitor` and persistent `SqliteToolIdempotencyStore`.
-- **Scoped Token Auth & `/v1` Endpoints**: `ApiServer` verifies HMAC-SHA256 `TokenAuthority` bearer tokens (signed with dedicated `AGENT_CORE_TOKEN_SIGNING_SECRET`) and exposes `/v1/tokens`, `/v1/goals`, `/v1/goals/{goal_id}/plan`, `/v1/workflows`, `/v1/supervisor/coordinate`, and `/v1/evaluation/report`.
+- **Scoped Token Auth & `/v1` Endpoints**: `ApiServer` verifies HMAC-SHA256 `TokenAuthority` bearer tokens (signed with dedicated `AGENT_CORE_TOKEN_SIGNING_SECRET`) and exposes `/v1/tokens`, `/v1/goals`, `/v1/goals/{goal_id}/plan`, `/v1/workflows`, `/v1/supervisor/coordinate`, `/v1/supervisor/roster`, and `/v1/evaluation/report`.

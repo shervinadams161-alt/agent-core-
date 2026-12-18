@@ -68,7 +68,7 @@ _STEP_KEYS = frozenset(
     }
 )
 _STRATEGIES = frozenset({"auto", "deterministic", "model"})
-EXECUTION_MODES = frozenset({"sequential", "dag"})
+EXECUTION_MODES = frozenset({"sequential", "dag", "mission"})
 
 
 class PlanStatus(StrEnum):
@@ -90,6 +90,9 @@ ACTIVE_PLAN_STATUSES: frozenset[PlanStatus] = frozenset(
     {PlanStatus.EXECUTING, PlanStatus.WAITING_APPROVAL, PlanStatus.RETRY_SCHEDULED}
 )
 VALID_STRATEGIES = _STRATEGIES
+#: Execution modes that run through the DAG executor and may delegate steps. ``mission`` runs
+#: the whole plan as one durable mission (see ``mission_bridge``).
+DAG_EXECUTION_MODES: frozenset[str] = frozenset({"dag", "mission"})
 
 
 @dataclass(frozen=True, slots=True)

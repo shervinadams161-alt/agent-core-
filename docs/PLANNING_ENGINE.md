@@ -337,4 +337,84 @@ ninth audit category (`AUDIT_CATEGORIES`).
 * parallel execution is available only through `execution_mode = "dag"`;
   resource constraints serialize conflicting steps even inside a batch;
 * a plan's step list is immutable once persisted; every change is a new
-  revision.
+  revision;
+* `execution_mode = "mission"` requires every step to be delegated and cannot be
+  replanned; its budget is limited to the time deadline (see the mission section).
+
+## Delegated step semantics (multi-agent)
+
+When a plan step names a capability, `DagPlanExecutor` delegates it through
+`SupervisorAgent.coordinate` as a single-step graph. The plan's remaining deadline
+is passed as the delegation deadline. The following outcomes are distinguished:
+
+* A preflight failure that is retryable (nothing was materialised) fails over to
+  another worker. This is a `PreExecutionError`.
+* A worker that started and then failed is terminal for that step. The step is
+  never re-run on another agent.
+* A delegation that expired while its worker may still be running is recorded with
+  error code `unknown_outcome`, not `delegation_failed`.
+* A step waiting for approval is not counted as a failure.
+
+The delegation semantics are described in
+[`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md#failure-and-recovery-rules).
+
+## Mission-backed execution (`execution_mode = "mission"`)
+
+`execution_mode = "mission"` runs a plan as **one durable mission** through
+`MissionService`, and the `MissionScheduler` is the only thing that advances it. It
+is an explicit opt-in. `sequential` and `dag` plans are unchanged and do not use a
+mission.
+
+Status: **implemented and HTTP-integrated** (create, execute, status, cancel) and
+**process-tested** (SIGKILL, restart, cross-process duplicate prevention). Code:
+`agent_core/planning/mission_bridge.py`.
+
+How it works:
+
+* **Eligibility.** Every step must name a `capability` (every step is delegated). A
+  mission-mode plan with an undelegated step is refused with `validation_error`. An
+  unknown tool is refused. Planning and verification are unchanged; the verifier
+  still proves each capability has a live worker holding the tool grant.
+* **One mission per plan revision.** Starting a plan creates its mission and a
+  `plan_missions` row in one `BEGIN IMMEDIATE` transaction. Concurrent starts, in
+  one process or across processes sharing a database, create exactly one mission.
+  Re-executing returns the same mission.
+* **Advancement.** The bridge calls `MissionService.run` once to start the mission.
+  After that, the scheduler advances it. The bridge never runs a step itself.
+* **Status mirror.** A mission change notifies the bridge through a mission observer
+  (`MissionService.add_observer`). The bridge re-derives each step run and the plan
+  status from the mission row, and writes only through the store's compare-and-set.
+  The mirror is a read model. It never invents an outcome.
+* **Approval.** A step whose tool requires approval goes through the mission's
+  existing durable approval gate. The plan shows `waiting_approval` until the
+  approval is decided. A denial fails the step; the tool body never runs.
+* **Deadline.** The plan's `deadline_at` becomes the mission deadline. A plan already
+  past its deadline is refused before a mission is created.
+* **Cancellation.** `POST /v1/plans/{id}/cancel` on a mission plan cancels its
+  mission. The mirror then records the terminal state on the plan and its steps.
+* **Terminal missions close their steps.** When a mission ends, a step that has no
+  recorded outcome is closed as `failed` (or `cancelled`). It is never closed as
+  succeeded.
+
+Failure semantics. A worker that reports `failed` fails its step. The mission then
+fails each dependent with `dependency_failed`, so no dependent runs. A
+non-idempotent step whose assignment expires is reported as an uncertain outcome
+and goes to reconciliation. It is not re-run.
+
+Not supported in mission mode:
+
+* a mixed plan (some steps delegated, some not) is refused rather than split;
+* dynamic replanning refuses mission plans, and `revise` is refused while the plan
+  is `executing`, so a rewritten step list cannot orphan a running mission. A plan
+  that has finished is terminal and cannot be revised either;
+* the plan's token and cost budget (`max_tokens`, `max_cost_usd`) is not enforced by
+  the mission path. Only the time limit is mapped to the mission deadline.
+
+Claim boundary. The mission path gives at-least-once step dispatch, the same
+guarantee as the underlying mission. It does not give exactly-once external side
+effects. That requires the worker to supply an idempotency key that the external
+system enforces. The research behind this choice is in
+[`MISSION_WORKERS.md`](MISSION_WORKERS.md) and the Mission 4 notes: durable workflow
+engines promise at-least-once activity execution, and make the activity body
+responsible for idempotency (for example, Temporal's activity-retry documentation and
+the Durable Workflow execution guarantees).

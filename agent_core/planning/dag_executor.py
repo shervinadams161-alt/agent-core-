@@ -31,15 +31,22 @@ from ..errors import (
     AgentCoreError,
     BudgetExceededError,
     ConflictError,
-    DelegationError,
     NotFoundError,
     PlanInvalidError,
 )
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..models import AgentStatus, ApprovalStatus, TaskStatus
+from ..multi_agent.decision import (
+    DecisionPolicy,
+    DecisionRecord,
+    SpecialistOutcome,
+    evaluate_decision,
+    parse_report,
+)
 from ..multi_agent.supervisor import (
     DelegatedStep,
+    PreExecutionError,
     SupervisorAgent,
     TerminalDelegationError,
 )
@@ -952,7 +959,7 @@ class DagPlanExecutor:
             raise _PreflightError(
                 "multi-agent supervisor is not configured", code="delegation_unavailable"
             )
-        supervisor.registry.sync_from_agent_service(self._agents)
+        supervisor.sync_workers(self._agents)
         captured: dict[str, _StepOutcome] = {}
 
         def _worker(profile: Any, step_id: str, payload: Any) -> str:
@@ -978,7 +985,8 @@ class DagPlanExecutor:
                 )
             except _PreflightError as exc:
                 if exc.retryable:
-                    raise DelegationError(str(exc)) from exc
+                    # Nothing was materialised: failover to another worker is safe.
+                    raise PreExecutionError(str(exc)) from exc
                 captured["outcome"] = _StepOutcome(
                     step.id,
                     replace(
@@ -1014,6 +1022,15 @@ class DagPlanExecutor:
                 )
             return json.dumps({"ok": True})
 
+        deadline_seconds: float | None = None
+        if plan.deadline_at is not None:
+            remaining = (plan.deadline_at - self._clock.now()).total_seconds()
+            if remaining <= 0:
+                raise BudgetExceededError(
+                    "plan deadline exceeded",
+                    details={"reason": "plan_deadline", "plan_id": plan.id},
+                )
+            deadline_seconds = min(remaining, supervisor.limits.max_deadline_seconds)
         report = supervisor.coordinate(
             [
                 DelegatedStep(
@@ -1025,6 +1042,8 @@ class DagPlanExecutor:
             ],
             _worker,
             depth=1,
+            deadline_seconds=deadline_seconds,
+            trace_id=trace_id,
         )
         if "outcome" in captured:
             outcome = captured["outcome"]
@@ -1044,10 +1063,15 @@ class DagPlanExecutor:
             return outcome
         failure = report.results.get(step.id)
         message = failure.error if failure is not None else "no worker available"
+        # An expired or cancelled worker may still be running: the outcome is unknown,
+        # so the step must not be treated as a clean failure eligible for re-run.
+        code = "delegation_failed"
+        if failure is not None and failure.side_effects_possible:
+            code = "unknown_outcome"
         failed = replace(
             run,
             status=StepRunStatus.FAILED,
-            error={"code": "delegation_failed", "message": message},
+            error={"code": code, "message": message},
             ended_at=self._clock.now(),
             updated_at=self._clock.now(),
         )
@@ -1547,6 +1571,7 @@ class DagPlanExecutor:
             criteria=plan.goal_spec.get("success_criteria_checks"),
         )
         failure_error: dict[str, Any] | None = None
+        decision = self._plan_decision(plan, runs, status, trace_id=trace_id)
         if status is PlanStatus.COMPLETED:
             overrun = budget.exceeded()
             if overrun is not None:
@@ -1565,6 +1590,19 @@ class DagPlanExecutor:
                         check.to_dict() for check in evaluation.checks if not check.passed
                     ],
                 }
+            elif decision is not None and not decision.accepted:
+                # A plan with a decision policy completes only on an accepted decision.
+                status = PlanStatus.FAILED
+                failure_error = {
+                    "code": "decision_not_accepted",
+                    "message": "; ".join(decision.reasons) or decision.verdict.value,
+                    "verdict": decision.verdict.value,
+                }
+        result_payload: dict[str, Any] | None = None
+        if status is PlanStatus.COMPLETED:
+            result_payload = {"evaluation": evaluation.to_dict()}
+        if decision is not None:
+            result_payload = {**(result_payload or {}), "decision": decision.to_dict()}
         updated = replace(
             plan,
             status=status,
@@ -1575,9 +1613,7 @@ class DagPlanExecutor:
                 if status is PlanStatus.COMPLETED
                 else failure_error or self._plan_error(runs, status)
             ),
-            result=(
-                {"evaluation": evaluation.to_dict()} if status is PlanStatus.COMPLETED else None
-            ),
+            result=result_payload,
             pending_approval_id=(
                 next(
                     (
@@ -1650,6 +1686,73 @@ class DagPlanExecutor:
                 pending_approval_id=updated.pending_approval_id,
             )
         return updated, representative
+
+    def _plan_decision(
+        self,
+        plan: PlanRecord,
+        runs: dict[str, PlanStepRun],
+        status: PlanStatus,
+        *,
+        trace_id: str | None,
+    ) -> DecisionRecord | None:
+        """Evidence and consensus over the plan's delegated steps, when the plan asks for it.
+
+        It uses the same ``evaluate_decision`` as the supervisor path, over the step
+        outputs stored in ``plan_steps``. It runs only once the plan is final (completed
+        or failed), so a parked plan is never decided early. It is recomputed on every
+        finish, so a restart reproduces the same record from durable state.
+        """
+        raw = plan.goal_spec.get("decision_policy")
+        if not raw or status not in (PlanStatus.COMPLETED, PlanStatus.FAILED):
+            return None
+        policy = DecisionPolicy.from_dict(raw)
+        specialists = [step for step in plan.steps if step.capability]
+        if not specialists:
+            return None
+        outcomes: list[SpecialistOutcome] = []
+        for step in specialists:
+            run = runs.get(step.id)
+            agent = (run.agent_id if run is not None and run.agent_id else None) or (
+                f"unassigned:{step.id}"
+            )
+            expertise = self._supervisor._expertise(agent) if self._supervisor else 1.0
+            if run is None or run.status not in _TERMINAL_RUN:
+                outcomes.append(
+                    SpecialistOutcome(
+                        step_id=step.id,
+                        agent_id=agent,
+                        expertise=expertise,
+                        missing_reason="not_completed",
+                    )
+                )
+                continue
+            if run.status is StepRunStatus.SUCCEEDED:
+                report = parse_report(run.output)
+                outcomes.append(
+                    SpecialistOutcome(
+                        step_id=step.id,
+                        agent_id=agent,
+                        expertise=expertise,
+                        report=report,
+                        missing_reason=None if report is not None else "no_report",
+                    )
+                )
+                continue
+            code = (run.error or {}).get("code") if run.error else None
+            outcomes.append(
+                SpecialistOutcome(
+                    step_id=step.id,
+                    agent_id=agent,
+                    expertise=expertise,
+                    missing_reason=str(code or run.status.value),
+                )
+            )
+        decision = evaluate_decision(outcomes, policy)
+        return replace(
+            decision,
+            decision_id=f"dec_{plan.id}_r{plan.revision}",
+            trace_id=trace_id,
+        )
 
     @staticmethod
     def _plan_error(runs: dict[str, PlanStepRun], status: PlanStatus) -> dict[str, Any] | None:
