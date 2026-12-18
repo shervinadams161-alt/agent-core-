@@ -1422,7 +1422,9 @@ def build_openapi_document(*, version: str) -> dict[str, Any]:
                 "Runtime foundation for registerable, permissioned agents. Every /v1 route "
                 "requires the bearer token when one is configured, except /v1/health and "
                 "/v1/version. Operator routes additionally require the X-Operator-Key header. "
-                "List endpoints page with limit/offset and return count, limit, offset and "
+                "Knowledge routes allow scoped agent tokens only in the default project; "
+                "non-default projects require the trusted static operator bearer. List "
+                "endpoints page with limit/offset and return count, limit, offset and "
                 'has_more. Errors are {"error": {"code", "message", "details"?}}. Every '
                 "response carries X-Request-Id."
             ),

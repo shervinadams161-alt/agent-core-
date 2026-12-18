@@ -275,3 +275,149 @@ def test_project_scope_is_enforced_on_documents_and_research(server: ApiServer) 
         f"/v1/agents/{agent_id}/knowledge/documents/{document_id}?project=a",
     )
     assert status == 404
+
+
+def test_scoped_agent_token_cannot_access_non_default_project(
+    server: ApiServer, container: Container
+) -> None:
+    agent_id = _agent(server, "knowledge-project-isolation")
+    assert _ingest(server, agent_id, project="a", source_id="one", content="PROJECT A")[0] == 201
+    status, other_project = _ingest(
+        server, agent_id, project="b", source_id="two", content="PROJECT B SECRET"
+    )
+    assert status == 201
+    other_document_id = other_project["document"]["document_id"]
+    assert (
+        _ingest(server, agent_id, project="default", source_id="default", content="default")[0]
+        == 201
+    )
+    assert container.token_authority is not None
+    token = container.token_authority.issue(agent_id, scopes=("knowledge:read", "knowledge:write"))
+    scoped = {"authorization": f"Bearer {token}"}
+
+    # A scoped identity has no trusted project-membership claim. It cannot
+    # switch namespaces, including on reads whose owner_agent_id matches.
+    for query in ("b", "a", "B"):
+        status, denied = _req(
+            server,
+            "GET",
+            f"/v1/agents/{agent_id}/knowledge/search?project={query}&q=secret&mode=lexical",
+            headers=scoped,
+        )
+        assert status == 403, (query, status, denied)
+        assert denied["error"]["details"]["reason"] == "project_not_authorized"
+
+    # Default-project access remains available with the same scoped token.
+    status, found = _req(
+        server,
+        "GET",
+        f"/v1/agents/{agent_id}/knowledge/search?q=default&mode=lexical",
+        headers=scoped,
+    )
+    assert status == 200 and found["count"] == 1
+    assert (
+        _req(
+            server,
+            "POST",
+            f"/v1/agents/{agent_id}/knowledge/documents",
+            {
+                "project": "b",
+                "source_id": "cross",
+                "format": "text",
+                "content": "must not be written",
+            },
+            headers=scoped,
+        )[0]
+        == 403
+    )
+    status, denied = _req(
+        server,
+        "GET",
+        f"/v1/agents/{agent_id}/knowledge/documents/{other_document_id}?project=b",
+        headers=scoped,
+    )
+    assert status == 403
+    assert denied["error"]["details"]["reason"] == "project_not_authorized"
+
+    # The trusted operator bearer can still administer its explicit projects.
+    status, research = _req(
+        server,
+        "POST",
+        f"/v1/agents/{agent_id}/knowledge/research",
+        {"objective": "Reef", "project": "a"},
+    )
+    assert status == 201
+    plan_id = research["research"]["plan"]["id"]
+    status, denied = _req(
+        server,
+        "POST",
+        f"/v1/agents/{agent_id}/knowledge/research",
+        {"objective": "cross-project", "project": "a"},
+        headers=scoped,
+    )
+    assert status == 403
+    assert denied["error"]["details"]["reason"] == "project_not_authorized"
+    status, denied = _req(
+        server,
+        "POST",
+        f"/v1/agents/{agent_id}/knowledge/research/{plan_id}/evidence",
+        {
+            "project": "a",
+            "question_id": "none",
+            "chunk_id": "none",
+            "quote": "none",
+        },
+        headers=scoped,
+    )
+    assert status == 403
+    assert denied["error"]["details"]["reason"] == "project_not_authorized"
+
+    for path, body in (
+        (
+            f"/v1/agents/{agent_id}/knowledge/research/{plan_id}/claims",
+            {
+                "project": "a",
+                "question_id": "none",
+                "subject": "subject",
+                "predicate": "predicate",
+                "value": "value",
+                "evidence_ids": [],
+            },
+        ),
+        (
+            f"/v1/agents/{agent_id}/knowledge/research/{plan_id}/questions/none/status",
+            {"project": "a", "status": "answered"},
+        ),
+        (
+            f"/v1/agents/{agent_id}/knowledge/answer",
+            {
+                "project": "a",
+                "query": "secret",
+                "mode": "lexical",
+                "answer": {"claims": []},
+            },
+        ),
+    ):
+        status, denied = _req(server, "POST", path, body, headers=scoped)
+        assert status == 403, (path, status, denied)
+        assert denied["error"]["details"]["reason"] == "project_not_authorized"
+
+    for suffix in ("", "/evidence-plan"):
+        status, denied = _req(
+            server,
+            "GET",
+            f"/v1/agents/{agent_id}/knowledge/research/{plan_id}{suffix}?project=a",
+            headers=scoped,
+        )
+        assert status == 403
+        assert denied["error"]["details"]["reason"] == "project_not_authorized"
+
+    # Cross-agent isolation is still enforced for default-project requests.
+    other_id = _agent(server, "knowledge-project-other")
+    status, denied = _req(
+        server,
+        "GET",
+        f"/v1/agents/{other_id}/knowledge/search?q=default&mode=lexical",
+        headers=scoped,
+    )
+    assert status == 403 and denied["error"]["code"] == "permission_denied"

@@ -3,6 +3,9 @@
 This module contains only request/response adaptation.  Ownership is enforced
 by the callback supplied from ``routes.build_router`` before every operation;
 the service repeats owner/project predicates in SQLite for library callers.
+Scoped agent tokens are restricted to the default project because the HTTP
+identity has no trusted project-membership claim; non-default projects require
+the static operator bearer. Library hosts must authorize project membership.
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ import json
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from ..errors import NotFoundError, ValidationError
+from ..errors import NotFoundError, PermissionDeniedError, ValidationError
 from ..knowledge import (
     DraftAnswer,
     KnowledgeScope,
@@ -108,10 +111,21 @@ def register_knowledge_routes(
     def scope(request: Request, project: str | None = None) -> KnowledgeScope:
         agent_id = request.params["agent_id"]
         owned_agent(request, agent_id)
+        selected_project = "default" if project is None else project
         try:
-            return KnowledgeScope(agent_id, project or "default")
+            current_scope = KnowledgeScope(agent_id, selected_project)
         except ValueError as exc:
             raise _as_validation(exc) from exc
+        # A project is a security boundary, not merely a SQL filter.  Scoped
+        # agent tokens have no trusted project-membership claim, so they may
+        # use only the default namespace.  The static operator bearer has
+        # identity=None and remains the trusted control-plane caller.
+        if current_scope.project != "default" and request.agent_identity is not None:
+            raise PermissionDeniedError(
+                "access to a non-default knowledge project requires the operator",
+                details={"reason": "project_not_authorized"},
+            )
+        return current_scope
 
     def project_from_body(body: Mapping[str, Any]) -> str:
         return _required_string({"project": body.get("project", "default")}, "project")

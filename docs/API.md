@@ -213,8 +213,11 @@ histograms. Labels always come from bounded sets — never ids or free text.
 
 Knowledge belongs to an agent and a project (default `default`). Agent ownership and the
 `knowledge:read` or `knowledge:write` token scope are enforced independently of the project
-filter. Document writes are idempotent by source and content; repeated identical ingestion does
-not create a new version. Source text is returned by document/chunk/search APIs, but audit events
+filter. A scoped agent token has no trusted project-membership claim, so it may access only the
+`default` project; a non-default project requires the trusted static operator bearer and returns
+`403 permission_denied` with `details.reason = project_not_authorized` for a scoped token.
+Document writes are idempotent by source and content; repeated identical ingestion does not
+create a new version. Source text is returned by document/chunk/search APIs, but audit events
 contain identifiers and metadata only.
 
 | Method and endpoint | Purpose |
