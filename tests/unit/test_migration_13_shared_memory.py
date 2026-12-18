@@ -67,8 +67,9 @@ def _insert_legacy(db: SqliteDatabase, *, duplicate_key: bool = False) -> None:
 def test_upgrade_makes_owner_admin_and_backfills_keys(monkeypatch):
     db = _legacy_db(monkeypatch)
     _insert_legacy(db)
-    # Highest migration version: 21 adds versioned knowledge documents and research.
-    assert migrations.apply_migrations(db) == 21
+    # Latest main owns migration 21 (knowledge). Mission 2 appends binding and gate
+    # context migrations as 22 and 23 so existing knowledge databases remain valid.
+    assert migrations.apply_migrations(db) == 23
     role = db.query_one(
         "SELECT role FROM shared_memory_members WHERE namespace='legacy' AND agent_id='owner'"
     )

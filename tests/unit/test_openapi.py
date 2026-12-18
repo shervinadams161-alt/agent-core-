@@ -89,6 +89,7 @@ class TestRouteTable:
             ("POST", "/v1/missions/{mission_id}/requests/{request_id}/answer"),
             ("POST", "/v1/missions/{mission_id}/requests/{request_id}/cancel"),
             ("POST", "/v1/approvals/{approval_id}/cancel"),
+            ("POST", "/v1/approvals/{approval_id}/revoke"),
             ("POST", "/v1/approvals/expire"),
             ("POST", "/v1/supervisor/coordinate"),
             ("GET", "/v1/supervisor/roster"),

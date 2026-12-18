@@ -230,9 +230,14 @@ class TestActivation:
         assert critical.sensitive is True
         assert critical.risk is RiskLevel.CRITICAL
 
-        # The wrapped tool still executes through the registry.
+        # Direct sensitive execution is fail-closed; the governed runtime capability
+        # preserves the wrapped-tool execution and output-validation coverage.
+        context = ToolContext(task_id="t", agent_id="a", session_id="s")
+        denied, _ = container.registry.execute("demo.safe", {}, context)
+        assert denied.error["code"] == "approval_required"
+        capability = container.registry._grant_execution("demo.safe")
         result, _ = container.registry.execute(
-            "demo.safe", {}, ToolContext(task_id="t", agent_id="a", session_id="s")
+            "demo.safe", {}, context, execution_capability=capability
         )
         assert result.ok is True
         assert declared_safe.calls == 1

@@ -794,7 +794,18 @@ ROUTES: tuple[RouteSpec, ...] = (
         "multi-agent",
         auth="operator",
         body=(
-            B("steps", "array", "delegated steps with capabilities", required=True),
+            B(
+                "steps",
+                "array",
+                "delegated steps with capabilities, depends_on, idempotent, "
+                "requires_approval, allowed_handoffs, required_tool, and exact payload",
+                required=True,
+            ),
+            B(
+                "coordination_id",
+                "string",
+                "Durable coordination id; repeat it to resume the same approval and graph state.",
+            ),
             B("deadline_seconds", "number", "Whole-coordination deadline in seconds."),
             B(
                 "decision_policy",
@@ -873,7 +884,7 @@ ROUTES: tuple[RouteSpec, ...] = (
     _route(
         "POST",
         "/v1/missions/{mission_id}/cancel",
-        "operator only: cancel a mission and every open request in it",
+        "operator only: cancel a mission, its open requests, and every unconsumed approval",
         "missions",
         auth="operator",
     ),
@@ -918,13 +929,14 @@ ROUTES: tuple[RouteSpec, ...] = (
         "GET",
         "/v1/missions/{mission_id}/steps/{step_id}/assignment",
         "worker (agent token, scope mission:work): read only this assignment's exact step "
-        "definition (including review/revision input) and any clarification answer",
+        "definition and clarification after validating its durable approval binding",
         "missions",
     ),
     _route(
         "POST",
         "/v1/missions/{mission_id}/steps/{step_id}/result",
-        "worker: report success or failure of the assigned step (idempotent by correlation_id)",
+        "worker: report success or failure of the assigned step after revalidating its lease "
+        "and exact approval binding (idempotent by correlation_id)",
         "missions",
         body=(
             B("correlation_id", "string", "1-128 chars of A-Z a-z 0-9 . _ : -", required=True),
@@ -962,7 +974,8 @@ ROUTES: tuple[RouteSpec, ...] = (
     _route(
         "POST",
         "/v1/missions/{mission_id}/steps/{step_id}/heartbeat",
-        "worker: renew the lease on the step it holds; refused once the lease has lapsed",
+        "worker: renew the lease after revalidating the current assignment and approval "
+        "binding; refused once the lease has lapsed",
         "missions",
     ),
     _route(
@@ -976,7 +989,7 @@ ROUTES: tuple[RouteSpec, ...] = (
         "GET",
         "/v1/approvals/{approval_id}/history",
         "state changes of one approval (requested, decided, consumed, released, cancelled, "
-        "expired)",
+        "revoked, expired)",
         "approvals",
     ),
     _route(
@@ -990,8 +1003,16 @@ ROUTES: tuple[RouteSpec, ...] = (
     ),
     _route(
         "POST",
+        "/v1/approvals/{approval_id}/revoke",
+        "operator only: revoke a pending or approved-but-unconsumed approval",
+        "approvals",
+        auth="operator",
+        body=(B("reason", "string"),),
+    ),
+    _route(
+        "POST",
         "/v1/approvals/expire",
-        "operator only: expire every pending approval past its deadline",
+        "operator only: expire every pending or approved approval past its deadline",
         "approvals",
         auth="operator",
     ),

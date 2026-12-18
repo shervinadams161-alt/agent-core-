@@ -691,6 +691,61 @@ class TestRestartsAndResume:
             ("waiting", "awaiting_result"),
         }
 
+    def test_crash_while_coordination_approval_is_pending_then_resume(
+        self, make_server: Any
+    ) -> None:
+        s = make_server(scheduler=False)
+        s.start()
+        status, registered = s.call(
+            "POST",
+            "/v1/agents",
+            {
+                "name": "coordination-restart-worker",
+                "capabilities": ["echo"],
+                "allowed_tools": ["echo"],
+            },
+        )
+        assert status == 201, registered
+        request = {
+            "steps": [
+                {
+                    "step_id": "a",
+                    "required_capability": "echo",
+                    "payload": {"tool": "echo", "arguments": {"message": "restart"}},
+                    "requires_approval": True,
+                }
+            ]
+        }
+        status, first = s.call("POST", "/v1/supervisor/coordinate", request, operator=True)
+        assert status == 409, first
+        coordination_id = first["coordination_id"]
+        request["coordination_id"] = coordination_id
+        approval_id = _pending_approval(s)
+        s.kill()
+
+        restarted = make_server(scheduler=False)
+        restarted.start()
+        status, pending = restarted.call(
+            "POST", "/v1/supervisor/coordinate", request, operator=True
+        )
+        assert status == 409, pending
+        assert pending["results"]["a"]["error_code"] == "approval_pending"
+        assert (
+            restarted.call(
+                "POST",
+                f"/v1/approvals/{approval_id}/decision",
+                {"approve": True},
+                operator=True,
+            )[0]
+            == 200
+        )
+        status, resumed = restarted.call(
+            "POST", "/v1/supervisor/coordinate", request, operator=True
+        )
+        assert status == 200, resumed
+        assert resumed["succeeded"] is True
+        assert resumed["coordination_id"] == coordination_id
+
     def test_crash_after_dispatch_resumes_without_redispatch(self, make_server: Any) -> None:
         s = make_server(scheduler=False)
         s.start()
@@ -761,6 +816,35 @@ class TestCancellation:
         )
         status, history = server.call("GET", f"/v1/approvals/{approval_id}/history", operator=True)
         assert any(h["payload"].get("status") == "cancelled" for h in history["history"])
+
+
+def test_operator_revokes_approved_approval_before_dispatch(make_server: Any) -> None:
+    s = make_server(scheduler=False)
+    s.start()
+    w = _workers(s)
+    mid = _mission(
+        s, [{"step_id": "b", "required_capability": "deploy", "requires_approval": True}]
+    )
+    _run(s, mid)
+    approval_id = _pending_approval(s)
+    assert (
+        s.call("POST", f"/v1/approvals/{approval_id}/decision", {"approve": True}, operator=True)[0]
+        == 200
+    )
+
+    status, body = s.call(
+        "POST",
+        f"/v1/approvals/{approval_id}/revoke",
+        {"reason": "invocation changed"},
+        operator=True,
+    )
+    assert status == 200, body
+    assert body["approval"]["status"] == "revoked"
+    assert s.call("POST", f"/v1/approvals/{approval_id}/revoke", {}, token=w["ta"])[0] == 403
+    assert s.call("POST", f"/v1/approvals/{approval_id}/revoke", {}, operator=True)[0] == 409
+    run = _run(s, mid)
+    assert run["results"]["b"]["error_code"] == "approval_denied"
+    assert run["mission"]["status"] == "failed"
 
 
 def test_api_token_constant_is_not_empty() -> None:

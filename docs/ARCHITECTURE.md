@@ -404,12 +404,57 @@ Rules that the code enforces:
   one mission. The check, the mission creation, and the link insert run in one
   `BEGIN IMMEDIATE` transaction, so concurrent starts in one process or across
   processes create one mission.
-* **Approval goes through the mission.** A step whose tool requires approval uses the
-  existing `DelegationApprovalGate`. The bridge does not implement its own gate.
+* **Approval goes through the mission.** A step whose tool or delegation requires
+  approval uses `DelegationApprovalGate` and the mission's durable gate context.
+  The bridge does not implement a second approval system. The canonical binding
+  covers coordination/mission, step, resolved agent, actual tool, original payload,
+  resolved arguments, and requester/session/task owner; legacy delegated row fields
+  remain readable but cannot authorize an unbound invocation.
 
 What this does not change: `sequential` and `dag` plans keep their existing paths.
 The mission layer is not the only route for delegated work. It is the route a plan
 opts into.
+
+### Mission 2 approval and dispatch boundary
+
+The coordinator and durable mission paths share one lifecycle:
+
+```
+DelegatedStep(requires_approval)
+  -> durable gate context (requester/session/task)
+  -> pending Approval row + canonical invocation binding
+  -> operator decision (approved/rejected)
+  -> exact commit consumption + one-time dispatch capability
+  -> fenced mission assignment -> worker continuation or result
+```
+
+`multi_agent/approval_binding.py` constructs the binding, while
+`multi_agent/approval_gate.py` performs exact lookup and commit. Legacy
+`delegate:<capability>` rows and their old arguments remain compatible, but an
+approved row without a concrete exact binding is denied. A pre-dispatch release
+requires the original one-time token, and its token/deadline predicates are checked
+in the atomic update. Attempt termination also retires the token in memory and SQLite.
+`gate_context.py` and `mission_gate_contexts` persist the
+owner across processes; migration 22 adds approval bindings, assignment approval
+metadata, and consumption tokens, and migration 23 adds `coordination_gate_contexts`.
+Approval request/decision/state events carry the binding digest; assignment history links the
+approval id and digest without recording the consumption token.
+
+`MissionRequestStore` is the durable assignment boundary. It refuses missing or
+mismatched approval identity and requires the immutable mission definition to
+remain present and exact. Only the same authorized assignment is a continuation;
+a new agent, handoff, or re-dispatch after lease expiry consumes a fresh approval.
+Worker and distributed paths revalidate that authorization before reading,
+reporting, renewing, completing, or failing work.
+
+`DistributedMissionDispatch` treats the assignment as the source of truth. A
+transport message is current only when its request id, agent, definition, payload,
+idempotency key, node binding, and open lease still match. This check covers
+result, heartbeat, and failure operations; a superseded failure closes only the
+delivery and never mutates the assignment. Independent node processes can use a
+database-only `MissionRequestStore` to validate the consumed approval row; they do
+not need an in-memory approval service. Sensitive registry execution additionally
+requires a single-use runtime capability, so direct registry calls fail closed.
 
 ### Responsibility of each module
 
@@ -419,6 +464,7 @@ opts into.
 | `sessions/` | Session lifecycle bound to one agent (deadlines, `expire_due`); `ConversationService` for the persisted transcript (ordered, deduplicated, no system role) | Own tasks; call models; extend a deadline on activity |
 | `memory/` | Memory records: explicit access rules, retrieval ranking, store protocol, validation, conflict policies, expiry, retention, events | Store bytes (that is the store); inject itself into prompts (that is `runtime/`) |
 | `tasks/` | Task creation (input plan validation, scheduling metadata), lifecycle transitions, append-only transition log, history, approval lifecycle, attempts and retries, step checkpoints (`steps.py`), queue view (`queue.py`) | Run tools |
+| `multi_agent/` | Supervisor coordination, durable missions/scheduler, exact delegation approval bindings and gate contexts, assignments, handoffs, and distributed dispatch fencing | Execute tools directly or treat an old assignment as authorization for a new invocation |
 | `context/` | Build a read-only `ExecutionContext` (identity, grants, schemas, budget) | Store state, call models |
 | `tools/` | Tool contract (`Spec`, `Result`, `ToolError`, `RiskLevel`), registry with enable state, JSON-schema-subset validation of inputs **and** outputs, bounded execution (timeouts), audited governance (`governance.py`), extension admission (`extensions.py`), safe built-ins, memory tools (`memory.py`); see [`TOOLS.md`](TOOLS.md) | Decide permissions; sandbox extension code |
 | `permissions/` | Pure default-deny decision: grant required, approval required for `sensitive` or risk >= `high` tools; reports the tool's risk | Persist approvals (that is `tasks/approvals.py`) |
@@ -484,9 +530,10 @@ constructor arguments:
    - for each plan step: looks up the tool spec, reads the latest approval for
      sensitive tools **matching the step's exact arguments**, evaluates
      `check_tool_permission(agent, spec, task_id=…, arguments=…, approval=…)`,
-     and either executes (schema-validated), parks for a new approval, or
-     fails the task with a structured error; a consumed approval never
-     authorizes a repeat invocation and triggers a fresh approval request;
+     and either consumes the approval at the invocation commit point and executes
+     (schema-validated), parks for a new approval, or fails the task with a
+     structured error; a consumed approval never authorizes a repeat invocation
+     and triggers a fresh approval request;
    - persists each `ToolExecution` immediately; enforces the
      `max_tool_calls_per_task` budget (atomic `increment_tool_calls`, never a
      full-row write);
@@ -537,8 +584,9 @@ constructor arguments:
    - evaluates each proposal in order through the **same** Phase 1 gate:
      registry lookup → `check_tool_permission(agent, spec, task_id, arguments,
      approval)` where an approval is only considered if its stored arguments
-     exactly equal the proposal arguments → execute (if allowed) → persist
-     `ToolExecution` → CAS proposal `executed` → consume approval; sensitive
+     exactly equal the proposal arguments → consume approval at the invocation
+     commit point → execute (if allowed) → persist `ToolExecution` → CAS proposal
+     `executed`; sensitive
      proposals without a usable approval park the task in `waiting_approval`
      with `proposal.status = awaiting_approval`; denied proposals mark the
      proposal `denied`/`rejected` and fail the task. On resume
@@ -602,7 +650,10 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   sessions are `NULL` and never expire).
 - `approvals` gains `risk` (migration v5; `NOT NULL DEFAULT 'high'`, so
   approvals created before risk levels existed backfill to the conservative
-  level).
+  level). Migration 21 adds `binding_json` and `consumption_token`, plus
+  `mission_requests.approval_id` and `approval_binding_json`; migration 23 adds
+  the durable `coordination_gate_contexts` owner mapping. The consumption token
+  is internal and is cleared after a durable assignment commits.
 
 ## Distributed mission dispatch (optional)
 
@@ -616,7 +667,11 @@ Tables: `agents`, `sessions`, `tasks`, `task_transitions`, `approvals`,
   assignment directly.
 - **Node path.** Lease (bound agents only, capacity checked) → work → single fenced commit. The
   commit writes the mission result inside the same transaction as the transport's `done`
-  transition.
+  transition. Lease, heartbeat, and completion recheck the latest open assignment and its
+  exact durable approval binding; stale or tampered deliveries are closed without execution.
+- **Independent processes.** A node-side `MissionRequestStore` can validate the consumed
+  approval row directly from SQLite, so gated delivery does not depend on the parent
+  process's in-memory `ApprovalService`.
 - **Advancement.** The scheduler is still the only advancement path. Its tick runs node-loss
   maintenance, and nothing else advances missions.
 

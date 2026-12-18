@@ -372,8 +372,13 @@ def test_generated_review_approval_has_one_owner(
     assert waiting.status is PlanStatus.WAITING_APPROVAL
     approvals = container.approvals.list()
     assert len(approvals) == 2
+    # Keep the legacy delegated row name for policy-only reviews, while the canonical
+    # binding identifies the actual review tool in both approval schemas.
     expected_tool = "review.emit" if sensitive_tool else "delegate:reviewer"
     assert {approval.tool_name for approval in approvals} == {expected_tool}
+    for approval in approvals:
+        binding = approval.binding or {}
+        assert binding.get("tool", binding.get("tool_name")) == "review.emit"
     assert reviewers.calls == []
 
     for approval in approvals:

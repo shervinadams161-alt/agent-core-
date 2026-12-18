@@ -100,6 +100,7 @@ class ApprovalStatus(StrEnum):
     REJECTED = "rejected"
     EXPIRED = "expired"
     CANCELLED = "cancelled"
+    REVOKED = "revoked"
     CONSUMED = "consumed"
 
 
@@ -503,11 +504,18 @@ class Approval:
     #: Risk level of the tool at the time the approval was requested
     #: (``low`` / ``medium`` / ``high`` / ``critical``).
     risk: str = "high"
+    #: Canonical invocation identity.  This is intentionally separate from the legacy
+    #: ``arguments`` field: delegated approvals need mission/step/agent/tool binding in
+    #: addition to the exact tool arguments, while older rows and callers remain readable.
+    binding: dict[str, Any] | None = None
+    #: One-time capability used only by the durable dispatch commit.  Never expose this
+    #: through ``to_dict``; it is cleared when the assignment is committed.
+    consumption_token: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         from .clock import format_iso
 
-        return {
+        payload = {
             "id": self.id,
             "agent_id": self.agent_id,
             "task_id": self.task_id,
@@ -523,6 +531,9 @@ class Approval:
             "decided_by": self.decided_by,
             "decision_reason": self.decision_reason,
         }
+        if self.binding is not None:
+            payload["binding"] = dict(self.binding)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,7 +10,7 @@ served at `GET /v1/docs`.
 |---|---|
 | `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
-| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `POST /v1/approvals/{id}/revoke`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
 If no token is configured the server refuses to bind any non-loopback address
 (`ConfigError`). Tokens are compared in constant time and never logged or
@@ -625,9 +625,10 @@ For a sensitive tool the response is `task.status = "waiting_approval"`,
 
 **Repeated sensitive calls.** Every sensitive tool invocation needs its own
 approval. If a task plan calls the same sensitive tool twice, the first call
-consumes the first approval (`status = "consumed"`) and the second call returns
-another `waiting_approval` with a **new** `pending_approval_id`. A consumed
-approval neither authorizes the second call nor blocks a new approval request.
+consumes the first approval at the invocation commit point (`status = "consumed"`)
+and the second call returns another `waiting_approval` with a **new**
+`pending_approval_id`. A consumed approval neither authorizes the second call nor
+blocks a new approval request.
 An approval is also bound to the exact arguments that were requested: an
 approval for `{"title": "A"}` never authorizes a call with `{"title": "B"}`.
 
@@ -720,10 +721,17 @@ with the API). The embedded worker never auto-recovers orphaned tasks.
 
 → `200 {"approvals": [...], "count": n, "limit": 100, "offset": 0, "has_more":
 false}` (insertion order) · `200 {"approval": {...}}`. Reading lazily expires
-overdue pending approvals. Every approval carries
+overdue pending or approved approvals. Every approval carries
 `risk` (`low` / `medium` / `high` / `critical`): the risk level of the tool at
-the moment the approval was requested. An approval is requested for every tool
-whose `sensitive` flag is set **or** whose risk is `high` or `critical`.
+the moment the approval was requested. For a granted tool, an approval is
+requested when its `sensitive` flag is set **or** its risk is `high` or
+`critical`; an ungranted tool is denied instead. Request creation validates
+that the agent, session, and task belong to one owner. Delegated approvals also
+expose a canonical `binding` document containing the mission/coordination,
+step, resolved agent, actual tool, payload, resolved arguments, and requester/
+session/task ownership. The legacy `tool_name` and `arguments` fields remain
+available for compatibility; the binding is authoritative for delegated
+dispatch. Internal consumption tokens are never included in API responses.
 
 ### `POST /v1/approvals/{approval_id}/decision` — operator only
 
@@ -732,7 +740,9 @@ Header `X-Operator-Key` required. Body `{"approve": true|false, "reason": "..."}
 Already decided → `409 conflict`; expired → `409 approval_expired`. The decision
 is an atomic compare-and-set from `pending`: of several concurrent decisions on
 one approval exactly one succeeds and the others receive `409 conflict`.
-`rejected`, `cancelled`, `expired` and `consumed` approvals are immutable.
+`rejected`, `cancelled`, `revoked`, `expired` and `consumed` approvals are immutable.
+An approved but unconsumed approval may instead be revoked with the operator-only
+`POST /v1/approvals/{approval_id}/revoke` route.
 
 ## Providers and models
 
@@ -1172,11 +1182,20 @@ Body:
   Cycles and unknown dependencies are rejected with `400` before any worker runs.
 * `deadline_seconds` — run-level limit (0 < x ≤ 3600; default 300). Steps still
   pending when it expires are reported as `expired`/`cancelled`.
-* Unknown fields (for example `requires_approval`, which is only available to library
-  callers) and wrongly-typed fields fail with `400 validation_error`. Unknown fields are
-  rejected, never ignored, so a flag cannot look enforced when it is not.
+* `requires_approval` (optional boolean) and `allowed_handoffs` are accepted here as
+  well as on the mission route. A flagged step parks with `409` and
+  `error_code: "approval_pending"` before any worker runs. Its approval is bound to the
+  coordination/mission, step, resolved agent, actual tool, payload, and resolved arguments.
+  After an operator decision, repeat the request with the same `coordination_id` to resume;
+  pending and approved state survives a process restart. A new recipient, handoff, or new
+  invocation requires a fresh approval.
+* Other unknown fields and wrongly-typed fields fail with `400 validation_error`. Unknown
+  fields are rejected, never ignored, so a flag cannot look enforced when it is not.
 * Each coordination is a durable mission. Its id is the `coordination_id` in the
-  response. Missions are kept until an operator-side prune runs (library call; no HTTP endpoint).
+  response; an optional `coordination_id` in the request selects that durable graph for
+  resume. Terminal missions are eligible for the configured scheduler's retention prune
+  (30 days by default, every 30 ticks); there is no HTTP prune endpoint. Library callers
+  can also invoke `MissionStore.prune` directly.
 
 Response: `200` when every step succeeded, `409` otherwise. Both carry:
 
@@ -1292,7 +1311,8 @@ Worker endpoints need an agent token from `POST /v1/tokens` with `scopes: ["miss
 ### `POST /v1/missions` — operator only
 
 Create a mission. Steps are stored durably, and nothing runs yet. `requires_approval` and
-`allowed_handoffs` are accepted only here (the coordinate route refuses them).
+`allowed_handoffs` are accepted here and on `POST /v1/supervisor/coordinate`; both routes
+use the same durable approval gate.
 
 ```json
 {"steps": [
@@ -1320,7 +1340,9 @@ has already finished.
 
 ### `POST /v1/missions/{mission_id}/cancel` — operator only
 
-Cancel the mission and every open, answered, or accepted request in it.
+Cancel the mission, every open, answered, or accepted request in it, and every
+still-unconsumed approval attached to its gate task. Consumed approvals and
+terminal mission state are not rewritten.
 
 ### `GET /v1/missions/{mission_id}/requests?kind=assignment|clarification|handoff` — operator only
 
@@ -1343,7 +1365,8 @@ Cancel an open or answered clarification, or an accepted handoff. Body: optional
 ### `GET /v1/missions/{mission_id}/steps/{step_id}/assignment` — worker
 
 Returns the caller's own open or latest assignment for this step and its clarification (if
-any). `403` if the step is not assigned to the calling agent.
+any). `403` if the step is not assigned to the calling agent or if a gated assignment no
+longer has valid durable approval binding.
 
 ### `POST /v1/missions/{mission_id}/steps/{step_id}/result` — worker
 
@@ -1376,9 +1399,10 @@ registered (`400`). The worker never names an agent. A loop returns `409` with
 ### `POST /v1/missions/{mission_id}/steps/{step_id}/heartbeat` — worker
 
 Renews the lease on the step's open assignment and returns the new `lease_expires_at`. Only the
-assigned worker may renew (`403` otherwise). A lease that has already lapsed is refused
-(`409`): the worker has lost the step and must not keep acting on it. The lease length is
-`AGENT_CORE_MISSION_WORKER_LEASE_SECONDS`.
+assigned worker may renew (`403` otherwise). The current assignment, its exact approval
+binding, and its lease are revalidated before renewal. A lease that has already lapsed is
+refused (`409`): the worker has lost the step and must not keep acting on it. The lease
+length is `AGENT_CORE_MISSION_WORKER_LEASE_SECONDS`.
 
 ### `GET /v1/mission-scheduler` — operator only
 
@@ -1404,16 +1428,25 @@ payloads.
 
 ### `GET /v1/approvals/{approval_id}/history`
 
-Every state change of one approval, from the persisted event log.
+Every state change of one approval, from the persisted event log. Request, decision, and state
+change events carry `binding_sha256` when a canonical binding exists. Assignment request history
+also records `approval_id` and `approval_binding_sha256`; consumption tokens are never recorded
+in API responses or event payloads.
 
 ### `POST /v1/approvals/{approval_id}/cancel` — operator only
 
 Cancel one pending approval. Body: optional `{"reason"}`. A decided, consumed, or expired
-approval is never rewritten; the call returns `409`.
+approval is never rewritten; the call returns `409`. Use `revoke` for an approved but
+unconsumed approval.
+
+### `POST /v1/approvals/{approval_id}/revoke` — operator only
+
+Revoke a pending or approved-but-unconsumed approval. Body: optional `{"reason"}`. The
+resulting `revoked` state cannot be consumed or decided again.
 
 ### `POST /v1/approvals/expire` — operator only
 
-Expire every pending approval past its deadline. Returns `{"expired": n}`.
+Expire every pending or approved approval past its deadline. Returns `{"expired": n}`.
 
 
 ## Peer collaboration (Mission 4)

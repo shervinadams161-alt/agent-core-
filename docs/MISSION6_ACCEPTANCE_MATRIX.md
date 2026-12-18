@@ -1,8 +1,9 @@
-# Mission 6 acceptance matrix (historical audit + Mission 1 addendum)
+# Mission 6 acceptance matrix (historical audit + Mission 1 and Mission 2 addenda)
 
 > **Historical snapshot:** this matrix was checked at commit `0050955`. Rows and findings that
-> describe missing durable review gates are historical. The Mission 1 addendum at the end records
-> the current DAG-review implementation and its remaining verification boundary.
+> describe missing durable review or approval gates are historical. The Mission 1 addendum records
+> the DAG-review implementation; the Mission 2 addendum records the current exact-binding,
+> coordination, distributed-dispatch, expiry, revocation, and restart behavior.
 
 Requirement-to-code-to-test mapping for multi-agent observability, operational reporting,
 and documentation consistency. Each row was checked against source and collected test
@@ -76,3 +77,22 @@ live-provider verification.
 - **Remaining boundary:** the DAG restart test rebuilds a container on the same SQLite database;
   it is not a SIGKILL test of this adapter. Live-provider execution and production multi-host
   distribution remain unverified.
+
+## Mission 2 approval-gate addendum (2026-12-18)
+
+- **Rows 13 and 22 are superseded for explicit gated steps.** `POST /v1/supervisor/coordinate`
+  accepts `requires_approval`, creates a durable coordination gate context, parks before dispatch,
+  and resumes by `coordination_id`. Sensitive runtime-owned tools still use their nested canonical
+  task approval and explicit registry execution capability.
+- **Row 15 now includes authorization at the delivery boundary.** Assignment creation, lease,
+  heartbeat, completion, and failure revalidate the current definition, recipient, payload,
+  idempotency key, lease, node binding, and consumed approval. Tampered or superseded failure
+  reports close only the delivery. Independent node processes can authorize from SQLite without
+  an in-memory `ApprovalService`.
+- **Lifecycle coverage is current.** Exact recipient/tool/argument binding, approved expiry,
+  revocation, cancellation, atomic one-time release, handoff/new-recipient approval, expired
+  re-dispatch, independent-store delivery, container restart, and pending-approval SIGKILL/resume
+  have focused regressions in `test_mission2_approval_lifecycle.py`, `test_distributed_dispatch.py`,
+  `test_distributed_mission_process.py`, and `test_mission_http_process.py`.
+- **Boundary:** no live-provider or production multi-host verification is claimed, and at-least-once
+  delivery is not exactly-once external execution.

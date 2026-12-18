@@ -525,7 +525,7 @@ class DagReviewCoordinator:
             metadata = task.metadata if isinstance(task.metadata, dict) else {}
             if metadata.get("plan_id") != plan.id or metadata.get("plan_revision") != plan.revision:
                 continue
-            self._executor._approvals.cancel_pending_for_task(task.id, actor="system")
+            self._executor._approvals.cancel_unconsumed_for_task(task.id, actor="system")
             if task.status in terminal:
                 continue
             try:

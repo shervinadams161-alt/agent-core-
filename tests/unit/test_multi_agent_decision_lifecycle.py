@@ -8,6 +8,8 @@ and whether ``succeeded`` follows the verdict. Pure decision logic is covered in
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from agent_core.multi_agent import (
@@ -107,6 +109,52 @@ def test_corroborated_specialists_are_accepted_and_the_supervisor_succeeds():
     assert report.results["s1"].report is not None
     assert report.results["s1"].report.conclusion == "approve"
     assert report.research_results == ()
+
+
+def test_concurrent_decision_steps_cannot_collapse_into_one_agent(monkeypatch):
+    """A fast worker must not be reused for two independent specialist votes."""
+    reg = CapabilityRegistry()
+    for agent_id in ("a", "b"):
+        reg.register(
+            AgentProfile(
+                agent_id=agent_id,
+                role=AgentRole.RESEARCHER,
+                capabilities=frozenset({"research"}),
+                max_concurrent=2,
+            )
+        )
+    # Make the lexical candidate win even when capacity scores differ.  The
+    # registry still enforces max_concurrent=2, so the unfixed code can put both
+    # steps on a; the decision claims must instead move the second step to b.
+    original_select = reg.select
+
+    def lexical_select(*args, **kwargs):
+        return sorted(original_select(*args, **kwargs), key=lambda c: c.profile.agent_id)
+
+    monkeypatch.setattr(reg, "select", lexical_select)
+    second_started = threading.Event()
+    calls: list[tuple[str, str]] = []
+
+    def executor(agent, step_id, payload):
+        calls.append((step_id, agent.agent_id))
+        if step_id == "s1":
+            # Keep the first selection in flight until the other step has selected.
+            assert second_started.wait(timeout=2)
+        else:
+            second_started.set()
+        return _agree(
+            "approve",
+            _fact("rate", "4%", f"doc-{agent.agent_id}-1", f"doc-{agent.agent_id}-2"),
+        )
+
+    report = _supervisor(reg).coordinate(
+        [_step("s1"), _step("s2")], executor, decision_policy=POLICY
+    )
+
+    assert report.succeeded is True
+    assert report.decision is not None and report.decision.accepted is True
+    assert len({result.agent_id for result in report.results.values()}) == 2
+    assert len(calls) == 2
 
 
 def test_research_round_runs_but_source_count_does_not_resolve_a_conflict():

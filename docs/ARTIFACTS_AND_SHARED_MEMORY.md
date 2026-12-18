@@ -1,8 +1,9 @@
 # Artifacts and Shared Memory
 
-Status: library-level, offline-tested. Neither the shared-memory hub nor the artifact store
-has HTTP routes. Both are wired into the container (`container.shared_memory`,
-`container.artifacts`), and the supervisor uses the artifact store when it is configured.
+Status: library-level, offline-tested. The shared-memory hub has no generic HTTP namespace
+API; artifact metadata/content and grant/revoke routes are available under `/v1/artifacts*`.
+Both are wired into the container (`container.shared_memory`, `container.artifacts`), and the
+supervisor uses the artifact store when it is configured.
 
 This document states what is guaranteed, what is not, and where the boundaries are.
 
@@ -247,8 +248,9 @@ Status key: **Done** (implemented and tested), **Partial** (implemented with a s
 
 ## 9. Limitations
 
-* No HTTP surface for shared memory or artifacts. Access is through the Python API and the
-  supervisor only.
+* The shared-memory hub has no generic HTTP namespace API. Artifact metadata/content and
+  grant/revoke routes are available under `/v1/artifacts*`; the Python API and supervisor
+  remain the primary execution paths.
 * No remote or distributed storage. The only backend is local.
 * Generic `SHARED` records (no namespace) are readable by any agent by id. This is kept on
   purpose, and it is the largest exception to "no ID-only access".

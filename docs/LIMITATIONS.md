@@ -136,11 +136,13 @@ as model intelligence or calibrated confidence.
   budgets cap dispatches and attempts. Approval gates, clarification and handoff,
   shared memory, artifacts, evidence, consensus, and independent review are
   available on their respective library, HTTP, durable-mission, and DAG-review
-  paths. The legacy `/v1/supervisor/coordinate` route does not itself expose an
-  operator approval/resume gate; mission-step clarification and handoff use
-  `POST /v1/missions/{id}/steps/{step}/clarifications` and `.../handoffs`, while
-  canonical task approvals use `/v1/approvals*`. Review-enabled DAG plans resume
-  through `MissionService` and use those task approvals for generated work. See
+  paths. The `/v1/supervisor/coordinate` route now accepts explicit
+  `requires_approval` steps and resumes them by repeating the same
+  `coordination_id`; its approval gate uses the durable coordination context.
+  Mission-step clarification and handoff use `POST /v1/missions/{id}/steps/{step}/clarifications`
+  and `.../handoffs`, while canonical task approvals use `/v1/approvals*`. Review-enabled
+  DAG plans resume through `MissionService` and use those task approvals for generated
+  work. See
   [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md) for the path-specific
   boundaries. Agents do not share private state or plan jointly.
 - **Autonomous planning loops** — a model task calls the model **once**. Tool
@@ -232,9 +234,11 @@ outside this mission-mode section.
    share one database transaction, so concurrent starts create one mission. A crash
    that interrupts the transaction rolls all three back together, so no orphan is left
    behind.
-6. **Approval expiry is not tested end to end on the mission path.** Approvals use the
-   existing `approval_ttl_seconds`, and an expired approval is treated as denied. This
-   has not been exercised for a mission-plan step.
+6. **Approval expiry is lazy, not a background sweeper.** Approvals use the existing
+   `approval_ttl_seconds`; pending and approved rows expire on read/evaluation, and an
+   expired approval is denied. Mission-path approved expiry before dispatch and expired
+   consumed-release refusal are covered by focused tests; operators can invoke the
+   explicit expiry route.
 7. **The mirror is a read model.** Plan status is rebuilt from the mission on each change.
    A plan read between a mission write and its observer call can briefly show the older
    status. Reads after the change are consistent.

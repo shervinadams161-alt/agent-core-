@@ -1,6 +1,6 @@
 # Remaining Limitations & Honest Scope
 
-1. **Branch / delivery scope**: Work is on `arena/6b47cc6e-agent-core`, branched from `d71cb8bb5b39e9b86f9ec790dcd09403ba6b3390`. This document does not claim that the branch is merged into `main`; remote CI status must be checked for the actual commit.
+1. **Branch / delivery scope**: Mission 2 is delivered on `arena/6b47cc6e-agent-core` against fetched `main` `8f562777e666932b0fa767eb1294b0f31734aebd`. The pre-existing dirty Mission 2 checkout was preserved. Live PR state and head SHA are authoritative; no merge is claimed by this document.
 2. **Live Provider Verification**: `AnthropicProvider` and `GeminiProvider` live API calls were **NOT EXECUTED** (`SKIPPED` in offline CI) because outbound network and real API credentials are unavailable in this environment.
 3. **Process/Container Sandboxing**: Tool and extension execution runs in-process with `ToolIdempotencyStore` and `ToolHealthMonitor`, not inside OS-level containers/seccomp/cgroups.
 4. **Distributed Multi-Node Workers**: `WorkflowEngine` and `TaskWorker` use bounded local concurrency (`ThreadPoolExecutor` + SQLite), not a multi-node distributed broker.
@@ -13,18 +13,18 @@
    - model-assisted agent selection remains optional; per-step model routing is implemented only when a `ModelRouter` is configured and fails closed otherwise;
    - arbitrary custom worker executors do not report trustworthy token/cost usage to the generic supervisor budget. Canonical runtime model calls use `BudgetLedger`; DAG original and generated tasks use `PlanBudget`;
    - capability-only steps may share a worker. Distinct capabilities or explicit `agent_id` targets are required when independent specialist votes are intended;
-   - peer-to-peer messaging beyond the request/reply pattern (clarification and handoff are worker-signalled, not peer chat);
+   - persisted participant conversations support peer messages and handoffs, but there is no agent-to-agent push, streaming transcript, or cross-host conversation;
    - automatic attachment of artifacts or shared-memory entries to worker payloads is not a general feature.
 7. **Multi-agent: implemented paths and their boundaries**:
    - durable missions with checkpoints and resume, supervisor budgets, approval gates, clarification and handoff, shared memory, artifacts, consensus, independent review, and metrics have library and integration coverage;
-   - `POST /v1/supervisor/coordinate` supports decision/review policies and durable coordination, but does not expose operator controls to resume, gate, answer, or hand off a step. Durable mission routes and task approvals provide their respective worker/approval lifecycles;
+   - `POST /v1/supervisor/coordinate` supports decision/review policies, explicit `requires_approval` gating, and durable resume by repeating the same `coordination_id`. It does not expose separate operator controls to answer or hand off a coordination-runtime step; external-worker clarification/handoff uses the durable mission routes, and canonical tool decisions use `/v1/approvals*`;
    - review-enabled DAG plans enter `MissionService.run` through `DagReviewCoordinator`; original DAG tasks are checkpointed and preloaded, while generated review/revision/research work uses the canonical runtime and scheduler;
    - a worker that raises a clarification or handoff signal must do so before any external side effect. The supervisor cannot verify this;
    - durable resume has both constructed crash-state tests and process coverage on the all-delegated mission path. The DAG-review restart test rebuilds a container on the same database; it is not a SIGKILL test of that specific adapter;
-   - missions and checkpoints are removed only by an explicit `MissionStore.prune` call. Nothing schedules it, so growth continues until an operator or job calls it. Pruning is limited to terminal missions and does not preserve an audit trail beyond metrics;
+   - missions and checkpoints are pruned only when terminal. The CLI scheduler is enabled by default and prunes every 30 ticks when retention is configured (30 days by default); library-only configurations can disable retention, and there is no HTTP prune route. Automatic deletion is a deployment policy decision, and pruning does not preserve an audit trail beyond metrics;
    - `MemoryService` enforces namespace membership for namespaced `SHARED` records on `get` and `search`, but only when the gate is injected. A `SHARED` record with no namespace binding is readable by any agent;
-   - approval gates consume an approval at the commit point, just before the worker runs. A failure before the worker starts restores it. A worker that started and then failed leaves it consumed, and a release refused after expiry also leaves it consumed. The expiry branch of the release has no direct test.
-8. **Multi-agent: limits of the guarantees**: a worker thread cannot be killed, so an expired step may complete in the background (reported as unknown outcome); the bus is default-deny in bootstrap, but `history()` is not filtered by reader, so any caller can read every message; a bare bus built outside bootstrap is default-permissive unless `default_deny=True`; the in-process capacity model covers one process only; the artifact store is local-filesystem only and is not shared across nodes.
+   - approval gates consume an approval at the invocation/dispatch commit point. An in-process pre-worker failure can release it with the original one-time token; a durable assignment keeps the consumed approval as its authorization and clears that token. Attempt termination retires any remaining release token in memory and SQLite. A worker that started and then failed leaves it consumed, and a release refused after expiry also leaves it consumed. Expiry and atomic-release races have direct tests.
+8. **Multi-agent: limits of the guarantees**: a worker thread cannot be killed, so an expired step may complete in the background (reported as unknown outcome); the bus is default-deny in bootstrap, but the internal, unfiltered `history()` view must not be exposed without caller authorization (use `history_for` for agent-scoped reads; no HTTP route calls the raw view); a bare bus built outside bootstrap is default-permissive unless `default_deny=True`; the in-process capacity model covers one process only; the artifact store is local-filesystem only and is not shared across nodes.
 
 ## Mission-backed plan limitations (Mission 1)
 
@@ -39,7 +39,7 @@ Full detail is in [`LIMITATIONS.md`](LIMITATIONS.md#mission-backed-plan-limitati
    limit maps to the mission deadline.
 4. **At-least-once dispatch.** Exactly-once external effects need a worker-side
    idempotency key that the external system enforces. The platform does not provide one.
-5. **Approval expiry on the mission path is not tested end to end.**
+5. **Approval expiry is covered on the mission path**, including approved-row expiry before dispatch and expired consumed-approval release refusal; it is not a background expiry scheduler.
 6. **DAG review restart boundary.** The DAG-review test rebuilds a container on the same SQLite
    database and covers explicit/scheduler resume; it does not claim a SIGKILL test of that
    adapter. Original-step exactly-once external effects still depend on canonical task

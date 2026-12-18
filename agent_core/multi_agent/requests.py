@@ -19,6 +19,7 @@ original record (``replayed=True``). A repeat with a different body is a conflic
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import uuid
@@ -28,6 +29,7 @@ from typing import Any
 from ..errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
+from ..models import ApprovalStatus
 from ..observability.mission_metrics import MissionMetrics
 from ..persistence.database import SqliteDatabase
 from .durable import _now, _parse_stamp, canonical_json
@@ -98,6 +100,7 @@ class MissionRequestStore:
         id_factory: Callable[[], str] = lambda: uuid.uuid4().hex,
         lease_seconds: int = 60,
         metrics: Any | None = None,
+        approvals: Any | None = None,
     ) -> None:
         if ttl_seconds <= 0:
             raise ValidationError("request ttl_seconds must be positive")
@@ -113,6 +116,9 @@ class MissionRequestStore:
         self._m = MissionMetrics(metrics)
         self._clock = clock
         self._new_id = id_factory
+        # Optional at construction for legacy, non-gated stores.  A gated definition
+        # without an ApprovalService is refused rather than silently bypassing approval.
+        self._approvals = approvals
 
     @property
     def ttl_seconds(self) -> int:
@@ -197,18 +203,27 @@ class MissionRequestStore:
     def _emit(self, row: dict[str, Any], actor: str) -> None:
         if self._events is None:
             return
+        payload: dict[str, Any] = {
+            "mission_id": row["mission_id"],
+            "step_id": row["step_id"],
+            "kind": row["kind"],
+            "state": row["state"],
+            "actor": actor,
+        }
+        if row.get("approval_id"):
+            payload["approval_id"] = row["approval_id"]
+            try:
+                binding = json.loads(row["approval_binding_json"])
+            except (TypeError, ValueError):
+                binding = None
+            if isinstance(binding, dict):
+                payload["approval_binding_sha256"] = _hash(binding)
         self._events.emit(
             Event(
                 event_type=EventType.MISSION_REQUEST_CHANGED,
                 aggregate_type="mission_request",
                 aggregate_id=row["request_id"],
-                payload={
-                    "mission_id": row["mission_id"],
-                    "step_id": row["step_id"],
-                    "kind": row["kind"],
-                    "state": row["state"],
-                    "actor": actor,
-                },
+                payload=payload,
             )
         )
 
@@ -269,6 +284,8 @@ class MissionRequestStore:
         actor: str,
         state: str = OPEN,
         lease: bool = False,
+        approval_id: str | None = None,
+        approval_binding: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         request_id = f"req_{self._new_id()}"
         now = self._clock()
@@ -278,9 +295,9 @@ class MissionRequestStore:
                 conn.execute(
                     "INSERT INTO mission_requests (request_id, mission_id, step_id, kind, state, "
                     "agent_id, to_agent_id, correlation_id, request_hash, payload_json, "
-                    "expires_at, "
-                    "version, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 1, ?, ?)",
+                    "expires_at, version, created_at, updated_at, approval_id, "
+                    "approval_binding_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
                     (
                         request_id,
                         mission_id,
@@ -294,6 +311,12 @@ class MissionRequestStore:
                         self._expiry(),
                         now,
                         now,
+                        approval_id,
+                        (
+                            canonical_json(dict(approval_binding))
+                            if approval_binding is not None
+                            else None
+                        ),
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -302,7 +325,12 @@ class MissionRequestStore:
                     "correlation id already used in this mission",
                     details={"correlation_id": cid},
                 ) from exc
-            self._append_event(conn, request_id, None, state, actor, {"kind": kind}, now)
+            detail: dict[str, Any] = {"kind": kind}
+            if approval_id is not None:
+                detail["approval_id"] = approval_id
+                if approval_binding is not None:
+                    detail["approval_binding_sha256"] = _hash(dict(approval_binding))
+            self._append_event(conn, request_id, None, state, actor, detail, now)
             if lease:
                 conn.execute(
                     "UPDATE mission_requests SET lease_expires_at = ?, last_heartbeat_at = ? "
@@ -372,6 +400,9 @@ class MissionRequestStore:
                 "only the agent assigned to this step may report on it",
                 details={"step_id": step_id, "reason": "not_assigned_agent"},
             )
+        self.validate_assignment_authorization(
+            assignment, mission_id=mission_id, step_id=step_id, agent_id=agent_id
+        )
         # The lease is the fence. An 'open' assignment whose lease has lapsed (not yet swept
         # to 'expired') is no longer held, so this worker may not report on it. Same string
         # comparison as ``heartbeat``; both timestamps use the store's format.
@@ -384,6 +415,177 @@ class MissionRequestStore:
         return assignment
 
     # ------------------------------------------------------------ assignments
+    def _stored_definition(self, mission_id: str, step_id: str) -> Mapping[str, Any] | None:
+        """Read the immutable mission definition, refusing corrupted metadata."""
+        row = self._db.query_one(
+            "SELECT definition_json FROM mission_steps WHERE mission_id = ? AND step_id = ?",
+            (mission_id, step_id),
+        )
+        if row is None:
+            return None
+        try:
+            value = json.loads(row["definition_json"])
+        except (TypeError, ValueError) as exc:
+            raise PermissionDeniedError(
+                "mission step definition is not valid JSON",
+                details={"mission_id": mission_id, "step_id": step_id},
+            ) from exc
+        if not isinstance(value, dict):
+            raise PermissionDeniedError(
+                "mission step definition is not an object",
+                details={"mission_id": mission_id, "step_id": step_id},
+            )
+        return value
+
+    def _gated_definition(
+        self, mission_id: str, step_id: str, definition: Mapping[str, Any] | None
+    ) -> Mapping[str, Any] | None:
+        """Resolve a definition without allowing a caller to downgrade the stored gate.
+
+        Original mission steps are already persisted.  A supplied definition is only
+        for generated steps; if a stored row exists it must be identical, never a
+        caller-supplied substitute with ``requires_approval`` removed.
+        """
+        stored = self._stored_definition(mission_id, step_id)
+        if stored is not None:
+            if definition is not None and not self._same_json(stored, definition):
+                raise PermissionDeniedError(
+                    "assignment definition does not match the stored mission step",
+                    details={"mission_id": mission_id, "step_id": step_id},
+                )
+            return stored
+        return definition
+
+    def definition_matches(
+        self, mission_id: str, step_id: str, definition: Mapping[str, Any] | None
+    ) -> bool:
+        """Whether a transport definition is exactly the persisted mission definition."""
+        try:
+            stored = self._stored_definition(mission_id, step_id)
+        except PermissionDeniedError:
+            return False
+        return stored is not None and definition is not None and self._same_json(stored, definition)
+
+    @staticmethod
+    def _same_json(left: Any, right: Any) -> bool:
+        try:
+            return canonical_json(left) == canonical_json(right)
+        except (TypeError, ValueError):
+            return False
+
+    @classmethod
+    def _binding_matches_definition(
+        cls, definition: Mapping[str, Any] | None, binding: Mapping[str, Any]
+    ) -> bool:
+        """Check the immutable tool/payload portion of a delegated binding."""
+        if definition is None:
+            return True
+        payload = definition.get("payload")
+        if not isinstance(payload, Mapping) or not cls._same_json(binding.get("payload"), payload):
+            return False
+        actual_tool = (
+            definition.get("required_tool")
+            or payload.get("tool")
+            or f"delegate:{definition.get('required_capability', '')}"
+        )
+        return binding.get("tool") == actual_tool
+
+    def _durable_assignment_authorized(
+        self, current: Mapping[str, Any], stored: Mapping[str, Any]
+    ) -> bool:
+        """Validate a consumed approval using only the shared SQLite database.
+
+        Independent worker processes need the same fencing as the bootstrap process,
+        but do not need to construct agents, sessions, events, or an ApprovalService.
+        This is read-only; it can never consume or release an approval.
+        """
+        row = self._db.query_one(
+            "SELECT agent_id, session_id, task_id, status, binding_json "
+            "FROM approvals WHERE id = ?",
+            (current["approval_id"],),
+        )
+        if row is None or row["status"] != ApprovalStatus.CONSUMED.value:
+            return False
+        try:
+            approved = json.loads(row["binding_json"])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(approved, dict) or not self._same_json(stored, approved):
+            return False
+        return all(
+            stored.get(key) == row[column]
+            for key, column in (
+                ("requester_agent_id", "agent_id"),
+                ("session_id", "session_id"),
+                ("task_id", "task_id"),
+            )
+        )
+
+    def _assignment_authorization_valid(
+        self,
+        current: Mapping[str, Any],
+        *,
+        mission_id: str,
+        step_id: str,
+        agent_id: str,
+        binding: Mapping[str, Any] | None,
+    ) -> bool:
+        if not current.get("approval_id"):
+            return False
+        try:
+            stored = json.loads(current["approval_binding_json"])
+        except (TypeError, ValueError, KeyError):
+            return False
+        if not isinstance(stored, dict):
+            return False
+        if binding is not None and not self._same_json(stored, binding):
+            return False
+        for key, expected in (
+            ("mission_id", mission_id),
+            ("step_id", step_id),
+            ("agent_id", agent_id),
+        ):
+            if stored.get(key) != expected:
+                return False
+        try:
+            definition = self._gated_definition(mission_id, step_id, None)
+        except PermissionDeniedError:
+            return False
+        # An approval-linked assignment is meaningful only while its immutable
+        # definition is still durable.  Deleting or corrupting that row must not
+        # turn the binding check into a match-everything fallback.
+        if definition is None or not self._binding_matches_definition(definition, stored):
+            return False
+        if self._approvals is None:
+            return self._durable_assignment_authorized(current, stored)
+        return bool(self._approvals.assignment_authorized(current["approval_id"], binding=stored))
+
+    def validate_assignment_authorization(
+        self,
+        current: Mapping[str, Any],
+        *,
+        mission_id: str,
+        step_id: str,
+        agent_id: str,
+    ) -> None:
+        """Fail closed before a worker can use a gated or approval-linked assignment."""
+        definition = self._gated_definition(mission_id, step_id, None)
+        gated = bool(
+            (definition is not None and definition.get("requires_approval"))
+            or current.get("approval_id")
+        )
+        if gated and not self._assignment_authorization_valid(
+            current,
+            mission_id=mission_id,
+            step_id=step_id,
+            agent_id=agent_id,
+            binding=None,
+        ):
+            raise PermissionDeniedError(
+                "assignment is not bound to a valid approval",
+                details={"mission_id": mission_id, "step_id": step_id},
+            )
+
     def open_assignment(
         self,
         mission_id: str,
@@ -393,6 +595,9 @@ class MissionRequestStore:
         actor: str = "supervisor",
         payload: dict[str, Any] | None = None,
         definition: Mapping[str, Any] | None = None,
+        approval_id: str | None = None,
+        approval_binding: Mapping[str, Any] | None = None,
+        consumption_token: str | None = None,
     ) -> dict[str, Any]:
         """Assign a step to an agent without repeating completed work.
 
@@ -406,44 +611,110 @@ class MissionRequestStore:
         is the durable dedupe point for a retry that crashed after a worker reported but
         before its parent checkpoint was committed.
         """
-        current = self.latest(mission_id, step_id, KIND_ASSIGNMENT)
-        if current is not None and current["state"] in (
-            OPEN,
-            COMPLETED,
-            FAILED,
-            CANCELLED,
-        ):
-            if current["state"] == OPEN and current["agent_id"] != agent_id:
-                raise ConflictError(
-                    "step is already assigned to another agent",
-                    details={"step_id": step_id},
-                )
-            if definition is not None:
-                with self._db.transaction() as conn:
+        gated_definition = self._gated_definition(mission_id, step_id, definition)
+        gated = bool(gated_definition and gated_definition.get("requires_approval"))
+        approvals = self._approvals
+        if gated and approvals is None:
+            raise PermissionDeniedError(
+                "approval service is required for an approval-gated assignment",
+                details={"mission_id": mission_id, "step_id": step_id},
+            )
+        with self._db.transaction() as conn:
+            current = self.latest(mission_id, step_id, KIND_ASSIGNMENT)
+            if current is not None and current["state"] in (
+                OPEN,
+                COMPLETED,
+                FAILED,
+                CANCELLED,
+            ):
+                if current["agent_id"] != agent_id:
+                    raise ConflictError(
+                        "step is already assigned to another agent",
+                        details={"step_id": step_id},
+                    )
+                if gated and not self._assignment_authorization_valid(
+                    current,
+                    mission_id=mission_id,
+                    step_id=step_id,
+                    agent_id=current["agent_id"],
+                    binding=approval_binding,
+                ):
+                    raise PermissionDeniedError(
+                        "existing assignment is not bound to a valid approval",
+                        details={"mission_id": mission_id, "step_id": step_id},
+                    )
+                if definition is not None:
                     conn.execute(
                         "INSERT OR IGNORE INTO mission_steps "
                         "(mission_id, step_id, definition_json) VALUES (?, ?, ?)",
                         (mission_id, step_id, canonical_json(dict(definition))),
                     )
-            return current
-        with self._db.transaction() as conn:
+                return current
+
+            token: str | None = None
+            if gated:
+                if not approval_id or approval_binding is None:
+                    raise PermissionDeniedError(
+                        "approval id and exact binding are required for this assignment",
+                        details={"mission_id": mission_id, "step_id": step_id},
+                    )
+                if not isinstance(approval_binding, Mapping):
+                    raise PermissionDeniedError(
+                        "assignment approval binding must be an object",
+                        details={"mission_id": mission_id, "step_id": step_id},
+                    )
+                for key, expected in (
+                    ("mission_id", mission_id),
+                    ("step_id", step_id),
+                    ("agent_id", agent_id),
+                ):
+                    if approval_binding.get(key) != expected:
+                        raise PermissionDeniedError(
+                            "approval binding does not match the assignment identity",
+                            details={
+                                "mission_id": mission_id,
+                                "step_id": step_id,
+                                "field": key,
+                            },
+                        )
+                if not self._binding_matches_definition(gated_definition, approval_binding):
+                    raise PermissionDeniedError(
+                        "approval binding does not match the mission tool and payload",
+                        details={"mission_id": mission_id, "step_id": step_id},
+                    )
+                assert approvals is not None and approval_binding is not None
+                token = approvals.authorize_assignment(
+                    approval_id,
+                    binding=approval_binding,
+                    consumption_token=consumption_token,
+                )
             if definition is not None:
                 conn.execute(
                     "INSERT OR IGNORE INTO mission_steps "
                     "(mission_id, step_id, definition_json) VALUES (?, ?, ?)",
                     (mission_id, step_id, canonical_json(dict(definition))),
                 )
-        return self._insert(
-            mission_id=mission_id,
-            step_id=step_id,
-            kind=KIND_ASSIGNMENT,
-            agent_id=agent_id,
-            correlation_id=None,
-            payload=dict(payload or {}),
-            request_hash=_hash({"agent_id": agent_id, "step_id": step_id}),
-            actor=actor,
-            lease=True,
-        )
+            assignment = self._insert(
+                mission_id=mission_id,
+                step_id=step_id,
+                kind=KIND_ASSIGNMENT,
+                agent_id=agent_id,
+                correlation_id=None,
+                payload=dict(payload or {}),
+                request_hash=_hash({"agent_id": agent_id, "step_id": step_id}),
+                actor=actor,
+                lease=True,
+                approval_id=approval_id if gated else None,
+                approval_binding=approval_binding if gated else None,
+            )
+            if gated:
+                assert approvals is not None and approval_binding is not None
+                if not approvals.clear_assignment_token(approval_id, token or ""):
+                    raise ConflictError(
+                        "could not finalize approval assignment token",
+                        details={"approval_id": approval_id},
+                    )
+            return self.get(assignment["request_id"]) if gated else assignment
 
     def latest_assignment(self, mission_id: str, step_id: str) -> dict[str, Any] | None:
         return self.latest(mission_id, step_id, KIND_ASSIGNMENT)

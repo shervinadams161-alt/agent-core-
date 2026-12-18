@@ -179,7 +179,10 @@ class TestShippedToolsMatchTheirSchemas:
     def test_builtin_outputs_validate(self, tool: str, arguments: dict[str, Any]) -> None:
         registry = make_default_registry()
         assert registry.spec(tool).output_schema  # every built-in declares one
-        result, _ = registry.execute(tool, arguments, _ctx())
+        capability = (
+            registry._grant_execution(tool) if registry.spec(tool).requires_approval else None
+        )
+        result, _ = registry.execute(tool, arguments, _ctx(), execution_capability=capability)
         assert result.ok is True, result.error
 
     def test_builtin_schemas_reject_extra_properties(self) -> None:

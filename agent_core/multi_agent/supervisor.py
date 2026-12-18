@@ -23,6 +23,7 @@ emits id-only events to the EventBus.  Payloads and outputs are never logged.
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import math
 import sqlite3
@@ -322,6 +323,15 @@ class _ArtifactGrantError(DelegationError):
 
 
 @dataclass(slots=True)
+class _DecisionAgentState:
+    """Shared agent identity claims for one decision coordination or plan revision."""
+
+    policy: DecisionPolicy
+    agents: set[str] = field(default_factory=set)
+    lock: threading.RLock = field(default_factory=threading.RLock)
+
+
+@dataclass(slots=True)
 class _RunContext:
     coordination_id: str
     trace_id: str | None
@@ -333,6 +343,32 @@ class _RunContext:
     #: step_id -> artifact ids readable by that step (from its completed dependencies).
     artifact_inputs: dict[str, tuple[str, ...]] = field(default_factory=dict)
     selection_policy: SelectionPolicy = field(default_factory=SelectionPolicy)
+    #: Decision runs need distinct agents for distinct specialists.  Claims are
+    #: coordination-local and are restored from durable assignments on resume.
+    decision_policy: DecisionPolicy | None = None
+    decision_agents: set[str] = field(default_factory=set)
+    decision_agents_lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def needs_distinct_decision_agents(self) -> bool:
+        if self.decision_policy is None:
+            return False
+        return self.decision_policy.min_specialists > 1 or self.decision_policy.min_voters > 1
+
+    def claim_decision_agent(self, agent_id: str) -> bool:
+        """Atomically reserve an agent for one decision specialist, if still unused."""
+        if not self.needs_distinct_decision_agents():
+            return True
+        with self.decision_agents_lock:
+            if agent_id in self.decision_agents:
+                return False
+            self.decision_agents.add(agent_id)
+            return True
+
+    def exclude_decision_agents(self, excluded: set[str]) -> None:
+        if not self.needs_distinct_decision_agents():
+            return
+        with self.decision_agents_lock:
+            excluded.update(self.decision_agents)
 
     def cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
@@ -701,6 +737,7 @@ class SupervisorAgent:
         _parent_usage: _BudgetUsage | None = None,
         _persist: bool = True,
         _on_step_result: Callable[[DelegationResult], None] | None = None,
+        _decision_agent_state: _DecisionAgentState | None = None,
     ) -> CoordinationReport:
         """Run a validated step graph with bounded parallelism, deadlines, and safe recovery.
 
@@ -781,6 +818,8 @@ class SupervisorAgent:
                     preloaded[step.step_id] = _unknown_outcome(step, coord_id)
         mission_box: list[Mission | None] = [mission]
         decision_box: list[dict[str, Any] | None] = [None]
+        if _decision_agent_state is None and decision_policy is not None:
+            _decision_agent_state = _DecisionAgentState(decision_policy)
         ctx = _RunContext(
             coordination_id=coord_id,
             trace_id=trace_id,
@@ -790,6 +829,18 @@ class SupervisorAgent:
             usage=usage,
             approval_gate=approval_gate,
             selection_policy=selection_policy or SelectionPolicy(),
+            decision_policy=(
+                decision_policy
+                or (_decision_agent_state.policy if _decision_agent_state is not None else None)
+            ),
+            decision_agents=(
+                _decision_agent_state.agents if _decision_agent_state is not None else set()
+            ),
+            decision_agents_lock=(
+                _decision_agent_state.lock
+                if _decision_agent_state is not None
+                else threading.RLock()
+            ),
         )
         started_at = time.monotonic()
         team = self.plan_team(step_list)
@@ -809,6 +860,22 @@ class SupervisorAgent:
         )
 
         states: dict[str, _StepState] = {s.step_id: _StepState() for s in step_list}
+        restored_approvals = dict((mission.state.get("approvals") or {}) if mission else {})
+        restored_assignments = dict((mission.state.get("assignments") or {}) if mission else {})
+        for sid, approval_id in restored_approvals.items():
+            if sid in states and isinstance(approval_id, str):
+                states[sid].approval_id = approval_id
+        for sid, agent_id in restored_assignments.items():
+            if sid in states and isinstance(agent_id, str):
+                states[sid].agent_id = agent_id
+        # A resumed decision must not assign a new specialist to an agent that
+        # already produced a final result.  Do not claim open/waiting assignments:
+        # those steps must be able to continue on their existing authorized worker.
+        if ctx.needs_distinct_decision_agents():
+            with ctx.decision_agents_lock:
+                for result in preloaded.values():
+                    if result.agent_id not in ("", "none"):
+                        ctx.decision_agents.add(result.agent_id)
         results: dict[str, DelegationResult] = dict(preloaded)
         assignments: dict[str, str] = {}
         approval_ids: dict[str, str] = {}
@@ -833,8 +900,14 @@ class SupervisorAgent:
                     usage.snapshot(),
                     answers,
                     decision=decision_box[0],
-                    assignments=assignments,
-                    approvals=approval_ids,
+                    assignments={
+                        **assignments,
+                        **{sid: st.agent_id for sid, st in states.items() if st.agent_id},
+                    },
+                    approvals={
+                        **approval_ids,
+                        **{sid: st.approval_id for sid, st in states.items() if st.approval_id},
+                    },
                     artifact_refs=artifact_refs,
                     reconciliations=reconciliations,
                     decision_policy=(
@@ -884,18 +957,6 @@ class SupervisorAgent:
                             step,
                             payload={**dict(step.payload), "clarification": answers[step.step_id]},
                         )
-                    if (
-                        step.requires_approval
-                        and not _already_dispatched(executor, step.step_id)
-                        and not _runtime_owns_approval(executor, step)
-                    ):
-                        held = self._approval_hold(step, ctx, states[step.step_id], approval_gate)
-                        if held is not None:
-                            results[step.step_id] = held
-                            progressed = True
-                            persist()
-                            committed_keys = set(results)
-                            continue
                     step_limit = step.deadline_seconds or self.limits.max_deadline_seconds
                     step_deadline = time.monotonic() + min(step_limit, max(0.0, ctx.remaining()))
                     # Intent is durable before any worker can cause an external effect.
@@ -1312,12 +1373,30 @@ class SupervisorAgent:
         for row in self.registry.snapshot():
             self.bus.allow_route(self.supervisor_id, row["agent_id"])
 
+    def _forget_approval_token(self, ctx: _RunContext, step: DelegatedStep, st: _StepState) -> None:
+        """Invalidate the memory and persistent release capabilities after an attempt."""
+        if step.requires_approval and ctx.approval_gate is not None and st.approval_id is not None:
+            ctx.approval_gate.invalidate(st.approval_id)
+
+    def _reset_approval_for_new_attempt(
+        self, ctx: _RunContext, step: DelegatedStep, st: _StepState
+    ) -> None:
+        """Require a fresh exact binding when a started attempt moves to a new agent."""
+        self._forget_approval_token(ctx, step, st)
+        st.approval_committed = False
+        st.approval_id = None
+
     def _release_approval(self, ctx: _RunContext, step: DelegatedStep, st: _StepState) -> None:
         """Undo this attempt's approval consumption: the worker reported no side effects."""
         if not (step.requires_approval and st.approval_committed):
             return
         if ctx.approval_gate is not None and st.approval_id is not None:
-            ctx.approval_gate.release(st.approval_id)
+            try:
+                ctx.approval_gate.release(st.approval_id)
+            finally:
+                # A release is a one-shot capability, even if expiry or a race
+                # refused it.  Never leave a token that can be retried later.
+                ctx.approval_gate.invalidate(st.approval_id)
         st.approval_committed = False
 
     # ------------------------------------------------------------ decisions
@@ -2253,6 +2332,11 @@ class SupervisorAgent:
                     error="coordination deadline exceeded",
                     side_effects=False,
                 )
+            # Decision specialists are identities, not steps: if two steps can
+            # sequentially reuse one agent, the decision layer must collapse them
+            # to one vote.  Claim agents before execution so that cannot happen
+            # accidentally when a fast worker finishes before the next step starts.
+            ctx.exclude_decision_agents(excluded)
             candidates = self.registry.select(
                 capability=capability,
                 tool=step.required_tool,
@@ -2277,7 +2361,7 @@ class SupervisorAgent:
                 candidates=candidates,
                 inventory=rows,
                 policy=ctx.selection_policy,
-                assistant=self._assistant,
+                assistant=None if step.requires_approval else self._assistant,
                 attribution={
                     "mission_id": ctx.coordination_id,
                     "supervisor_id": self.supervisor_id,
@@ -2286,6 +2370,42 @@ class SupervisorAgent:
             )
             st.selections.append(decision.to_dict())
             if not decision.ordered_ids:
+                if step.requires_approval:
+                    # Preserve the durable operator workflow even before a worker is
+                    # registered.  This placeholder can never be consumed for execution:
+                    # the concrete-recipient check below requires a new exact binding.
+                    if ctx.approval_gate is None:
+                        return self._result(
+                            step,
+                            st,
+                            ctx,
+                            state=DelegationState.FAILED,
+                            code="approval_gate_missing",
+                            error="step requires approval but no approval gate is configured",
+                            side_effects=False,
+                        )
+                    placeholder = ctx.approval_gate.check(step, mission_id=ctx.coordination_id)
+                    st.approval_id = placeholder.approval_id or st.approval_id
+                    if placeholder.decision is GateDecision.PENDING:
+                        return self._result(
+                            step,
+                            st,
+                            ctx,
+                            state=DelegationState.WAITING,
+                            code="approval_pending",
+                            error=placeholder.reason,
+                            side_effects=False,
+                        )
+                    if placeholder.decision is GateDecision.DENIED:
+                        return self._result(
+                            step,
+                            st,
+                            ctx,
+                            state=DelegationState.FAILED,
+                            code="approval_denied",
+                            error=placeholder.reason,
+                            side_effects=False,
+                        )
                 code, message = last_code, last_error
                 if capability != step.required_capability:
                     code = "no_candidate"
@@ -2302,6 +2422,13 @@ class SupervisorAgent:
             agent_id = self.registry.reserve_any(
                 list(decision.ordered_ids), timeout=max(0.0, ctx.remaining())
             )
+            if agent_id is not None and not ctx.claim_decision_agent(agent_id):
+                # Another step claimed the agent after selection but before this
+                # reservation.  Release the capacity slot and reselect with the
+                # new exclusion; never execute a duplicate specialist.
+                self.registry.release(agent_id)
+                excluded.add(agent_id)
+                continue
             if agent_id is None:
                 if ctx.remaining() <= 0:
                     return self._result(
@@ -2367,6 +2494,11 @@ class SupervisorAgent:
         executor: WorkerExecutor,
     ) -> _Attempt:
         """One reserved attempt.  The capacity slot is always released in ``finally``."""
+        if st.approval_committed and st.attempts > 1:
+            # A consumed approval is single-use and bound to the prior recipient
+            # and payload.  Once an attempt has started, a retry is a new invocation;
+            # never carry its commit flag across the failover boundary.
+            self._reset_approval_for_new_attempt(ctx, step, st)
         try:
             candidate = self.registry.get(agent_id)
             route: StepRoute | None = None
@@ -2413,19 +2545,128 @@ class SupervisorAgent:
             self._transition(record, DelegationState.READY, ctx)
             self._transition(record, DelegationState.ASSIGNED, ctx)
 
-            # ---- Phase A: pre-execution.  Failure here is always safe to fail over.
+            # ---- Phase A: pre-execution.  Policy validation is local.  A durable
+            # executor opens its assignment instead of sending a second bus message;
+            # an in-process executor receives its first worker-visible message only
+            # after the exact approval has been consumed.
             try:
                 self.policy.validate_delegation(candidate, depth=ctx.depth)
-                reply = self.bus.send(self._delegation_message(step, ctx, record, candidate))
             except DelegationError as exc:
                 return self._failover(record, ctx, excluded, agent_id, "policy_denied", str(exc))
+
+            durable = bool(getattr(executor, "durable_dispatch", False))
+            if (
+                step.requires_approval
+                and not st.approval_committed
+                and not _already_dispatched(executor, step.step_id)
+                and not _runtime_owns_approval(executor, step)
+            ):
+                if ctx.approval_gate is None:
+                    self._transition(
+                        record, DelegationState.FAILED, ctx, code="approval_gate_missing"
+                    )
+                    return _Attempt(
+                        final=self._result(
+                            step,
+                            st,
+                            ctx,
+                            state=DelegationState.FAILED,
+                            code="approval_gate_missing",
+                            error="step requires approval but no approval gate is configured",
+                            side_effects=False,
+                        )
+                    )
+                attempt_payload = dict(self._executor_payload(step, ctx, route=route))
+                binding = ctx.approval_gate.binding_for(
+                    step,
+                    mission_id=ctx.coordination_id,
+                    agent_id=agent_id,
+                    tool_name=step.required_tool,
+                    arguments=attempt_payload,
+                )
+                outcome = ctx.approval_gate.check(
+                    step,
+                    mission_id=ctx.coordination_id,
+                    agent_id=agent_id,
+                    tool_name=step.required_tool,
+                    arguments=attempt_payload,
+                )
+                st.approval_id = outcome.approval_id or st.approval_id
+                if outcome.decision is GateDecision.PENDING:
+                    return _Attempt(
+                        final=self._result(
+                            step,
+                            st,
+                            ctx,
+                            state=DelegationState.WAITING,
+                            code="approval_pending",
+                            error=outcome.reason,
+                            side_effects=False,
+                        )
+                    )
+                if outcome.decision is not GateDecision.ALLOW:
+                    self._transition(record, DelegationState.FAILED, ctx, code="approval_denied")
+                    return _Attempt(
+                        final=self._result(
+                            step,
+                            st,
+                            ctx,
+                            state=DelegationState.FAILED,
+                            code="approval_denied",
+                            error=outcome.reason,
+                            side_effects=False,
+                        )
+                    )
+                committed = ctx.approval_gate.commit(
+                    st.approval_id,
+                    step=step,
+                    mission_id=ctx.coordination_id,
+                    agent_id=agent_id,
+                    tool_name=step.required_tool,
+                    arguments=attempt_payload,
+                )
+                if committed.decision is not GateDecision.ALLOW or not committed.commit_token:
+                    self._transition(record, DelegationState.FAILED, ctx, code="approval_denied")
+                    return _Attempt(
+                        final=self._result(
+                            step,
+                            st,
+                            ctx,
+                            state=DelegationState.FAILED,
+                            code="approval_denied",
+                            error=committed.reason,
+                            side_effects=False,
+                        )
+                    )
+                st.approval_committed = True
+                set_commit = getattr(executor, "set_approval_commit", None)
+                if callable(set_commit):
+                    set_commit(
+                        step.step_id,
+                        agent_id,
+                        approval_id=st.approval_id,
+                        consumption_token=committed.commit_token,
+                        binding=binding,
+                    )
+
+            reply = None
+            if not durable:
+                try:
+                    reply = self.bus.send(self._delegation_message(step, ctx, record, candidate))
+                except DelegationError as exc:
+                    self._release_approval(ctx, step, st)
+                    return self._failover(
+                        record, ctx, excluded, agent_id, "policy_denied", str(exc)
+                    )
             if reply is not None and reply.message_type == MessageType.REJECTION:
                 reason = str(reply.payload.get("reason") or "rejected by worker")[:200]
+                self._release_approval(ctx, step, st)
                 self._transition(record, DelegationState.REJECTED, ctx, code="rejected")
                 excluded.add(agent_id)
                 return _Attempt(code="rejected", error=reason)
             self._transition(record, DelegationState.ACCEPTED, ctx)
             if ctx.cancelled() or st.abandoned.is_set():
+                self._release_approval(ctx, step, st)
                 self._transition(record, DelegationState.CANCELLED, ctx, code="cancelled")
                 return _Attempt(
                     final=self._result(
@@ -2438,35 +2679,6 @@ class SupervisorAgent:
                         side_effects=False,
                     )
                 )
-
-            # ---- Commit point.  An approval is consumed only here, immediately before
-            # the worker runs. Any failure above leaves it approved for a later attempt.
-            if (
-                step.requires_approval
-                and not st.approval_committed
-                and not _already_dispatched(executor, step.step_id)
-                and not _runtime_owns_approval(executor, step)
-            ):
-                committed = (
-                    ctx.approval_gate.commit(st.approval_id)
-                    if ctx.approval_gate is not None and st.approval_id is not None
-                    else None
-                )
-                if committed is None or committed.decision is not GateDecision.ALLOW:
-                    reason = committed.reason if committed else "no approval to commit"
-                    self._transition(record, DelegationState.FAILED, ctx, code="approval_denied")
-                    return _Attempt(
-                        final=self._result(
-                            step,
-                            st,
-                            ctx,
-                            state=DelegationState.FAILED,
-                            code="approval_denied",
-                            error=reason,
-                            side_effects=False,
-                        )
-                    )
-                st.approval_committed = True
 
             # ---- Phase B: execution.  From here on, external effects are possible.
             # Durable dispatchers may need to register supervisor-generated review,
@@ -2644,7 +2856,13 @@ class SupervisorAgent:
                 )
             )
         finally:
-            self.registry.release(agent_id)
+            try:
+                # Every attempt ends its release capability.  Pre-execution
+                # failures release explicitly above; all other outcomes must leave
+                # the consumed approval consumed, even for an in-process executor.
+                self._forget_approval_token(ctx, step, st)
+            finally:
+                self.registry.release(agent_id)
 
     def _verify(self, step: DelegatedStep, output: object) -> tuple[bool, str]:
         if not self.policy.require_result_verification:
@@ -2892,6 +3110,8 @@ class SupervisorAgent:
         decision_policy: DecisionPolicy | None = None,
         review_policy: ReviewPolicy | None = None,
         selection_policy: SelectionPolicy | None = None,
+        approval_gate: DelegationApprovalGate | None = None,
+        resume_mission_id: str | None = None,
     ) -> CoordinationReport:
         """Delegate steps through canonical AgentService, TaskService, and SequentialRuntime.
 
@@ -2911,7 +3131,7 @@ class SupervisorAgent:
         from ..models import TaskStatus
 
         self.sync_workers(agent_service)
-        coord_id = coordination_id or f"coord_{uuid.uuid4().hex[:12]}"
+        coord_id = resume_mission_id or coordination_id or f"coord_{uuid.uuid4().hex[:12]}"
         budget_scopes = _supervisor_budget_scopes(self.supervisor_id, coord_id)
         if budget_ledger is not None:
             exhaustion = budget_ledger.check_admission(budget_scopes)
@@ -2943,34 +3163,61 @@ class SupervisorAgent:
                 raise PreExecutionError(
                     f"Agent {profile.agent_id!r} is not authorized to execute tool {tool_name!r}"
                 )
+            arguments = dict(payload.get("arguments") or {})
+            invocation = {
+                "coordination_id": coord_id,
+                "step_id": step_id,
+                "agent_id": profile.agent_id,
+                "tool": tool_name,
+                "arguments": arguments,
+            }
+            invocation_hash = hashlib.sha256(
+                json.dumps(invocation, sort_keys=True, separators=(",", ":"), default=str).encode()
+            ).hexdigest()
+            task_id = f"tsk_coord_{invocation_hash[:24]}"
             try:
-                session = session_service.create(
-                    agent_id=profile.agent_id,
-                    title=f"delegated:{step_id}",
-                    metadata={
+                try:
+                    task = task_service.get(task_id)
+                except NotFoundError:
+                    session = session_service.create(
+                        agent_id=profile.agent_id,
+                        title=f"delegated:{step_id}",
+                        metadata={
+                            "supervisor_id": self.supervisor_id,
+                            "step_id": step_id,
+                            "coordination_id": coord_id,
+                        },
+                    )
+                    task_metadata: dict[str, Any] = {
                         "supervisor_id": self.supervisor_id,
-                        "step_id": step_id,
+                        "delegated_step_id": step_id,
                         "coordination_id": coord_id,
-                    },
-                )
-                arguments = dict(payload.get("arguments") or {})
-                task_metadata: dict[str, Any] = {
-                    "supervisor_id": self.supervisor_id,
-                    "delegated_step_id": step_id,
-                    "coordination_id": coord_id,
-                }
-                if isinstance(payload.get("model_route"), dict):
-                    # The planned model for this attempt. Recorded on the task; a model-backed
-                    # tool reads it from here. Built-in tools do not call a model.
-                    task_metadata["model_route"] = dict(payload["model_route"])
-                task = task_service.create(
-                    agent_id=profile.agent_id,
-                    session_id=session.id,
-                    title=f"Delegated step {step_id}",
-                    input={"steps": [{"id": step_id, "tool": tool_name, "arguments": arguments}]},
-                    metadata=task_metadata,
-                )
-                task_service.enqueue(task.id)
+                        "invocation_sha256": invocation_hash,
+                    }
+                    if isinstance(payload.get("model_route"), dict):
+                        task_metadata["model_route"] = dict(payload["model_route"])
+                    task = task_service.create(
+                        agent_id=profile.agent_id,
+                        session_id=session.id,
+                        title=f"Delegated step {step_id}",
+                        input={
+                            "steps": [{"id": step_id, "tool": tool_name, "arguments": arguments}]
+                        },
+                        metadata=task_metadata,
+                        task_id=task_id,
+                    )
+                    task_service.enqueue(task.id)
+                if (
+                    task.agent_id != profile.agent_id
+                    or task.metadata.get("coordination_id") != coord_id
+                    or task.metadata.get("delegated_step_id") != step_id
+                    or task.metadata.get("invocation_sha256") != invocation_hash
+                ):
+                    raise PreExecutionError(
+                        "delegated task identity does not match the requested invocation"
+                    )
+            except PreExecutionError:
+                raise
             except Exception as exc:
                 raise PreExecutionError(f"could not materialise delegated task: {exc}") from exc
 
@@ -2986,17 +3233,33 @@ class SupervisorAgent:
                         "no model call was made"
                     )
 
-            # Point of no return: the task exists and may run.
-            try:
-                executed = runtime.execute(task.id).task
-            except Exception as exc:
-                raise TerminalDelegationError(
-                    f"delegated task {task.id} raised during execution: {exc}"
-                ) from exc
-            if executed.status != TaskStatus.SUCCEEDED:
-                raise TerminalDelegationError(
-                    f"Delegated task {task.id} ended with status {executed.status.value}"
-                )
+            # Point of no return: the task exists and may run.  A completed deterministic
+            # task is replayed from its checkpoint; a waiting task is resumed after its
+            # canonical approval decision rather than materialized again.
+            if task.status in (
+                TaskStatus.SUCCEEDED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+                TaskStatus.TIMED_OUT,
+            ):
+                if task.status is not TaskStatus.SUCCEEDED:
+                    raise TerminalDelegationError(
+                        f"Delegated task {task.id} ended with status {task.status.value}"
+                    )
+                executed = task
+            else:
+                try:
+                    executed = runtime.execute(task.id).task
+                except Exception as exc:
+                    raise TerminalDelegationError(
+                        f"delegated task {task.id} raised during execution: {exc}"
+                    ) from exc
+                if executed.status is TaskStatus.WAITING_APPROVAL:
+                    raise AwaitingWorker(profile.agent_id, "approval_pending")
+                if executed.status is not TaskStatus.SUCCEEDED:
+                    raise TerminalDelegationError(
+                        f"Delegated task {task.id} ended with status {executed.status.value}"
+                    )
             # A structured specialist report is evidence; anything else stays plain text.
             result = executed.result
             candidates: list[object] = [result]
@@ -3023,4 +3286,6 @@ class SupervisorAgent:
             decision_policy=decision_policy,
             review_policy=review_policy,
             selection_policy=selection_policy,
+            approval_gate=approval_gate,
+            resume_mission_id=resume_mission_id,
         )

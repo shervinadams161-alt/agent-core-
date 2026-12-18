@@ -600,6 +600,7 @@ def build_container(
         clock=lambda: format_iso(clock.now()),
         lease_seconds=settings.mission_worker_lease_seconds,
         metrics=metrics,
+        approvals=approvals,
     )
     distributed = None
     if settings.distributed_dispatch_enabled:

@@ -1022,7 +1022,7 @@ class TaskService:
         reason: str | None,
         trace_id: str | None,
     ) -> None:
-        self._approvals.cancel_pending_for_task(task_id, actor=actor)
+        self._approvals.cancel_unconsumed_for_task(task_id, actor=actor)
         if self._proposals is not None:
             self._proposals.cancel_pending_for_task(task_id, actor=actor, trace_id=trace_id)
         if self._steps is not None:

@@ -57,7 +57,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..clock import Clock, SystemClock, format_iso
 from ..context.builder import ContextBuilder
-from ..errors import ConflictError, DuplicateExecutionError, NotFoundError
+from ..errors import ApprovalExpiredError, ConflictError, DuplicateExecutionError, NotFoundError
 from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..ids import execution_id as new_execution_id
@@ -470,7 +470,13 @@ class SequentialRuntime(RuntimeSupport):
             else None
         )
         decision = check_tool_permission(
-            agent, spec, task_id=task.id, arguments=arguments, approval=approval
+            agent,
+            spec,
+            task_id=task.id,
+            session_id=session.id,
+            arguments=arguments,
+            approval=approval,
+            now=self._clock.now(),
         )
 
         if not decision.allowed:
@@ -597,6 +603,32 @@ class SequentialRuntime(RuntimeSupport):
                 trace_id=trace_id,
             )
 
+        approval_id = (
+            approval.id
+            if approval is not None and approval.status is ApprovalStatus.APPROVED
+            else None
+        )
+        if approval_id is not None:
+            try:
+                # Consume at the invocation commit point, before a cache hit or registry
+                # call can produce an effect.  A crash can then only require a fresh
+                # approval, never replay the old one.
+                self._approvals.consume(approval_id)
+            except (ConflictError, ApprovalExpiredError) as exc:
+                self._fail_step(
+                    running,
+                    {"code": "approval_unavailable", "message": str(exc)},
+                    trace_id,
+                )
+                return self._finish_failure(
+                    task,
+                    executed,
+                    code="approval_unavailable",
+                    message="approval is no longer usable",
+                    reason=f"step {index}: approval could not be consumed",
+                    trace_id=trace_id,
+                )
+
         idem_key = self._idempotency_key(agent.id, task.id, step, arguments)
         idem_hit = False
         cached_result: Any = None
@@ -611,12 +643,16 @@ class SequentialRuntime(RuntimeSupport):
             )
             duration_ms = 0.0
         else:
+            execution_capability = (
+                self._registry._grant_execution(step.tool) if approval_id is not None else None
+            )
             with trace.span("tool.execute", tool=step.tool, step=index):
                 result, duration_ms = self._registry.execute(
                     step.tool,
                     arguments,
                     tool_context,
                     timeout_seconds=min(timeouts) if timeouts else None,
+                    execution_capability=execution_capability,
                 )
             if self._tool_health is not None:
                 self._tool_health.record(
@@ -628,11 +664,6 @@ class SequentialRuntime(RuntimeSupport):
                 else:
                     self._tool_idempotency.put(idem_key, result.to_dict())
 
-        approval_id = (
-            approval.id
-            if (approval is not None and approval.status is ApprovalStatus.APPROVED)
-            else None
-        )
         execution = ToolExecution(
             id=new_execution_id(),
             task_id=task.id,
@@ -680,10 +711,8 @@ class SequentialRuntime(RuntimeSupport):
                 )
             except ConflictError as exc:
                 raise _StepChanged from exc
-            # The invocation happened: the single-use approval is spent even
-            # though the tool failed, so a retry needs a fresh approval.
-            if approval_id is not None:
-                self._approvals.consume(approval_id)
+            # The invocation commit consumed the approval before the tool ran;
+            # a failed tool still requires a fresh approval on retry.
             if error.get("code") == "tool_timeout" and self._deadline_passed(deadline):
                 return self._finish_timeout(
                     task,
@@ -721,8 +750,6 @@ class SequentialRuntime(RuntimeSupport):
                 except ConflictError as exc:
                     raise _StepChanged from exc
                 self._tasks.mark_tool_call(task.id, 1)
-                if approval_id is not None:
-                    self._approvals.consume(approval_id)
                 return self._finish_failure(
                     task,
                     executed,
@@ -744,8 +771,6 @@ class SequentialRuntime(RuntimeSupport):
         except ConflictError as exc:
             raise _StepChanged from exc
         self._tasks.mark_tool_call(task.id, 1)
-        if approval_id is not None:
-            self._approvals.consume(approval_id)
         return None
 
     # -- step helpers ----------------------------------------------------------
