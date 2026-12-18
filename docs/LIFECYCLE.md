@@ -369,3 +369,30 @@ rewritten.
 | `pending` | `cancelled` | task cancelled |
 | `approved` | `consumed` | the sensitive tool was invoked (atomic CAS, single consumer); an approval is spent by the invocation whether the tool succeeded or failed, so a retry needs a fresh approval |
 | `rejected` / `cancelled` / `expired` / `consumed` | — | terminal, immutable |
+
+## Mission-backed plan (Mission 1)
+
+A plan with `execution_mode = "mission"` has no state machine of its own during
+execution. The mission is the authority, and the plan is a mirror of it. The mapping
+below is what `MissionPlanBridge` writes. Plan statuses are `ready`, `executing`,
+`waiting_approval`, `completed`, `failed`, `cancelled`. Mission statuses are `active`,
+`completed`, `failed`, `cancelled`, `needs_reconciliation`.
+
+| Mission state | Plan status | Notes |
+|---|---|---|
+| created, not yet advanced | `ready` | the bridge creates the mission and its link in one transaction |
+| `active`, a step assigned | `executing` | a step run is `running` |
+| `active`, a step waiting for approval | `waiting_approval` | the step run is `waiting_approval`; the approval is in the `approvals` table |
+| `needs_reconciliation` | `executing` (with `error.code = needs_reconciliation`) | not terminal; an operator reconciles the step first |
+| `completed` | `completed` | every step run `succeeded` |
+| `failed` | `failed` | the failed step run carries its `error.code` |
+| `cancelled` | `cancelled` | non-terminal step runs close as `cancelled` |
+
+Step runs follow the mission's recorded outcome. A step whose result is still
+`waiting` or `assigned` is not a finished outcome and is not written as one. When the
+mission ends, a step with no recorded outcome closes as `failed`, or as `cancelled` if the mission was cancelled. A step never closes as `succeeded` without
+a recorded success.
+
+Transitions are driven by the scheduler and by the mission observer. Each mission
+change re-derives the plan, and the plan writes use the store's compare-and-set, so a
+stale mirror cannot overwrite a newer one.

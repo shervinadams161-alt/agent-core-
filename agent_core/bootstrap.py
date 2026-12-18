@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .agents.lifecycle import AgentLifecycleService
 from .agents.service import AgentService
-from .clock import Clock, SystemClock
+from .clock import Clock, SystemClock, format_iso
 from .config import Settings
 from .context.model_context import ModelContextBuilder, SecretRedactor
 from .context.tokens import ContextBudget, TruncationStrategy
@@ -28,7 +28,13 @@ from .memory.embeddings import DeterministicHashEmbedding
 from .memory.hybrid import ContextOptimizer, HybridMemoryRetriever, MemoryConsolidator
 from .memory.service import MemoryService
 from .memory.store import MemoryStore
-from .multi_agent import AgentMessageBus, CapabilityRegistry, SupervisorAgent
+from .multi_agent import AgentMessageBus, CapabilityRegistry, MissionStore, SupervisorAgent
+from .multi_agent.artifacts import ArtifactStore
+from .multi_agent.conversations import ConversationStore
+from .multi_agent.missions import MissionService
+from .multi_agent.requests import MissionRequestStore
+from .multi_agent.scheduler import MissionScheduler, SchedulerConfig
+from .multi_agent.shared_memory import SharedMemoryHub, namespace_read_gate
 from .observability.diagnostics import Diagnostics
 from .observability.evaluation import SystemEvaluator
 from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
@@ -50,6 +56,7 @@ from .planning import (
     PlanVerifier,
     SqlitePlanStore,
 )
+from .planning.mission_bridge import MissionPlanBridge
 from .providers.anthropic import DEFAULT_ANTHROPIC_MODELS, AnthropicProvider
 from .providers.base import ModelCapabilities, ModelProvider, ModelSpec
 from .providers.config import (
@@ -135,10 +142,21 @@ class Container:
     capability_registry: CapabilityRegistry | None = None
     agent_bus: AgentMessageBus | None = None
     supervisor: SupervisorAgent | None = None
+    # ---- Mission 5: external-worker missions, durable requests, and approvals ----
+    mission_requests: MissionRequestStore | None = None
+    missions: MissionService | None = None
+    #: Background advancement of missions (None when the scheduler is not constructed).
+    mission_scheduler: MissionScheduler | None = None
+    #: The one durable mission store; the scheduler and the service share it.
+    mission_store: MissionStore | None = None
+    # ---- Mission 3: shared memory and artifact store ----
+    artifacts: ArtifactStore | None = None
+    shared_memory: SharedMemoryHub | None = None
     workflow_store: SqliteWorkflowStore | None = None
     workflow_engine: WorkflowEngine | None = None
     plan_store: SqlitePlanStore | None = None
     plan_executor: PlanExecutor | None = None
+    mission_plan_bridge: MissionPlanBridge | None = None
     planning: PlanningService | None = None
     circuit_breaker: CircuitBreaker | None = None
     budget_ledger: BudgetLedger | None = None
@@ -375,7 +393,9 @@ def build_container(
         events=events,
         clock=clock,
         max_records_per_agent=settings.memory_max_records_per_agent,
+        shared_read_gate=namespace_read_gate(db),
     )
+    shared_memory = SharedMemoryHub(db, memories, events=events)
     # Memory tools need the service, so they are registered here rather than
     # in the default registry; a caller-supplied registry gets them too.
     for tool in (MemoryRememberTool(memories), MemoryRecallTool(memories)):
@@ -517,8 +537,98 @@ def build_container(
         recover_on_start=False,
     )
     capability_registry = CapabilityRegistry()
-    agent_bus = AgentMessageBus(events=events)
-    supervisor = SupervisorAgent("supervisor", capability_registry, agent_bus, events=events)
+    # Default-deny: a sender may reach only the workers the supervisor registers.
+    # Conversations persist in the same database, so peer history survives a restart.
+    conversation_store = ConversationStore(db, now=lambda: format_iso(clock.now()))
+    agent_bus = AgentMessageBus(
+        events=events,
+        default_deny=True,
+        store=conversation_store,
+        clock=lambda: format_iso(clock.now()),
+    )
+    artifact_store = ArtifactStore(
+        db,
+        settings.artifact_root,
+        max_bytes=settings.artifact_max_bytes,
+        events=events,
+        # Grant expiry must follow the same clock as the rest of the runtime.
+        clock=lambda: clock.now(),
+    )
+    mission_store = MissionStore(db, resume_max_age_seconds=settings.mission_resume_max_age_seconds)
+    supervisor = SupervisorAgent(
+        "supervisor",
+        capability_registry,
+        agent_bus,
+        events=events,
+        mission_store=mission_store,
+        metrics=metrics,
+        artifacts=artifact_store,
+        model_router=model_router,
+    )
+    mission_requests = MissionRequestStore(
+        db,
+        ttl_seconds=settings.mission_request_ttl_seconds,
+        events=events,
+        clock=lambda: format_iso(clock.now()),
+        lease_seconds=settings.mission_worker_lease_seconds,
+        metrics=metrics,
+    )
+    distributed = None
+    if settings.distributed_dispatch_enabled:
+        from .distributed.mission_dispatch import DistributedMissionDispatch
+        from .distributed.transport import SqlTransport
+
+        distributed = DistributedMissionDispatch(
+            db=db,
+            transport=SqlTransport(
+                db,
+                clock=clock,
+                lease_seconds=settings.distributed_lease_seconds,
+                max_attempts=settings.distributed_max_attempts,
+            ),
+            requests=mission_requests,
+            node_timeout_seconds=settings.distributed_node_timeout_seconds,
+        )
+    missions = MissionService(
+        db=db,
+        supervisor=supervisor,
+        requests=mission_requests,
+        approvals=approvals,
+        agents=agents,
+        sessions=sessions,
+        tasks=tasks,
+        mission_store=mission_store,
+        clock=lambda: format_iso(clock.now()),
+        distributed=distributed,
+        metrics=metrics,
+        max_active_missions=settings.mission_max_active,
+        max_redispatch=settings.mission_max_redispatch,
+    )
+    mission_scheduler = MissionScheduler(
+        db=db,
+        missions=missions,
+        requests=mission_requests,
+        store=mission_store,
+        distributed=distributed,
+        metrics=metrics,
+        registry=supervisor.registry,
+        budget_ledger=budget_ledger,
+        artifact_store=artifact_store,
+        config=SchedulerConfig(
+            concurrency=settings.mission_scheduler_concurrency,
+            poll_interval_seconds=settings.mission_scheduler_poll_interval_seconds,
+            claim_lease_seconds=settings.mission_claim_lease_seconds,
+            max_attempts=settings.mission_max_attempts,
+            backoff_base_seconds=settings.mission_backoff_base_seconds,
+            backoff_max_seconds=settings.mission_backoff_max_seconds,
+            parked_poll_max_seconds=settings.mission_parked_poll_max_seconds,
+            retention_seconds=settings.mission_retention_seconds,
+            prune_batch=settings.mission_prune_batch,
+            budget_stale_seconds=settings.budget_reservation_stale_seconds,
+        ),
+        clock=lambda: format_iso(clock.now()),
+        logger=logger,
+    )
     planning_limits = PlanningLimits(
         max_steps=20,
         max_decomposition_depth=settings.planning_max_decomposition_depth,
@@ -559,8 +669,28 @@ def build_container(
         clock=clock,
         logger=log,
         registry=tool_registry,
+        mission_service=missions,
+    )
+    # Scheduler ticks reconstruct the same generated-step executor after a restart.
+    from .planning.dag_review import DagReviewCoordinator
+
+    missions.set_dag_executor_factory(
+        lambda mission: DagReviewCoordinator(dag_executor).executor_for_mission(mission)
+    )
+    missions.set_dag_mirror(
+        lambda mission_id: DagReviewCoordinator(dag_executor).mirror_mission(mission_id)
+    )
+    mission_plan_bridge = MissionPlanBridge(
+        db=db,
+        store=plan_store,
+        missions=missions,
+        tools=tool_registry,
+        clock=clock,
     )
     plan_executor.set_dag_executor(dag_executor)
+    plan_executor.set_mission_bridge(mission_plan_bridge)
+    # The mirror is a read model: a mission change re-derives the plan it belongs to.
+    missions.add_observer(mission_plan_bridge.on_mission_changed)
     planning = PlanningService(
         store=plan_store,
         registry=tool_registry,
@@ -583,6 +713,8 @@ def build_container(
         settings=settings,
         db=db,
         uow=uow,
+        artifacts=artifact_store,
+        shared_memory=shared_memory,
         registry=tool_registry,
         tool_governance=tool_governance,
         extensions=extensions,
@@ -643,10 +775,15 @@ def build_container(
         capability_registry=capability_registry,
         agent_bus=agent_bus,
         supervisor=supervisor,
+        mission_requests=mission_requests,
+        missions=missions,
+        mission_scheduler=mission_scheduler,
+        mission_store=mission_store,
         workflow_store=workflow_store,
         workflow_engine=WorkflowEngine(store=workflow_store, idempotency_store=tool_idempotency),
         plan_store=plan_store,
         plan_executor=plan_executor,
+        mission_plan_bridge=mission_plan_bridge,
         planning=planning,
         circuit_breaker=circuit_breaker,
         budget_ledger=budget_ledger,

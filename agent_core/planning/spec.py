@@ -65,10 +65,11 @@ _STEP_KEYS = frozenset(
         "resources",
         "capability",
         "agent_id",
+        "idempotent",
     }
 )
 _STRATEGIES = frozenset({"auto", "deterministic", "model"})
-EXECUTION_MODES = frozenset({"sequential", "dag"})
+EXECUTION_MODES = frozenset({"sequential", "dag", "mission"})
 
 
 class PlanStatus(StrEnum):
@@ -90,6 +91,9 @@ ACTIVE_PLAN_STATUSES: frozenset[PlanStatus] = frozenset(
     {PlanStatus.EXECUTING, PlanStatus.WAITING_APPROVAL, PlanStatus.RETRY_SCHEDULED}
 )
 VALID_STRATEGIES = _STRATEGIES
+#: Execution modes that run through the DAG executor and may delegate steps. ``mission`` runs
+#: the whole plan as one durable mission (see ``mission_bridge``).
+DAG_EXECUTION_MODES: frozenset[str] = frozenset({"dag", "mission"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +115,9 @@ class PlanStep:
     #: granted and approved for.
     capability: str | None = None
     agent_id: str | None = None
+    #: Whether a delegated revision may repeat this step safely.  Defaults to false;
+    #: canonical task-id deduplication does not make a new revision side-effect free.
+    idempotent: bool = False
 
     def to_task_dict(self, *, include_dependencies: bool = True) -> dict[str, Any]:
         """Compile to the canonical task step contract.
@@ -148,6 +155,8 @@ class PlanStep:
             payload["capability"] = self.capability
         if self.agent_id is not None:
             payload["agent_id"] = self.agent_id
+        if self.idempotent:
+            payload["idempotent"] = True
         return payload
 
     @classmethod
@@ -163,6 +172,7 @@ class PlanStep:
             resources={str(k): int(v) for k, v in dict(raw.get("resources") or {}).items()},
             capability=raw.get("capability"),
             agent_id=raw.get("agent_id"),
+            idempotent=bool(raw.get("idempotent", False)),
         )
 
 
@@ -628,6 +638,11 @@ def parse_plan_steps(raw: Any) -> tuple[PlanStep, ...]:
         delegated_agent = _parse_optional_identifier(
             item.get("agent_id"), path=f"{path}.agent_id", max_length=128
         )
+        idempotent = item.get("idempotent", False)
+        if not isinstance(idempotent, bool):
+            raise ValidationError(
+                f"{path}.idempotent must be a boolean", details={"path": f"{path}.idempotent"}
+            )
         seen.add(step_id)
         steps.append(
             PlanStep(
@@ -641,6 +656,7 @@ def parse_plan_steps(raw: Any) -> tuple[PlanStep, ...]:
                 resources=resources,
                 capability=capability,
                 agent_id=delegated_agent,
+                idempotent=idempotent,
             )
         )
     return tuple(steps)

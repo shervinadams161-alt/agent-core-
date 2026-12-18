@@ -474,7 +474,7 @@ list above and in [`LIMITATIONS.md`](LIMITATIONS.md).
 | Area | Checked | Evidence |
 |---|---|---|
 | Authentication | the bearer token is compared with `hmac.compare_digest` on every non-public route; the public routes are exactly `/`, `/v1/health` and `/v1/version`; the operator key alone is not a bearer token | `tests/unit/test_authorization.py` — every non-public route answers `401` without a token and with a wrong token |
-| Operator authorization | the thirteen operator routes call `require_operator` and no other route does; the key is compared in constant time; the routes are disabled (`401`) when no key is configured; a scoped agent token is rejected on operator routes even with `operator:admin` | route-table/handler parity test and one `401` test per operator route |
+| Operator authorization | the 28 operator routes (`auth=operator` in the OpenAPI spec) call `require_operator` and no other route does; the key is compared in constant time; the routes are disabled (`401`) when no key is configured; a scoped agent token is rejected on operator routes even with `operator:admin` | route-table/handler parity test and one `401` test per operator route |
 | Secret redaction | field-name and value-shape redaction plus exact-match replacement of the registered API token, operator key and provider keys; used by the logger, the model context builder and diagnostics; a key-format error never contains the key | `test_redaction.py`, `test_context.py`, `test_api_hardening.py`, `test_environment_profile.py` |
 | Rate limiting | runs before authentication and routing; `429` with `Retry-After` and `X-RateLimit-*`; per process, per socket address, at most 10 000 tracked clients | `test_ratelimit.py`, `test_api_hardening.py` |
 | Tool approval enforcement | grant first (default-deny), then an approval for `sensitive` / risk ≥ `high` tools bound to the exact arguments, single use, spent even when the tool fails; the same gate for plan steps and model proposals; disabled tools never run | `test_permissions.py`, `test_tool_risk.py`, `test_tool_governance.py`, `test_approval_atomicity.py`, `test_model_runtime.py` |
@@ -507,3 +507,60 @@ The following authorization and token-handling hardening controls are enforced a
 3. **Token Revocation & Validation**: `TokenAuthority` embeds a unique `jti` (`token_id`), supports `revoke()` / `is_revoked()`, strips wildcard `"*"` scopes, and rejects missing, malformed, expired, revoked, or insufficient-scope tokens with `401`/`403`.
 4. **Agent Resource Ownership (`enforce_agent_ownership`)**: Cross-agent reads and writes are denied across agents, sessions, tasks, approvals, memory records, goals, workflows, and task-scoped evaluation reports (`GET /v1/evaluation/report?task_id=...`).
 5. **Regression Coverage**: Verified offline in `tests/integration/test_hardening_and_security_repairs.py`.
+
+## External worker missions (Mission 5)
+
+- Worker reports need an agent token with the `mission:work` scope, bound to the assigned
+  agent. A static API token is refused on worker routes.
+- Mission creation, run, cancel, answers, and approval cancel or expiry need the operator key.
+- Handoffs are default-deny. A worker names only a capability from the step's
+  `allowed_handoffs`; the Supervisor chooses the recipient. Loops are refused.
+- Approvals are single-use and fail closed. An expired, cancelled, or rejected approval
+  fails the step. A resumed step does not consume or re-check an approval it already used.
+- A non-idempotent step whose assignment lease expires is failed as `unknown_outcome`, not
+  re-dispatched.
+- Full details and tests: [`MISSION_WORKERS.md`](MISSION_WORKERS.md).
+
+
+## Peer collaboration (Mission 4)
+
+- **Participation is the access rule.** Only the supervisor opens conversations. Only a
+  participant reads a conversation or sends into it. A non-participant gets the same `403` for a
+  missing conversation and for one it is not in, so ids cannot be probed.
+- **Refused attempts stay private.** A message the bus refuses is stored only for its sender. It
+  never appears in a participant's transcript or in a recipient's history. This was a defect: a
+  refused outsider message had been visible to the participants (fixed, regression tests in
+  `tests/unit/test_peer_collaboration.py`).
+- **No caller-chosen roles.** The handlers never accept a role or a sender id. The sender is the
+  authenticated agent. The supervisor is the bus's configured supervisor id, checked by the bus.
+- **Artifacts are read only through a grant.** A grant can be revoked, expires, and ends with its
+  conversation. A refused handoff leaves no grant.
+- **Limits.** Payloads are capped at 64 KiB. Each sender is rate-limited (120 per minute by
+  default). Turn budgets and deadlines bound each conversation.
+- **Not yet covered.** An agent token whose agent id is literally `supervisor` would be treated as
+  the supervisor. Agent registration does not yet reserve that name. See the limitations.
+
+## Security hardening: multi-agent review (Mission 5)
+
+Verified defects, each with a regression test in `tests/unit/test_security_hardening.py`. The tests
+fail on the pre-fix code and pass after the fix. Evidence: `/tmp/m5/prefix.log` (pre-fix failures)
+and `/tmp/m5/r5.log` (post-fix pass).
+
+| Severity | Defect | Fix |
+| --- | --- | --- |
+| High | A token stayed valid after its agent was suspended or archived. Verification checked signature, expiry, and revocation only. | `_require_bearer` loads the agent and refuses suspended or archived agents with 403 `agent_inactive`. Unknown agents get 401. |
+| High | A worker with `mission:work` could replay a known `correlation_id` from another worker's result and learn the owner, step, and state (`replayed=true`). | `record_worker_result` serves a replay only to the row's owner. A foreign caller hits the ownership check and gets 403 `not_assigned_agent`. |
+| Medium | An agent token with `agents:write` could register new agents, and could change any agent's lifecycle status, including reactivating itself. | Agent tokens are refused on `POST /v1/agents` and `POST /v1/agents/{id}/status` (403 `agent_token_not_allowed`). The static operator bearer is unchanged, as documented. |
+| Low | Issuing an agent token was a privileged change with no audit event. | `POST /v1/tokens` emits `agent.token_issued` with the agent, scopes, and TTL. The token is never in the payload. |
+
+Confirmed-safe behaviour (checked, no change needed): the API rate limiter keys on the TCP peer address and
+runs before authentication; agent config and diagnostics expose secrets as presence flags only; node
+tokens are stored as SHA-256 hashes and compared in constant time; approval decisions are atomic
+compare-and-set; tool execution is in-process and gated by `check_tool_permission`.
+
+Not a sandbox: tool execution runs in-process. Nothing in `agent_core` isolates a tool at the OS level
+(no seccomp, namespace, or container). Do not describe tool execution as sandboxed.
+
+Known gap (not fixed in this change): token revocation is in-memory only (`TokenAuthority._revoked_jtis`).
+It has no HTTP route and is lost on restart, so a revoked token becomes valid again after a restart until
+it expires. Mitigation: keep token TTLs short and suspend the agent, which the new status check enforces.

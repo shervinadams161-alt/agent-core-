@@ -10,7 +10,7 @@ served at `GET /v1/docs`.
 |---|---|
 | `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
-| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
 If no token is configured the server refuses to bind any non-loopback address
 (`ConfigError`). Tokens are compared in constant time and never logged or
@@ -825,6 +825,42 @@ event log — the same events the runtime emits, not a second store.
   `aggregate_type=task&aggregate_id=tsk_…`).
 * Event payloads can contain tool arguments, approval arguments and memory
   content, which is why the endpoint requires the operator key.
+### `PUT /v1/budget/scopes/{scope_key}` — operator only
+
+Header `X-Operator-Key` required. `scope_key` is `kind:identifier`, for example
+`agent:research-1` or `task:t42`. Body:
+
+- `reason` (string, required): why the limit changed. Stored in the audit trail.
+- `max_total_tokens`, `max_input_tokens`, `max_output_tokens` (integer or `null`):
+  hard caps. `null` means unlimited for that dimension.
+- `max_cost_usd` (decimal string or `null`): hard cap, stored exactly.
+- `warn_fraction` (number, 0 < x ≤ 1, default 0.8): warnings start at this fraction.
+
+At least one dimension must be bounded. Invalid values return `400`. The limit is
+enforced atomically on the next reservation. A call that would exceed it is refused
+before any provider call, with `details` naming `scope_key`, `dimension`, `limit`,
+`used`, `requested` and `remaining`.
+
+→ `200 {"limit": {…}}`.
+
+### `GET /v1/budget/report` — operator only
+
+Header `X-Operator-Key` required. Read-only. Returns:
+
+- `global`: configured limit and the full ledger snapshot (decimal strings for money).
+- `scopes`: one entry per scope with a limit or recorded usage (`agent`, `task`,
+  `role`, `supervisor`, `coordination`, `mission`, `provider`), with used, reserved,
+  remaining, `exhausted`, and any `warning`.
+- `by_provider_model`: settled usage grouped by provider, model and pricing version.
+  Estimated and provider-reported costs are kept in separate fields.
+- `usage_sources`: counts of `provider`, `estimated` and `unknown` usage. Estimates
+  are never presented as provider-confirmed.
+- `warnings`: limits at or above their warning fraction, before any refusal.
+- `failed_or_cancelled`: released and uncertain reservations.
+
+Unknown pricing shows as `unknown_cost_requests`; it is never converted to a zero
+cost.
+
 ### `POST /v1/budget/reset` — operator only
 
 Header `X-Operator-Key` required. Body `{"confirm": true}` (missing or false → `400`,
@@ -913,13 +949,19 @@ indistinguishable from a missing one (`404`).
  "rationale": "optional rationale for explicit steps",
  "agent_id": "agt_…", "session_id": "ses_…",
  "provider": "optional model provider hint", "model": "optional model hint",
- "execution_mode": "sequential | dag", "max_concurrent": 4,
+ "execution_mode": "sequential | dag | mission", "max_concurrent": 4,
  "auto_replan": false,
  "max_plan_tokens": 0, "max_plan_cost_usd": null, "max_plan_seconds": null,
  "goal_spec": {"constraints": ["…"], "success_criteria": ["…"]},
  "success_criteria": [{"type": "all_steps"}],
  "require_clarification": false}
 ```
+
+`execution_mode = "mission"` runs every step as one durable mission. Each step
+must name a `capability`; a plan with an undelegated step is refused with
+`validation_error`. Execution returns `200` with the plan's mirrored status, and
+the scheduler advances the mission. See [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md) (section "Mission-backed execution")
+for the lifecycle and limits. Status: implemented and HTTP-integrated; process-tested.
 
 `execution_mode = "dag"` enables dependency scheduling.  Steps may also carry
 `capability` (a worker capability) or `agent_id` (a specific worker) for
@@ -1045,7 +1087,9 @@ current revision when omitted): `200 {"plan_id", "revision", "steps": [...],
 "count"}`.  Each row includes `status` (`pending`, `running`, `succeeded`,
 `failed`, `blocked`, `skipped`, `cancelled`, `waiting_approval`,
 `retry_scheduled`), task/agent/approval linkage, checkpointed `output`,
-structured `error`, `attempts`, timestamps and `preserved`.
+structured `error`, `attempts`, timestamps and `preserved`.  The response also
+carries `mission_id`: the durable mission that executes this revision for a
+`mission` plan, or `null` for `sequential` and `dag` plans.
 
 ### `POST /v1/plans/{plan_id}/replan`
 
@@ -1072,6 +1116,116 @@ still non-terminal, cancels the task first (its pending approvals, proposals
 and not-started steps are cancelled by the canonical task service).  A
 terminal plan → `409`.  → `200 {"plan": {...}}`.
 
+## Multi-agent coordination
+
+### `POST /v1/supervisor/coordinate` — operator only
+
+Body:
+
+```json
+{
+  "steps": [
+    {
+      "step_id": "research",
+      "required_capability": "echo",
+      "payload": {"tool": "echo", "arguments": {"message": "hi"}},
+      "depends_on": [],
+      "idempotent": false,
+      "required_tool": null,
+      "required_role": null,
+      "deadline_seconds": 60,
+      "output_contract": {"json_object_keys": []}
+    }
+  ],
+  "deadline_seconds": 300
+}
+```
+
+* `steps` — 1..`max_steps` (default 16) objects. `step_id` defaults to `step_<n>`
+  and must be unique. `required_capability` is mandatory. `payload` must be an
+  object; it is scanned recursively for credential-like keys and values and must
+  fit in 64 KiB. `depends_on` may reference only other steps in the same request.
+  Cycles and unknown dependencies are rejected with `400` before any worker runs.
+* `deadline_seconds` — run-level limit (0 < x ≤ 3600; default 300). Steps still
+  pending when it expires are reported as `expired`/`cancelled`.
+* Unknown fields (for example `requires_approval`, which is only available to library
+  callers) and wrongly-typed fields fail with `400 validation_error`. Unknown fields are
+  rejected, never ignored, so a flag cannot look enforced when it is not.
+* Each coordination is a durable mission. Its id is the `coordination_id` in the
+  response. Missions are kept until an operator-side prune runs (library call; no HTTP endpoint).
+
+Response: `200` when every step succeeded, `409` otherwise. Both carry:
+
+```json
+{
+  "coordination_id": "coord_…",
+  "supervisor_id": "supervisor",
+  "succeeded": false,
+  "failed_steps": ["leak"],
+  "cancelled_steps": [],
+  "expired_steps": [],
+  "side_effect_steps": [],
+  "waiting_steps": [],
+  "duration_seconds": 0.01,
+  "results": {
+    "leak": {
+      "agent_id": "none",
+      "state": "failed",
+      "succeeded": false,
+      "verified": false,
+      "attempts": 0,
+      "error_code": "invalid_payload",
+      "error": "…",
+      "side_effects_possible": false
+    }
+  }
+}
+```
+
+`results` never includes worker output or prompts. `side_effects_possible: true`
+means a worker may have acted and the outcome is not confirmed; such steps are
+never re-run automatically.
+
+
+* `decision_policy` (optional) — an evidence and consensus policy: `min_specialists`,
+  `min_voters`, `threshold`, `min_sources_per_key`, `min_quality`, `require_all_specialists`,
+  `required_keys`, `research_capability`, `research_tool`, `max_research_rounds`,
+  `research_requires_approval`. Unknown keys and invalid values return `400 validation_error`
+  before any worker runs. Without it, `AGENT_CORE_DECISION_ENABLED` supplies defaults. When neither
+  applies, the response reports `decision_status: not_evaluated` and `consensus_validated: false`.
+* Response, when a policy applies: `decision_status: evaluated`, `consensus_validated: true`,
+  `decision_policy_source` (`request` or `configured`), and `decision`, which includes `verdict`,
+  `accepted`, `conclusion`, `conflicts`, `unsupported`, `abstentions`, `missing_specialists`,
+  `voter_clusters`, `policy`, `decision_id`, `coordination_id`, and `trace_id`. A decision that is not
+  accepted returns `409` with `succeeded: false`. The decision is never reported as accepted unless
+  the policy was met.
+* `review_policy` (optional) — an independent review gate on the decision. It needs a
+  `decision_policy` (request or configured) and a `review_tool`, otherwise `400 validation_error`
+  before any worker runs. Fields: `kinds` (`code`, `research`, `reasoning`, `security`, `factual`,
+  `output_quality`; at most 6), `reviewers_per_kind` (1–5), `quorum` (≤ `reviewers_per_kind`),
+  `approval_threshold` (in (0.5, 1.0]), `max_source_overlap` (in (0, 1]), `reviewer_capability`,
+  `review_tool` (a registered tool the reviewers are granted), `max_resolution_rounds` (0–3), and
+  `reviewer_weights` (agent id → positive weight). Unknown or invalid fields are refused.
+* Reviewers are chosen from agents with `reviewer_capability`. A subject's own agents are never
+  reviewers, and each review slot gets a different reviewer where one exists. A reviewer whose
+  report copies the subject's sources, duplicates another reviewer, or is about another conclusion is
+  excluded with a recorded reason. Correlated reviewers count as one vote.
+* Response additions: `review_status` (`approved`, `rejected`, `disputed`, `no_quorum`, or
+  `not_reviewed`), `consensus_accepted` (the consensus verdict before review), and
+  `decision.review`, which holds the review verdict, excluded reports with reasons, clusters,
+  dissent, and `resolution_rounds`. A decision is accepted only when consensus and review both
+  accept it. A review that is disputed, rejected, or without quorum returns `409`, and the trace
+  shows the unresolved claim keys.
+
+### `GET /v1/supervisor/roster` — operator only
+
+Returns `{"agents": [...]}`: `agent_id`, `role`, `health`, `capabilities`,
+`max_concurrent`, `in_flight`, `successes`, `failures`, `mean_latency_seconds`.
+Prompts, memory, and credentials are not included.
+
+Both routes use the `supervisor:coordinate` scope for scoped tokens and the
+operator key for operator access.
+
 ## Deep Integration Endpoints
 
 | Method | Path | Auth | Description |
@@ -1093,11 +1247,249 @@ terminal plan → `409`.  → `200 {"plan": {...}}`.
 | `POST` | `/v1/workflows` | Bearer | Execute a tool-step workflow via `TaskService` |
 | `GET` | `/v1/workflows` | Bearer | List persisted workflows (paginated) |
 | `POST` | `/v1/workflows/{workflow_id}/cancel` | Bearer | Request cancellation of an active workflow |
-| `POST` | `/v1/supervisor/coordinate` | Operator | Delegate steps via `SupervisorAgent` |
+| `POST` | `/v1/supervisor/coordinate` | Operator | Delegate a dependency graph of steps via `SupervisorAgent` (see [Multi-agent coordination](#multi-agent-coordination)) |
+| `GET` | `/v1/supervisor/roster` | Operator | Non-sensitive worker roster: health, capabilities, capacity, success/failure counts |
 | `GET` | `/v1/evaluation/report` | Bearer | Run behavioral `SystemEvaluator` report |
+| `PUT` | `/v1/budget/scopes/{scope_key}` | Operator | Create or replace a hard budget limit for one scope (`agent:`, `task:`, `role:`, `supervisor:`, `coordination:`, `mission:`, `provider:`); requires `reason`; audited |
+| `GET` | `/v1/budget/report` | Operator | Scoped budget and cost report: exact decimal cost, per scope and per provider/model, provider-reported vs estimated vs unknown usage, warnings and exhaustion |
 | `POST` | `/v1/budget/reset` | Operator | Clear the provider budget ledger (`{"confirm": true}`) |
 
 Token-authenticated requests: `POST /v1/tokens` is the only way to obtain a
 scoped agent token. `POST /v1/tasks/{task_id}/execute` and
 `POST /v1/tasks/{task_id}/resume` require the `agent:run` scope; operator
 routes reject a scoped token even when it carries `operator:admin`.
+
+## Missions and worker reports (Mission 5)
+
+Full lifecycle, failure semantics, and limitations are in
+[`MISSION_WORKERS.md`](MISSION_WORKERS.md). Operator endpoints need `X-Operator-Key`.
+Worker endpoints need an agent token from `POST /v1/tokens` with `scopes: ["mission:work"]`.
+
+### `POST /v1/missions` — operator only
+
+Create a mission. Steps are stored durably, and nothing runs yet. `requires_approval` and
+`allowed_handoffs` are accepted only here (the coordinate route refuses them).
+
+```json
+{"steps": [
+  {"step_id": "a", "required_capability": "deploy", "idempotent": true,
+   "allowed_handoffs": ["review"]},
+  {"step_id": "b", "required_capability": "deploy", "depends_on": ["a"],
+   "requires_approval": true}
+]}
+```
+
+Returns `201` with `mission_id`, `status`, and per-step `assignment_state`.
+
+### `GET /v1/missions/{mission_id}` — operator only
+
+Mission status, version, and each step's latest assignment state and agent.
+
+### `POST /v1/missions/{mission_id}/run` — operator only
+
+Advance the mission once. Dispatches ready steps, applies worker results, delivers answered
+clarifications, applies approved handoffs, and pauses on approval or worker wait. Body:
+optional `{"deadline_seconds": n}`. Returns `200` with `mission`, `succeeded`,
+`waiting_steps`, `failed_steps` (includes waiting steps, as `coordinate` does), and
+`results` (`state`, `error_code`, `error`, `output` for succeeded steps). A `409` means the mission
+has already finished.
+
+### `POST /v1/missions/{mission_id}/cancel` — operator only
+
+Cancel the mission and every open, answered, or accepted request in it.
+
+### `GET /v1/missions/{mission_id}/requests?kind=assignment|clarification|handoff` — operator only
+
+Requests of the mission, in creation order. Payloads are included for the operator;
+worker `output` is not.
+
+### `GET /v1/missions/{mission_id}/requests/{request_id}/history` — operator only
+
+Append-only state history: `seq`, `from_state`, `to_state`, `actor`, `detail`, `created_at`.
+
+### `POST /v1/missions/{mission_id}/requests/{request_id}/answer` — operator only
+
+Answer an open clarification: `{"answer": "text"}`. The answer is applied on the next `run`.
+`409` if the clarification is not open (for example, expired or cancelled).
+
+### `POST /v1/missions/{mission_id}/requests/{request_id}/cancel` — operator only
+
+Cancel an open or answered clarification, or an accepted handoff. Body: optional `{"reason"}`.
+
+### `GET /v1/missions/{mission_id}/steps/{step_id}/assignment` — worker
+
+Returns the caller's own open or latest assignment for this step and its clarification (if
+any). `403` if the step is not assigned to the calling agent.
+
+### `POST /v1/missions/{mission_id}/steps/{step_id}/result` — worker
+
+```json
+{"correlation_id": "r-1", "outcome": "succeeded", "output": "deployed"}
+```
+
+`outcome` is `succeeded` (requires non-empty `output`) or `failed` (optional `error`). Returns
+`201`, or `200` with `replayed: true` for a repeated `correlation_id` and identical body.
+`409` if a clarification or handoff is open for the step.
+
+### `POST /v1/missions/{mission_id}/steps/{step_id}/clarifications` — worker
+
+```json
+{"correlation_id": "q-1", "question": "which region?"}
+```
+
+Pauses the step. Returns `201` (or `200` with `replayed`). `409` if one is already open.
+
+### `POST /v1/missions/{mission_id}/steps/{step_id}/handoffs` — worker
+
+```json
+{"correlation_id": "h-1", "capability": "review", "reason": "needs a second look"}
+```
+
+`capability` must be listed in the step's `allowed_handoffs` (`403` otherwise) and must be
+registered (`400`). The worker never names an agent. A loop returns `409` with
+`details.reason: "loop"`. The Supervisor picks the recipient on the next `run`.
+
+### `POST /v1/missions/{mission_id}/steps/{step_id}/heartbeat` — worker
+
+Renews the lease on the step's open assignment and returns the new `lease_expires_at`. Only the
+assigned worker may renew (`403` otherwise). A lease that has already lapsed is refused
+(`409`): the worker has lost the step and must not keep acting on it. The lease length is
+`AGENT_CORE_MISSION_WORKER_LEASE_SECONDS`.
+
+### `GET /v1/mission-scheduler` — operator only
+
+Scheduler state for one process: whether it is running, its queue depth, counters (advanced,
+failed, quarantined, leases expired, takeovers, reservations quarantined, pruned missions),
+the last prune, and worker health per agent. Read-only.
+
+### `GET /v1/missions/report` — operator only
+
+Read-only operational report. Query: optional `window_seconds` (60 to 31536000, default
+86400), which bounds the outcome and request counts by `updated_at`.
+
+Returns `missions` (total, `by_status` for `active`, `completed`, `failed`, `cancelled`,
+`needs_reconciliation`, `success_ratio` and `failure_ratio` over terminal missions only, and
+`needs_reconciliation`), `requests` (counts by `kind.state`), `workers` (tracked workers,
+lease expiries, heartbeats), `queue` and `counters` (the live scheduler view, the same data as
+`GET /v1/mission-scheduler`), and `spend`.
+
+`spend` is the budget ledger's own report, taken unchanged, with `available: true`. When no
+budget ledger is configured it is `{"available": false, "reason": ...}` and the operational
+counts are still returned. Counts describe state only; the report returns no identifiers or
+payloads.
+
+### `GET /v1/approvals/{approval_id}/history`
+
+Every state change of one approval, from the persisted event log.
+
+### `POST /v1/approvals/{approval_id}/cancel` — operator only
+
+Cancel one pending approval. Body: optional `{"reason"}`. A decided, consumed, or expired
+approval is never rewritten; the call returns `409`.
+
+### `POST /v1/approvals/expire` — operator only
+
+Expire every pending approval past its deadline. Returns `{"expired": n}`.
+
+
+## Peer collaboration (Mission 4)
+
+Agents collaborate only inside a persisted **conversation**. The Supervisor opens it with named
+participants, a turn budget, and an optional deadline. Participants exchange peer messages in
+it. Every route below is bounded by the participant rule: a non-participant gets `403` whether or
+not the conversation exists, so the response cannot be used to probe for ids. The bus
+(`AgentMessageBus`, backed by `ConversationStore`) enforces participation, open state, deadline,
+turn budget, per-sender rate limit, payload size, and idempotency. The routes add authentication,
+scope, and the artifact lifecycle.
+
+Scopes: `conversation:read`, `conversation:write`, `artifact:read`, `artifact:share`, and
+`supervisor:coordinate` (open and close conversations). Agent tokens need the scope; the operator
+bearer has all of them.
+
+Message statuses on the conversation path: `stored` (accepted; the recipient reads it from the
+transcript), `denied` (refused; visible only to its sender), `expired` (past its deadline; visible
+only to its sender), `duplicate` on the bus only (the HTTP `replayed` flag reports a repeated
+`message_id`).
+
+### `POST /v1/conversations` — supervisor
+
+```json
+{"participants": ["agent-a", "agent-b"], "max_turns": 12, "deadline_at": "2027-01-01T00:00:00Z"}
+```
+
+Returns `201` with `conversation`. At least two participants. Only the supervisor may open one
+(the bus checks the caller id, not the route).
+
+### `GET /v1/conversations/{conversation_id}`
+
+Participant or supervisor. Returns the metadata and turn counts. Non-participant: `403`.
+
+### `POST /v1/conversations/{conversation_id}/close` — supervisor
+
+Body: optional `{"reason"}`. Closed conversations refuse further messages. Closing also revokes
+every artifact grant made for the conversation's handoffs. Returns `closed` and
+`artifact_grants_revoked`.
+
+### `POST /v1/conversations/{conversation_id}/messages` — participant agent (`conversation:write`)
+
+```json
+{"recipient_id": "agent-b", "message_type": "request", "correlation_id": "c-1",
+ "message_id": "m-1", "payload": {"text": "check X"}}
+```
+
+`message_type` is one of `request`, `reply`, `proposal`, `review`, `disagreement`,
+`collaboration`. A handoff uses its own route. `correlation_id` is required (1–128 characters of
+`A-Z a-z 0-9 . _ : -`). `message_id` is an idempotency key unique per sender. Repeating it returns
+the stored outcome with `replayed: true`. Payloads are JSON objects, up to 64 KiB. The bus rate
+limit is 120 messages per sender per minute by default; a refusal is `403` with code
+`delegation_error`. Returns `201` with `message`, `status`, `replayed`, and `reply` when the
+recipient answers in-process.
+
+### `GET /v1/conversations/{conversation_id}/messages`
+
+Participant or supervisor. The delivered transcript, oldest first. Refused and expired attempts
+are excluded.
+
+### `POST /v1/conversations/{conversation_id}/handoffs` — participant agent (`conversation:write`)
+
+```json
+{"recipient_id": "agent-b", "summary": "write the report", "correlation_id": "h-1",
+ "artifact_ids": ["art_..."], "memory_refs": []}
+```
+
+Transfers the conversation to `recipient_id`, who must be a participant. The sender must be able
+to read every artifact it names; the recipient then gets a read grant that ends at the earlier of
+one hour or the conversation deadline, and ends when the conversation closes. Shared-memory
+references are checked against the sender's namespace membership and carried in the payload; they
+grant nothing. If the handoff message is refused, the grants made for it are revoked. Returns
+`201` with the `HANDOFF` message and `artifact_grants`.
+
+### `POST /v1/artifacts/{artifact_id}/grants` — producer agent or operator (`artifact:share`)
+
+```json
+{"agent_id": "agent-b", "expires_at": "2027-01-01T00:00:00Z", "scope_id": "optional"}
+```
+
+Only the producer or the operator may grant. `expires_at` must be in the future. Returns `201`.
+
+### `DELETE /v1/artifacts/{artifact_id}/grants/{agent_id}` — producer agent or operator (`artifact:share`)
+
+Revokes one grant. Returns `{"revoked": true|false}`.
+
+### `GET /v1/artifacts/{artifact_id}` — producer, unexpired grantee, or operator (`artifact:read`)
+
+Returns the artifact reference (id, digest, size, media type, producer, mission).
+
+### `GET /v1/artifacts/{artifact_id}/content` — producer, unexpired grantee, or operator (`artifact:read`)
+
+Returns the reference and `content_base64`. The digest is verified before anything is returned.
+
+### Agent token restrictions (Mission 5)
+
+- `POST /v1/agents` and `POST /v1/agents/{id}/status` refuse scoped agent tokens with 403
+  `permission_denied` (`details.reason = agent_token_not_allowed`). The static operator bearer is still accepted.
+- Any scoped agent token whose agent is `suspended` or `archived` is refused with 403
+  `permission_denied` (`details.reason = agent_inactive`), whatever scopes the token carries.
+- `POST /v1/tokens` records an `agent.token_issued` audit event (agent, scopes, TTL). The token is never recorded.
+- `POST /v1/missions/{id}/steps/{step}/result`: a worker that did not take the assignment is refused with 403
+  `not_assigned_agent`, even when it presents a known `correlation_id`. Replays are served only to the owner.

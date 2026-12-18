@@ -5,6 +5,13 @@ contracts. Strategies are provider-independent; execution is adapted to the
 existing Orchestrator and optional Agent lifecycle.
 """
 
+from agent_core.reasoning.advanced import (
+    ConfidenceAssessment,
+    ConfidenceTracker,
+    HierarchicalGoalPlanner,
+    ModelBackedPlanningStrategy,
+    ResourceBudget,
+)
 from agent_core.reasoning.config import ReasoningConfig
 from agent_core.reasoning.decisions import DecisionEngine
 from agent_core.reasoning.evaluation import Evaluator, SelfEvaluator
@@ -36,6 +43,8 @@ from agent_core.reasoning.runner import GoalRunner, GoalRunResult
 from agent_core.reasoning.strategies import DeterministicPlanningStrategy, ScriptedPlanningStrategy
 
 __all__ = [
+    "ConfidenceAssessment",
+    "ConfidenceTracker",
     "DecisionEngine",
     "DecisionRecord",
     "DependencyGraph",
@@ -49,6 +58,8 @@ __all__ = [
     "GoalRunResult",
     "GoalRunner",
     "GoalStatus",
+    "HierarchicalGoalPlanner",
+    "ModelBackedPlanningStrategy",
     "Plan",
     "PlanExecutionResult",
     "PlanExecutor",
@@ -59,6 +70,7 @@ __all__ = [
     "PlanningRequest",
     "PlanningStrategy",
     "ReasoningConfig",
+    "ResourceBudget",
     "ScriptedPlanningStrategy",
     "SelfEvaluator",
     "TaskContext",

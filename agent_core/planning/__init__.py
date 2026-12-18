@@ -34,9 +34,14 @@ from agent_core.planning.budget import (
     usage_from_model_usage,
 )
 from agent_core.planning.dag_executor import DagPlanExecutor, step_task_id
-from agent_core.planning.evaluation import EvaluationCheck, PlanEvaluation, evaluate_plan
+from agent_core.planning.evaluation import (
+    EvaluationCheck,
+    PlanEvaluation,
+    evaluate_plan,
+    evaluate_task_steps,
+)
 from agent_core.planning.execution import PlanExecutor, plan_task_id
-from agent_core.planning.goal import GoalSpec, understand_goal
+from agent_core.planning.goal import GoalAssessment, GoalSpec, assess_goal, understand_goal
 from agent_core.planning.graph import CriticalPath, PlanGraph, analyze_steps
 from agent_core.planning.limits import PlanningLimits
 from agent_core.planning.planner import (
@@ -85,6 +90,7 @@ __all__ = [
     "DagPlanExecutor",
     "DeterministicPlanner",
     "EvaluationCheck",
+    "GoalAssessment",
     "GoalSpec",
     "ModelPlanner",
     "PlanBudget",
@@ -105,8 +111,10 @@ __all__ = [
     "VerificationIssue",
     "VerificationReport",
     "analyze_steps",
+    "assess_goal",
     "budget_from_record",
     "evaluate_plan",
+    "evaluate_task_steps",
     "parse_plan_steps",
     "plan_task_id",
     "plan_with_repair",

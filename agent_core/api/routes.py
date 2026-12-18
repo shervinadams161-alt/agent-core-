@@ -18,16 +18,21 @@ Auth model
 
 from __future__ import annotations
 
+import base64
 import hmac
 import math
+import uuid
+from dataclasses import replace
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .. import __version__
-from ..clock import parse_iso
+from ..clock import format_iso, parse_iso
 from ..errors import (
     AuthenticationError,
     ConfigurationError,
     ConflictError,
+    DelegationError,
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
@@ -35,6 +40,13 @@ from ..errors import (
 from ..events.contracts import AUDIT_CATEGORIES, Event, EventType
 from ..memory.permissions import MemoryActor
 from ..models import Agent, AgentStatus, Approval, ApprovalStatus, Session, Task, TaskStatus
+from ..multi_agent.artifacts import artifact_reference
+from ..multi_agent.bus import plain_payload
+from ..multi_agent.contracts import AgentMessage, MessageType
+from ..multi_agent.conversations import DEFAULT_MAX_TURNS
+from ..multi_agent.decision import DecisionPolicy, DecisionRecord
+from ..multi_agent.model_routing import StepModelPolicy
+from ..multi_agent.review import ReviewPolicy
 from ..observability.context import (
     TRACE_ID_HEADER,
     current_request_id,
@@ -103,6 +115,8 @@ _PLAN_CREATE_KEYS = frozenset(
         "goal_spec",
         "success_criteria",
         "require_clarification",
+        "decision_policy",
+        "review_policy",
     }
 )
 _PLAN_REVISE_KEYS = frozenset({"feedback", "steps", "strategy", "rationale", "provider", "model"})
@@ -174,6 +188,125 @@ def _page(
     return parse_page(request, default=default, maximum=maximum)
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+_DELEGATED_STEP_KEYS = frozenset(
+    {
+        "step_id",
+        "required_capability",
+        "payload",
+        "required_tool",
+        "depends_on",
+        "idempotent",
+        "output_contract",
+        "deadline_seconds",
+        "required_role",
+        "model_policy",
+    }
+)
+
+
+#: Keys only the external-worker mission route accepts (it enforces approval and handoffs).
+_MISSION_ONLY_STEP_KEYS = frozenset({"requires_approval", "allowed_handoffs"})
+
+
+def _parse_delegated_step(raw: Any, index: int, *, mission: bool = False) -> Any:
+    """Strictly validate one API step; the supervisor re-validates the graph."""
+    from ..multi_agent import AgentRole, DelegatedStep, OutputContract
+
+    if not isinstance(raw, dict):
+        raise ValidationError(f"steps[{index}] must be an object")
+    # Unknown keys are rejected, never ignored: a silently dropped flag such as
+    # requires_approval would otherwise look enforced when it is not.
+    allowed_keys = _DELEGATED_STEP_KEYS | (_MISSION_ONLY_STEP_KEYS if mission else frozenset())
+    unknown = sorted(set(raw) - allowed_keys)
+    if unknown:
+        raise ValidationError(
+            f"steps[{index}] has unsupported fields: {unknown}",
+            details={"fields": unknown},
+        )
+    step_id = raw.get("step_id", f"step_{index}")
+    if not isinstance(step_id, str) or not step_id.strip():
+        raise ValidationError(f"steps[{index}].step_id must be a non-empty string")
+    capability = raw.get("required_capability")
+    if not isinstance(capability, str) or not capability.strip():
+        raise ValidationError(f"steps[{index}].required_capability must be a non-empty string")
+    payload = raw.get("payload", {})
+    if not isinstance(payload, dict):
+        raise ValidationError(f"steps[{index}].payload must be an object")
+    depends_on = raw.get("depends_on", [])
+    if not isinstance(depends_on, list) or not all(isinstance(d, str) for d in depends_on):
+        raise ValidationError(f"steps[{index}].depends_on must be a list of step ids")
+    tool = raw.get("required_tool")
+    if tool is not None and not isinstance(tool, str):
+        raise ValidationError(f"steps[{index}].required_tool must be a string")
+    idempotent = raw.get("idempotent", False)
+    if not isinstance(idempotent, bool):
+        raise ValidationError(f"steps[{index}].idempotent must be a boolean")
+    requires_approval = raw.get("requires_approval", False)
+    if not isinstance(requires_approval, bool):
+        raise ValidationError(f"steps[{index}].requires_approval must be a boolean")
+    handoffs_raw = raw.get("allowed_handoffs", [])
+    if not isinstance(handoffs_raw, list) or not all(
+        isinstance(c, str) and c.strip() for c in handoffs_raw
+    ):
+        raise ValidationError(f"steps[{index}].allowed_handoffs must be a list of capabilities")
+    allowed_handoffs = tuple(dict.fromkeys(c.strip() for c in handoffs_raw))
+    step_deadline = raw.get("deadline_seconds")
+    if step_deadline is not None and not _is_number(step_deadline):
+        raise ValidationError(f"steps[{index}].deadline_seconds must be a number")
+    role_raw = raw.get("required_role")
+    try:
+        role = AgentRole(role_raw) if role_raw is not None else None
+    except ValueError as exc:
+        raise ValidationError(f"steps[{index}].required_role is not a known role") from exc
+    contract_raw = raw.get("output_contract")
+    contract = None
+    if contract_raw is not None:
+        if not isinstance(contract_raw, dict):
+            raise ValidationError(f"steps[{index}].output_contract must be an object")
+        keys = contract_raw.get("json_object_keys", [])
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            raise ValidationError(f"steps[{index}].output_contract.json_object_keys is invalid")
+        contract = OutputContract(json_object_keys=tuple(keys))
+    model_policy_raw = raw.get("model_policy")
+    model_policy: dict[str, Any] | None = None
+    if model_policy_raw is not None:
+        if not isinstance(model_policy_raw, dict):
+            raise ValidationError(f"steps[{index}].model_policy must be an object")
+        try:
+            StepModelPolicy.from_dict(model_policy_raw)
+        except ValidationError as exc:
+            raise ValidationError(f"steps[{index}].model_policy: {exc}") from exc
+        model_policy = dict(model_policy_raw)
+    return DelegatedStep(
+        step_id=step_id,
+        required_capability=capability,
+        model_policy=model_policy,
+        payload=payload,
+        required_tool=tool,
+        depends_on=tuple(depends_on),
+        idempotent=idempotent,
+        output_contract=contract,
+        deadline_seconds=float(step_deadline) if step_deadline is not None else None,
+        required_role=role,
+        requires_approval=requires_approval,
+        allowed_handoffs=allowed_handoffs,
+    )
+
+
+_PEER_MESSAGE_TYPES = frozenset(
+    {"request", "reply", "proposal", "review", "disagreement", "collaboration"}
+)
+HANDOFF_GRANT_TTL_SECONDS = 3600
+
+
+def _new_message_id() -> str:
+    return f"m_{uuid.uuid4().hex}"
+
+
 def json_response(body: Any, *, status: int = 200) -> Response:
     return Response(status=status, body=body)
 
@@ -242,6 +375,37 @@ def _query_int(request: Request, name: str) -> int | None:
         return int(raw)
     except ValueError as exc:
         raise ValidationError(f"{name} must be an integer", details={"field": name}) from exc
+
+
+def _correlation(body: dict[str, Any]) -> str:
+    value = body.get("correlation_id")
+    from ..multi_agent.requests import correlation_id_valid
+
+    if not correlation_id_valid(value):
+        raise ValidationError(
+            "a valid correlation_id (1-128 chars of A-Z a-z 0-9 . _ : -) is required",
+            details={"field": "correlation_id"},
+        )
+    return str(value)
+
+
+def _request_view(item: dict[str, Any]) -> dict[str, Any]:
+    """Public view of a mission request. Other agents' payloads are never returned."""
+    return {
+        "request_id": item["request_id"],
+        "mission_id": item["mission_id"],
+        "step_id": item["step_id"],
+        "kind": item["kind"],
+        "state": item["state"],
+        "agent_id": item["agent_id"],
+        "to_agent_id": item["to_agent_id"],
+        "correlation_id": item["correlation_id"],
+        "expires_at": item["expires_at"],
+        "version": item["version"],
+        "created_at": item["created_at"],
+        "updated_at": item["updated_at"],
+        "payload": {k: v for k, v in item["payload"].items() if k != "output"},
+    }
 
 
 def build_router(container: Container) -> Router:
@@ -422,6 +586,10 @@ def build_router(container: Container) -> Router:
     def register_agent(request: Request) -> Response:
         from ..agents.service import RegisterAgentRequest
 
+        # Creating an agent grants it tools and capabilities: an operator decision. A scoped
+        # agent token must not mint agents, even with agents:write. The static operator
+        # bearer keeps this route, as documented in docs/API.md.
+        _refuse_agent_token(request)
         body = request.json()
         name = _body_str(body, "name")
         if not name:
@@ -467,8 +635,10 @@ def build_router(container: Container) -> Router:
         return Response(status=200, body=ctx.agents.configuration(agent_id))
 
     def transition_agent(request: Request) -> Response:
+        # Lifecycle status is operator-controlled. An agent token must not reactivate itself
+        # after an operator suspended it, nor change its own or a peer's status.
+        _refuse_agent_token(request)
         agent_id = request.params["agent_id"]
-        _owned_agent(request, agent_id)
         body = request.json()
         target_raw = _body_str(body, "status")
         if target_raw is None:
@@ -1390,6 +1560,17 @@ def build_router(container: Container) -> Router:
         if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
             raise ValidationError("ttl_seconds must be a positive integer")
         tok = container.token_authority.issue(agent_id, scopes=tuple(scopes), ttl_seconds=ttl)
+        # Issuing a credential is a privileged change. The audit payload carries the agent,
+        # the scopes, and the TTL, never the token itself.
+        container.events.emit(
+            Event(
+                event_type=EventType.AGENT_TOKEN_ISSUED,
+                aggregate_type="agent",
+                aggregate_id=agent_id,
+                payload={"scopes": list(scopes), "ttl_seconds": ttl},
+                trace_id=_trace_id(request),
+            )
+        )
         return json_response(
             {"agent_id": agent_id, "token": tok, "scopes": list(scopes), "ttl_seconds": ttl},
             status=201,
@@ -1721,10 +1902,10 @@ def build_router(container: Container) -> Router:
                 details={"fields": ["agent_id", "session_id"]},
             )
         execution_mode = _body_str(body, "execution_mode", default="sequential") or "sequential"
-        if execution_mode not in {"sequential", "dag"}:
+        if execution_mode not in {"sequential", "dag", "mission"}:
             raise ValidationError(
                 f"unknown execution_mode: {execution_mode}",
-                details={"field": "execution_mode", "allowed": ["dag", "sequential"]},
+                details={"field": "execution_mode", "allowed": ["dag", "mission", "sequential"]},
             )
         auto_replan = body.get("auto_replan", False)
         if not isinstance(auto_replan, bool):
@@ -1740,6 +1921,18 @@ def build_router(container: Container) -> Router:
             raise ValidationError(
                 "success_criteria must be an array", details={"field": "success_criteria"}
             )
+        policy: DecisionPolicy | None = None
+        review_policy: ReviewPolicy | None = None
+        research_enabled = body.get("review_policy") is not None
+        if body.get("decision_policy") is not None:
+            policy, _ = _request_decision_policy(container, body, research=research_enabled)
+        elif container.settings.decision_enabled and any(
+            isinstance(s, dict) and s.get("capability") for s in (steps or [])
+        ):
+            # Configured defaults apply to plans that declare delegated steps up front.
+            policy, _ = _request_decision_policy(container, body, research=research_enabled)
+        if body.get("review_policy") is not None:
+            review_policy = _request_review_policy(container, body, policy, workers=True)
         plan = planning.create_plan(
             goal,
             steps=steps,
@@ -1761,6 +1954,8 @@ def build_router(container: Container) -> Router:
             success_criteria_checks=criteria,
             allow_delegation=request.agent_identity is None,
             require_clarification=require_clarification,
+            decision_policy=policy,
+            review_policy=review_policy,
         )
         return json_response({"plan": plan.to_dict()}, status=201)
 
@@ -1847,10 +2042,15 @@ def build_router(container: Container) -> Router:
         plan = _owned_plan(request, request.params["plan_id"])
         revision = _query_int(request, "revision")
         runs = planning.step_runs(plan.id, revision=revision)
+        selected = plan.revision if revision is None else revision
+        # The durable mission that executes this revision (null for sequential/dag plans).
+        bridge = container.mission_plan_bridge
+        mission_id = bridge.mission_id(plan.id, selected) if bridge is not None else None
         return json_response(
             {
                 "plan_id": plan.id,
-                "revision": plan.revision if revision is None else revision,
+                "revision": selected,
+                "mission_id": mission_id,
                 "steps": runs,
                 "count": len(runs),
             }
@@ -1927,45 +2127,342 @@ def build_router(container: Container) -> Router:
     def supervisor_coordinate(request: Request) -> Response:
         require_operator(container, request)
         supervisor = _require_service(container.supervisor, "supervisor")
-        from ..multi_agent import DelegatedStep
-
         body = request.json()
         raw_steps = body.get("steps")
         if not isinstance(raw_steps, list) or not raw_steps:
             raise ValidationError("steps must be a non-empty list")
-        dsteps = [
-            DelegatedStep(
-                step_id=str(s.get("step_id") or f"step_{i}"),
-                required_capability=str(s.get("required_capability") or ""),
-                payload=dict(s.get("payload") or {}),
+        if len(raw_steps) > supervisor.limits.max_steps:
+            raise ValidationError(
+                f"steps may contain at most {supervisor.limits.max_steps} entries",
+                details={"max_steps": supervisor.limits.max_steps},
             )
-            for i, s in enumerate(raw_steps, start=1)
-        ]
+        dsteps = [_parse_delegated_step(s, i) for i, s in enumerate(raw_steps, 1)]
+        deadline = body.get("deadline_seconds")
+        if deadline is not None and not _is_number(deadline):
+            raise ValidationError("deadline_seconds must be a number")
+        # Build the graph once so a malformed request fails before any worker runs.
+        supervisor.plan_team(dsteps)
+        policy, policy_source = _request_decision_policy(container, body, research=True)
+        review_policy = _request_review_policy(container, body, policy, workers=False)
         rep = supervisor.coordinate_runtime(
             dsteps,
             agent_service=container.agents,
             session_service=container.sessions,
             task_service=container.tasks,
             runtime=container.runtime,
+            deadline_seconds=float(deadline) if deadline is not None else None,
+            trace_id=request.header("x-trace-id"),
+            budget_ledger=container.budget_ledger,
+            decision_policy=policy,
+            review_policy=review_policy,
         )
+        decision = rep.decision
+        if decision is not None:
+            decision_status = "evaluated"
+        elif rep.waiting_steps:
+            decision_status = "waiting"
+        else:
+            decision_status = "not_evaluated"
         return json_response(
             {
+                "coordination_id": rep.coordination_id,
+                "mission_id": rep.coordination_id,
+                "trace_id": request.header("x-trace-id"),
                 "supervisor_id": rep.supervisor_id,
                 "succeeded": rep.succeeded,
+                # Explicit: a decision is reported only when evidence and consensus ran.
+                "decision_status": decision_status,
+                "consensus_validated": decision is not None,
+                "decision_policy_source": policy_source,
+                "decision": decision.to_dict() if decision is not None else None,
+                # Final gate and the independent review that fed it. ``not_reviewed`` means no
+                # review policy was requested, or there was no conclusion to review.
+                "review_status": _review_status(decision, review_policy),
+                "consensus_accepted": decision.consensus_accepted if decision is not None else None,
+                "research_steps": [r.step_id for r in rep.research_results],
                 "failed_steps": list(rep.failed_steps),
+                "cancelled_steps": list(rep.cancelled_steps),
+                "expired_steps": list(rep.expired_steps),
+                "side_effect_steps": list(rep.side_effect_steps),
+                "waiting_steps": list(rep.waiting_steps),
+                "duration_seconds": rep.duration_seconds,
                 "results": {
                     k: {
                         "agent_id": v.agent_id,
+                        "state": v.state.value if v.state is not None else None,
                         "succeeded": v.succeeded,
                         "verified": v.verified,
                         "attempts": v.attempts,
+                        "error_code": v.error_code,
                         "error": v.error,
+                        "side_effects_possible": v.side_effects_possible,
                     }
                     for k, v in rep.results.items()
                 },
             },
             status=200 if rep.succeeded else 409,
         )
+
+    # -- Mission 5: external-worker missions, worker reports, approval lifecycle --
+    def _mission_service() -> Any:
+        return _require_service(container.missions, "missions")
+
+    def _worker_agent(request: Request) -> str:
+        identity = request.agent_identity
+        if identity is None:
+            raise PermissionDeniedError(
+                "a worker agent token is required for this endpoint",
+                details={"reason": "agent_token_required"},
+            )
+        return identity.agent_id
+
+    def _mission_request(mission_id: str, request_id: str) -> dict[str, Any]:
+        service = _mission_service()
+        service.get(mission_id)  # the mission must exist
+        item = service.requests.get(request_id)
+        if item["mission_id"] != mission_id:
+            raise _resource_not_found()
+        return item
+
+    def _mission_response(service: Any, mission_id: str) -> dict[str, Any]:
+        return service.get(mission_id)
+
+    def create_mission(request: Request) -> Response:
+        require_operator(container, request)
+        service = _mission_service()
+        body = request.json()
+        raw_steps = body.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise ValidationError("steps must be a non-empty list", details={"field": "steps"})
+        if len(raw_steps) > 50:
+            raise ValidationError("steps may contain at most 50 entries", details={"max_steps": 50})
+        dsteps = [_parse_delegated_step(s, i, mission=True) for i, s in enumerate(raw_steps, 1)]
+        policy, _ = _request_decision_policy(container, body, research=False)
+        review_policy = _request_review_policy(container, body, policy, workers=True)
+        deadline = body.get("deadline_seconds")
+        if deadline is not None and not _is_number(deadline):
+            raise ValidationError("deadline_seconds must be a number")
+        mission_id = service.create(
+            dsteps,
+            trace_id=request.header("x-trace-id") or "api",
+            decision_policy=policy,
+            review_policy=review_policy,
+            priority=body.get("priority", 0),
+            deadline_seconds=float(deadline) if deadline is not None else None,
+        )
+        return json_response(_mission_response(service, mission_id), status=201)
+
+    def get_mission(request: Request) -> Response:
+        require_operator(container, request)
+        return json_response(_mission_response(_mission_service(), request.params["mission_id"]))
+
+    def run_mission(request: Request) -> Response:
+        require_operator(container, request)
+        service = _mission_service()
+        mission_id = request.params["mission_id"]
+        body = request.json() if request.body else {}
+        deadline = body.get("deadline_seconds")
+        if deadline is not None and not _is_number(deadline):
+            raise ValidationError("deadline_seconds must be a number")
+        report = service.run(
+            mission_id, deadline_seconds=float(deadline) if deadline is not None else None
+        )
+        decision = report.decision
+        decision_status = (
+            "evaluated"
+            if decision is not None
+            else ("waiting" if report.waiting_steps else "not_evaluated")
+        )
+        return json_response(
+            {
+                "mission": _mission_response(service, mission_id),
+                "succeeded": report.succeeded,
+                "decision_status": decision_status,
+                "consensus_validated": decision is not None,
+                "decision": decision.to_dict() if decision is not None else None,
+                "waiting_steps": list(report.waiting_steps),
+                "failed_steps": list(report.failed_steps),
+                "results": {
+                    k: {
+                        "state": v.state.value if v.state is not None else None,
+                        "error_code": v.error_code,
+                        "error": v.error,
+                        "output": v.output if v.succeeded else None,
+                    }
+                    for k, v in report.results.items()
+                },
+            }
+        )
+
+    def cancel_mission(request: Request) -> Response:
+        require_operator(container, request)
+        service = _mission_service()
+        return json_response(
+            service.cancel(request.params["mission_id"], actor=_request_actor(request))
+        )
+
+    def list_mission_requests(request: Request) -> Response:
+        require_operator(container, request)
+        service = _mission_service()
+        mission_id = request.params["mission_id"]
+        service.get(mission_id)
+        kind = request.query_one("kind")
+        items = service.requests.list_for_mission(mission_id, kind=kind)
+        return json_response({"requests": [_request_view(i) for i in items]})
+
+    def request_history(request: Request) -> Response:
+        require_operator(container, request)
+        service = _mission_service()
+        item = _mission_request(request.params["mission_id"], request.params["request_id"])
+        return json_response(
+            {
+                "request_id": item["request_id"],
+                "history": service.requests.history(item["request_id"]),
+            }
+        )
+
+    def answer_request(request: Request) -> Response:
+        require_operator(container, request)
+        service = _mission_service()
+        item = _mission_request(request.params["mission_id"], request.params["request_id"])
+        body = request.json()
+        answer = body.get("answer")
+        if not isinstance(answer, str):
+            raise ValidationError("answer must be a string", details={"field": "answer"})
+        done, replayed = service.requests.answer_clarification(
+            item["request_id"], answer=answer, actor=_request_actor(request)
+        )
+        return json_response({"request": _request_view(done), "replayed": replayed})
+
+    def cancel_req(request: Request) -> Response:
+        require_operator(container, request)
+        service = _mission_service()
+        item = _mission_request(request.params["mission_id"], request.params["request_id"])
+        body = request.json() if request.body else {}
+        reason = _body_str(body, "reason", default="") or ""
+        done = service.requests.cancel_request(
+            item["request_id"], actor=_request_actor(request), reason=reason
+        )
+        return json_response({"request": _request_view(done)})
+
+    def _step_definition_view(definition: Any) -> dict[str, Any]:
+        # Local import keeps the HTTP module independent of mission construction cycles.
+        from ..multi_agent.missions import serialize_step
+
+        return serialize_step(definition)
+
+    def worker_assignment(request: Request) -> Response:
+        agent_id = _worker_agent(request)
+        service = _mission_service()
+        mission_id, step_id = request.params["mission_id"], request.params["step_id"]
+        assignment = service.requests.latest_assignment(mission_id, step_id)
+        if assignment is None or assignment["agent_id"] != agent_id:
+            raise PermissionDeniedError(
+                "this step is not assigned to the calling agent",
+                details={"reason": "not_assigned_agent", "step_id": step_id},
+            )
+        # Authorize the assignment before reading or returning its definition. A worker can
+        # never use this route as an oracle for another agent's review/revision payload.
+        definition = service.step_definition(mission_id, step_id)
+        clarification = service.requests.latest(mission_id, step_id, "clarification")
+        return json_response(
+            {
+                "assignment": _request_view(assignment),
+                # The assigned worker needs the exact input, including a review subject or
+                # revision request.  This is its own step definition, never another agent's
+                # assignment or result payload.
+                "step": _step_definition_view(definition),
+                "clarification": _request_view(clarification) if clarification else None,
+            }
+        )
+
+    def worker_result(request: Request) -> Response:
+        agent_id = _worker_agent(request)
+        service = _mission_service()
+        mission_id, step_id = request.params["mission_id"], request.params["step_id"]
+        service.step_definition(mission_id, step_id)
+        body = request.json()
+        outcome = _body_str(body, "outcome")
+        if outcome is None:
+            raise ValidationError("outcome is required", details={"field": "outcome"})
+        done, replayed = service.requests.record_worker_result(
+            mission_id,
+            step_id,
+            agent_id,
+            correlation_id=_correlation(body),
+            outcome=outcome,
+            output=_body_str(body, "output", default="") or "",
+            error=_body_str(body, "error", default="") or "",
+        )
+        return json_response(
+            {"request": _request_view(done), "replayed": replayed}, status=200 if replayed else 201
+        )
+
+    def worker_clarify(request: Request) -> Response:
+        agent_id = _worker_agent(request)
+        service = _mission_service()
+        mission_id, step_id = request.params["mission_id"], request.params["step_id"]
+        service.step_definition(mission_id, step_id)
+        body = request.json()
+        question = _body_str(body, "question")
+        if question is None:
+            raise ValidationError("question is required", details={"field": "question"})
+        row, replayed = service.requests.create_clarification(
+            mission_id, step_id, agent_id, correlation_id=_correlation(body), question=question
+        )
+        return json_response(
+            {"request": _request_view(row), "replayed": replayed}, status=200 if replayed else 201
+        )
+
+    def worker_handoff(request: Request) -> Response:
+        agent_id = _worker_agent(request)
+        service = _mission_service()
+        mission_id, step_id = request.params["mission_id"], request.params["step_id"]
+        step = service.step_definition(mission_id, step_id)
+        body = request.json()
+        capability = _body_str(body, "capability")
+        if capability is None:
+            raise ValidationError("capability is required", details={"field": "capability"})
+        known = service.known_capabilities()
+        row, replayed = service.requests.create_handoff(
+            mission_id,
+            step_id,
+            agent_id,
+            correlation_id=_correlation(body),
+            capability=capability,
+            reason=_body_str(body, "reason", default="") or "",
+            allowed_handoffs=step.allowed_handoffs,
+            base_capability=step.required_capability,
+            known_capabilities=known,
+        )
+        return json_response(
+            {"request": _request_view(row), "replayed": replayed}, status=200 if replayed else 201
+        )
+
+    def approval_history(request: Request) -> Response:
+        approval = _owned_approval(request, request.params["approval_id"])
+        return json_response(
+            {"approval_id": approval.id, "history": ctx.approvals.history(approval.id)}
+        )
+
+    def cancel_approval(request: Request) -> Response:
+        require_operator(container, request)
+        _owned_approval(request, request.params["approval_id"])
+        body = request.json() if request.body else {}
+        reason = _body_str(body, "reason", default="") or ""
+        approval = ctx.approvals.cancel(
+            request.params["approval_id"], actor=_request_actor(request), reason=reason
+        )
+        return json_response({"approval": approval.to_dict()})
+
+    def expire_approvals(request: Request) -> Response:
+        require_operator(container, request)
+        return json_response({"expired": ctx.approvals.expire_due()})
+
+    def supervisor_roster(request: Request) -> Response:
+        require_operator(container, request)
+        supervisor = _require_service(container.supervisor, "supervisor")
+        return json_response({"agents": supervisor.registry.snapshot()})
 
     def evaluation_report(request: Request) -> Response:
         system_evaluator = _require_service(container.system_evaluator, "system_evaluator")
@@ -2034,6 +2531,50 @@ def build_router(container: Container) -> Router:
             }
         )
 
+    def put_budget_scope(request: Request) -> Response:
+        """Create or replace the hard limit for one budget scope (operator only).
+
+        The change is audited with the operator's reason.  Limits are enforced
+        atomically by the ledger at every reservation.
+        """
+        require_operator(container, request)
+        if container.budget_ledger is None:
+            raise NotFoundError("budget ledger is not configured")
+        from ..providers.intelligence import ScopeLimit
+
+        body = request.json()
+        reason = _body_str(body, "reason", default="") or ""
+        if not reason.strip():
+            raise ValidationError(
+                "reason is required to change a budget limit", details={"field": "reason"}
+            )
+        try:
+            limit = ScopeLimit(
+                scope_key=request.params["scope_key"],
+                max_total_tokens=body.get("max_total_tokens"),
+                max_input_tokens=body.get("max_input_tokens"),
+                max_output_tokens=body.get("max_output_tokens"),
+                max_cost_usd=body.get("max_cost_usd"),
+                warn_fraction=body.get("warn_fraction", 0.8),
+            )
+        except (ValueError, TypeError) as exc:
+            raise ValidationError(str(exc), details={"field": "scope_limit"}) from exc
+        saved = container.budget_ledger.set_scope_limit(
+            limit, actor=_request_actor(request), reason=reason.strip()
+        )
+        return json_response({"limit": saved.to_dict()})
+
+    def budget_report(request: Request) -> Response:
+        """Operator-only usage report: exact decimal cost, scopes, and usage sources.
+
+        Provider-reported usage and locally estimated usage are counted separately
+        (``usage_sources``), and unknown pricing is never converted into a cost.
+        """
+        require_operator(container, request)
+        if container.budget_ledger is None:
+            raise NotFoundError("budget ledger is not configured")
+        return json_response(container.budget_ledger.report())
+
     def reset_budget(request: Request) -> Response:
         require_operator(container, request)
         if container.budget_ledger is None:
@@ -2088,9 +2629,438 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/workflows", list_workflows)
     router.add("POST", "/v1/workflows/{workflow_id}/cancel", cancel_workflow)
     router.add("POST", "/v1/supervisor/coordinate", supervisor_coordinate)
+    router.add("GET", "/v1/supervisor/roster", supervisor_roster)
+
+    def worker_heartbeat(request: Request) -> Response:
+        agent_id = _worker_agent(request)
+        lease = _mission_service().heartbeat(
+            request.params["mission_id"], request.params["step_id"], agent_id=agent_id
+        )
+        return json_response(lease)
+
+    def scheduler_status(request: Request) -> Response:
+        require_operator(container, request)
+        scheduler = _require_service(container.mission_scheduler, "mission_scheduler")
+        return json_response(scheduler.status())
+
+    def mission_report(request: Request) -> Response:
+        require_operator(container, request)
+        scheduler = _require_service(container.mission_scheduler, "mission_scheduler")
+        window = request.query_one("window_seconds") or "86400"
+        try:
+            seconds = float(window)
+        except ValueError as exc:
+            raise ValidationError("window_seconds must be a number") from exc
+        if not 60.0 <= seconds <= 31_536_000.0:
+            raise ValidationError("window_seconds must be between 60 and 31536000")
+        report = scheduler.report(window_seconds=seconds)
+        # The budget ledger is the source of truth for token and cost attribution.
+        # Spend is optional: without a ledger the operational counts remain valid, and the
+        # spend section says so explicitly instead of failing the whole report.
+        if container.budget_ledger is None:
+            report["spend"] = {"available": False, "reason": "budget ledger is not configured"}
+        else:
+            report["spend"] = {"available": True, **container.budget_ledger.report()}
+        return json_response(report)
+
+    # -- Peer collaboration: conversations, handoffs, artifact grants ----------
+    # Agents collaborate only inside a persisted conversation. Participation, the open state,
+    # deadlines, turn budgets, rate limits, and size limits are enforced by AgentMessageBus.
+    # These handlers add authentication, scope, and the artifact lifecycle around it.
+    def _bus() -> Any:
+        return _require_service(container.agent_bus, "agent_bus")
+
+    def _artifact_store() -> Any:
+        return _require_service(container.artifacts, "artifacts")
+
+    def _reader_id(request: Request) -> str:
+        identity = request.agent_identity
+        return identity.agent_id if identity is not None else _bus().supervisor_id
+
+    def _caller_actor(request: Request) -> MemoryActor:
+        identity = request.agent_identity
+        if identity is None:
+            return MemoryActor.operator()
+        return MemoryActor.agent(identity.agent_id)
+
+    def _conversation_view(conv: Any) -> dict[str, Any]:
+        return {
+            "conversation_id": conv.conversation_id,
+            "created_by": conv.created_by,
+            "participants": list(conv.participants),
+            "status": conv.status,
+            "max_turns": conv.max_turns,
+            "turns_used": conv.turns_used,
+            "turns_left": conv.turns_left,
+            "deadline_at": conv.deadline_at,
+            "close_reason": conv.close_reason,
+            "mission_id": conv.mission_id,
+            "created_at": conv.created_at,
+        }
+
+    def _message_view(msg: Any) -> dict[str, Any]:
+        return {
+            "message_id": msg.message_id,
+            "conversation_id": msg.conversation_id,
+            "sender_id": msg.sender_id,
+            "recipient_id": msg.recipient_id,
+            "message_type": msg.message_type.value,
+            "correlation_id": msg.correlation_id,
+            "payload": plain_payload(msg.payload),
+            "deadline_at": msg.deadline_at,
+            "created_at": msg.created_at,
+        }
+
+    def create_conversation_route(request: Request) -> Response:
+        body = request.json()
+        participants = _body_str_list(body, "participants")
+        if len(participants) < 2:
+            raise ValidationError(
+                "participants must name at least two agents",
+                details={"field": "participants"},
+            )
+        max_turns = body.get("max_turns")
+        if max_turns is not None and (
+            isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1
+        ):
+            raise ValidationError("max_turns must be a positive integer")
+        deadline = _body_str(body, "deadline_at")
+        conv = _bus().create_conversation(
+            created_by=_reader_id(request),
+            participants=participants,
+            max_turns=max_turns if max_turns is not None else DEFAULT_MAX_TURNS,
+            deadline_at=deadline,
+            mission_id=_body_str(body, "mission_id"),
+            trace_id=_trace_id(request),
+        )
+        return json_response({"conversation": _conversation_view(conv)}, status=201)
+
+    def get_conversation_route(request: Request) -> Response:
+        conv = _bus().conversation_for(_reader_id(request), request.params["conversation_id"])
+        return json_response({"conversation": _conversation_view(conv)})
+
+    def close_conversation_route(request: Request) -> Response:
+        conversation_id = request.params["conversation_id"]
+        body = request.json()
+        reason = _body_str(body, "reason", default="closed_by_supervisor") or "closed_by_supervisor"
+        bus = _bus()
+        closed = bus.close_conversation(conversation_id, actor=_reader_id(request), reason=reason)
+        # Artifacts shared for this conversation's handoffs end with it.
+        revoked = _artifact_store().revoke_scope(
+            f"conversation:{conversation_id}",
+            actor=MemoryActor.operator(),
+            trace_id=_trace_id(request),
+        )
+        conv = bus.conversation_for(bus.supervisor_id, conversation_id)
+        return json_response(
+            {
+                "conversation": _conversation_view(conv),
+                "closed": closed,
+                "artifact_grants_revoked": revoked,
+            }
+        )
+
+    def send_message_route(request: Request) -> Response:
+        sender = _worker_agent(request)
+        conversation_id = request.params["conversation_id"]
+        body = request.json()
+        recipient = _body_str(body, "recipient_id")
+        if not recipient:
+            raise ValidationError("recipient_id is required", details={"field": "recipient_id"})
+        raw_type = _body_str(body, "message_type")
+        if raw_type not in _PEER_MESSAGE_TYPES:
+            raise ValidationError(
+                "message_type must be one of " + ", ".join(sorted(_PEER_MESSAGE_TYPES)),
+                details={"field": "message_type"},
+            )
+        payload = body.get("payload", {})
+        if not isinstance(payload, dict):
+            raise ValidationError("payload must be a JSON object", details={"field": "payload"})
+        message = AgentMessage(
+            sender_id=sender,
+            recipient_id=recipient,
+            message_type=MessageType(raw_type),
+            payload=payload,
+            correlation_id=_correlation(body),
+            message_id=_body_str(body, "message_id") or _new_message_id(),
+            trace_id=_trace_id(request),
+            conversation_id=conversation_id,
+            deadline_at=_body_str(body, "deadline_at"),
+        )
+        bus = _bus()
+        replayed = bus.status(message.message_id) is not None
+        reply = bus.send(message)
+        status = bus.status(message.message_id)
+        return json_response(
+            {
+                "message": _message_view(message),
+                "status": status.value if status is not None else None,
+                "replayed": replayed,
+                "reply": _message_view(reply) if reply is not None else None,
+            },
+            status=201,
+        )
+
+    def conversation_messages_route(request: Request) -> Response:
+        rows = _bus().conversation_history(_reader_id(request), request.params["conversation_id"])
+        return json_response(
+            {
+                "conversation_id": request.params["conversation_id"],
+                "messages": [_message_view(m) for m in rows],
+            }
+        )
+
+    def handoff_route(request: Request) -> Response:
+        sender = _worker_agent(request)
+        conversation_id = request.params["conversation_id"]
+        body = request.json()
+        recipient = _body_str(body, "recipient_id")
+        if not recipient:
+            raise ValidationError("recipient_id is required", details={"field": "recipient_id"})
+        summary = _body_str(body, "summary")
+        if summary is None:
+            raise ValidationError("summary is required", details={"field": "summary"})
+        artifact_ids = _body_str_list(body, "artifact_ids")
+        memory_refs = body.get("memory_refs", [])
+        if not isinstance(memory_refs, list) or not all(
+            isinstance(ref, dict) for ref in memory_refs
+        ):
+            raise ValidationError("memory_refs must be a list of references")
+        bus = _bus()
+        conversation = bus.conversation_for(sender, conversation_id)
+        if not conversation.includes(recipient):
+            raise DelegationError("handoff recipient is not a participant of this conversation")
+        # Read access for the recipient is granted only for what the sender can already read.
+        store = _artifact_store()
+        shared = _require_service(container.shared_memory, "shared_memory")
+        now = container.clock.now()
+        expires = format_iso(now + timedelta(seconds=HANDOFF_GRANT_TTL_SECONDS))
+        if conversation.deadline_at is not None:
+            expires = min(expires, conversation.deadline_at)
+        scope = f"conversation:{conversation_id}"
+        references: list[dict[str, Any]] = []
+        granted: list[str] = []
+        try:
+            for artifact_id in artifact_ids:
+                record = store.metadata(artifact_id, actor=MemoryActor.agent(sender))
+                store.grant(
+                    artifact_id,
+                    agent_id=recipient,
+                    actor=MemoryActor.operator(),
+                    trace_id=_trace_id(request),
+                    expires_at=expires,
+                    scope_id=scope,
+                )
+                granted.append(artifact_id)
+                references.append(artifact_reference(record))
+            for ref in memory_refs:
+                shared.read_reference(ref, reader_agent_id=sender)
+            message = AgentMessage(
+                sender_id=sender,
+                recipient_id=recipient,
+                message_type=MessageType.HANDOFF,
+                payload={
+                    "summary": summary,
+                    "artifacts": references,
+                    "memory_refs": memory_refs,
+                },
+                correlation_id=_correlation(body),
+                message_id=_body_str(body, "message_id") or _new_message_id(),
+                trace_id=_trace_id(request),
+                conversation_id=conversation_id,
+                deadline_at=_body_str(body, "deadline_at"),
+            )
+            reply = bus.send(message)
+        except Exception:
+            # The handoff did not reach the recipient, so it must not keep read access.
+            for artifact_id in granted:
+                store.revoke(
+                    artifact_id,
+                    agent_id=recipient,
+                    actor=MemoryActor.operator(),
+                    trace_id=_trace_id(request),
+                )
+            raise
+        status = bus.status(message.message_id)
+        return json_response(
+            {
+                "message": _message_view(message),
+                "status": status.value if status is not None else None,
+                "reply": _message_view(reply) if reply is not None else None,
+                "artifact_grants": [
+                    {"artifact_id": a, "agent_id": recipient, "expires_at": expires}
+                    for a in granted
+                ],
+            },
+            status=201,
+        )
+
+    def grant_artifact_route(request: Request) -> Response:
+        actor = _caller_actor(request)
+        artifact_id = request.params["artifact_id"]
+        body = request.json()
+        agent_id = _body_str(body, "agent_id")
+        if not agent_id:
+            raise ValidationError("agent_id is required", details={"field": "agent_id"})
+        expires = _body_str(body, "expires_at")
+        scope_id = _body_str(body, "scope_id")
+        _artifact_store().grant(
+            artifact_id,
+            agent_id=agent_id,
+            actor=actor,
+            trace_id=_trace_id(request),
+            expires_at=expires,
+            scope_id=scope_id,
+        )
+        return json_response(
+            {"artifact_id": artifact_id, "agent_id": agent_id, "expires_at": expires},
+            status=201,
+        )
+
+    def revoke_artifact_route(request: Request) -> Response:
+        removed = _artifact_store().revoke(
+            request.params["artifact_id"],
+            agent_id=request.params["agent_id"],
+            actor=_caller_actor(request),
+            trace_id=_trace_id(request),
+        )
+        return json_response({"revoked": removed})
+
+    def artifact_metadata_route(request: Request) -> Response:
+        record = _artifact_store().metadata(
+            request.params["artifact_id"], actor=_caller_actor(request)
+        )
+        return json_response({"artifact": artifact_reference(record)})
+
+    def artifact_content_route(request: Request) -> Response:
+        artifact_id = request.params["artifact_id"]
+        actor = _caller_actor(request)
+        store = _artifact_store()
+        record = store.metadata(artifact_id, actor=actor)
+        data = store.read(artifact_id, actor=actor)
+        return json_response(
+            {
+                "artifact": artifact_reference(record),
+                "content_base64": base64.b64encode(data).decode("ascii"),
+            }
+        )
+
+    router.add("POST", "/v1/missions", create_mission)
+    # Literal before parameterised: the router is first-match in insertion order.
+    router.add("GET", "/v1/missions/report", mission_report)
+    router.add("GET", "/v1/missions/{mission_id}", get_mission)
+    router.add("POST", "/v1/missions/{mission_id}/run", run_mission)
+    router.add("POST", "/v1/missions/{mission_id}/cancel", cancel_mission)
+    router.add("GET", "/v1/missions/{mission_id}/requests", list_mission_requests)
+    router.add("GET", "/v1/missions/{mission_id}/requests/{request_id}/history", request_history)
+    router.add("POST", "/v1/missions/{mission_id}/requests/{request_id}/answer", answer_request)
+    router.add("POST", "/v1/missions/{mission_id}/requests/{request_id}/cancel", cancel_req)
+    router.add("GET", "/v1/missions/{mission_id}/steps/{step_id}/assignment", worker_assignment)
+    router.add("POST", "/v1/missions/{mission_id}/steps/{step_id}/result", worker_result)
+    router.add("POST", "/v1/missions/{mission_id}/steps/{step_id}/clarifications", worker_clarify)
+    router.add("POST", "/v1/missions/{mission_id}/steps/{step_id}/handoffs", worker_handoff)
+    router.add("POST", "/v1/missions/{mission_id}/steps/{step_id}/heartbeat", worker_heartbeat)
+    router.add("GET", "/v1/mission-scheduler", scheduler_status)
+    router.add("GET", "/v1/approvals/{approval_id}/history", approval_history)
+    router.add("POST", "/v1/approvals/{approval_id}/cancel", cancel_approval)
+    router.add("POST", "/v1/approvals/expire", expire_approvals)
+    router.add("POST", "/v1/conversations", create_conversation_route)
+    router.add("GET", "/v1/conversations/{conversation_id}", get_conversation_route)
+    router.add("POST", "/v1/conversations/{conversation_id}/close", close_conversation_route)
+    router.add("POST", "/v1/conversations/{conversation_id}/messages", send_message_route)
+    router.add("GET", "/v1/conversations/{conversation_id}/messages", conversation_messages_route)
+    router.add("POST", "/v1/conversations/{conversation_id}/handoffs", handoff_route)
+    router.add("POST", "/v1/artifacts/{artifact_id}/grants", grant_artifact_route)
+    router.add("DELETE", "/v1/artifacts/{artifact_id}/grants/{agent_id}", revoke_artifact_route)
+    router.add("GET", "/v1/artifacts/{artifact_id}", artifact_metadata_route)
+    router.add("GET", "/v1/artifacts/{artifact_id}/content", artifact_content_route)
     router.add("GET", "/v1/evaluation/report", evaluation_report)
+    router.add("GET", "/v1/budget/report", budget_report)
+    router.add("PUT", "/v1/budget/scopes/{scope_key}", put_budget_scope)
     router.add("POST", "/v1/budget/reset", reset_budget)
     return router
+
+
+def _request_review_policy(
+    container: Container,
+    body: dict[str, Any],
+    policy: DecisionPolicy | None,
+    *,
+    workers: bool,
+) -> ReviewPolicy | None:
+    """Validate an independent-review request for the selected execution path.
+
+    Review is a gate on a decision, so it needs a decision policy. Runtime coordination
+    executes reviewers as tools; external workers and mission-backed plans instead select
+    reviewers from registered worker capabilities. Both paths require their actual
+    reviewer capability to exist in the roster rather than accepting an unusable policy.
+    """
+    raw = body.get("review_policy")
+    if raw is None:
+        return None
+    review = ReviewPolicy.from_dict(raw)
+    if policy is None:
+        raise ValidationError(
+            "review_policy requires a decision policy (decision_policy or configured defaults)",
+            details={"field": "review_policy"},
+        )
+    if not workers and review.review_tool is None:
+        raise ValidationError(
+            "review_policy.review_tool is required on supervisor coordination",
+            details={"field": "review_policy.review_tool"},
+        )
+    if workers and review.reviewer_capability:
+        supervisor = _require_service(container.supervisor, "supervisor")
+        # Agent registration and registry synchronisation are separate operations in
+        # the container. Validate against the same live roster the mission will use.
+        supervisor.sync_workers(container.agents)
+        if not supervisor.registry.discover(required_capability=review.reviewer_capability):
+            raise ValidationError(
+                f"no registered worker provides review capability {review.reviewer_capability!r}",
+                details={"field": "review_policy.reviewer_capability"},
+            )
+    return review
+
+
+def _review_status(decision: DecisionRecord | None, review_policy: ReviewPolicy | None) -> str:
+    if review_policy is None or decision is None or decision.review is None:
+        return "not_reviewed"
+    return str(decision.review.get("status", "not_reviewed"))
+
+
+def _request_decision_policy(
+    container: Container, body: dict[str, Any], *, research: bool
+) -> tuple[DecisionPolicy | None, str]:
+    """Pick the decision policy for one request and say where it came from.
+
+    * ``decision_policy`` in the request: strictly validated, always evaluated.
+    * otherwise, if ``AGENT_CORE_DECISION_ENABLED`` is set: the configured defaults.
+    * otherwise: no policy, no decision, and the response says ``not_evaluated``.
+
+    Research rounds require ``research=True``.  Supervisor coordination and
+    review-enabled plans/missions may use them; decision-only plans refuse them.
+    Configured defaults drop research on paths that cannot run it.
+    """
+    raw = body.get("decision_policy")
+    if raw is not None:
+        policy = DecisionPolicy.from_dict(raw)
+        if policy.research_capability is not None and not research:
+            raise ValidationError(
+                "research rounds are supported on /v1/supervisor/coordinate only",
+                details={"field": "decision_policy.research_capability"},
+            )
+        if policy.research_capability is not None and policy.research_tool is None:
+            raise ValidationError(
+                "research_tool is required when research_capability is set",
+                details={"field": "decision_policy.research_tool"},
+            )
+        return policy, "request"
+    if container.settings.decision_enabled:
+        policy = container.settings.decision_policy_defaults()
+        if policy.research_capability is not None and not research:
+            policy = replace(policy, research_capability=None, research_tool=None)
+        return policy, "configured"
+    return None, "none"
 
 
 def _has_operator_key(container: Container, request: Request) -> bool:
@@ -2100,6 +3070,15 @@ def _has_operator_key(container: Container, request: Request) -> bool:
         return False
     supplied = request.header("x-operator-key") or ""
     return hmac.compare_digest(supplied.encode(), configured.encode())
+
+
+def _refuse_agent_token(request: Request) -> None:
+    """Refuse a scoped agent token. The static operator bearer is not affected."""
+    if request.agent_identity is not None:
+        raise PermissionDeniedError(
+            "this operation is for the operator, not for an agent token",
+            details={"reason": "agent_token_not_allowed"},
+        )
 
 
 def require_operator(container: Container, request: Request) -> None:

@@ -56,6 +56,8 @@ def test_end_to_end_unified_agent_lifecycle(container: Container) -> None:
             agent_id="worker-exec", role=AgentRole.EXECUTOR, capabilities=frozenset({"step_exec"})
         )
     )
+    # The bus is default-deny: delegation to a worker needs an explicit route grant.
+    container.agent_bus.allow_route(container.supervisor.supervisor_id, "worker-exec")
 
     def step_action_factory(task_id: str, desc: str):
         def _run(outputs):

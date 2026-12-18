@@ -71,6 +71,28 @@ an error and it stays queued for the next cycle. See [`TASKS.md`](TASKS.md).
 | Variable | Default | Bounds / notes |
 |---|---|---|
 | `AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT` | `500` | `1..100000`; cap on an agent's own (non-shared) active records; above it the lowest `importance × confidence × recency` records are evicted |
+| `AGENT_CORE_ARTIFACT_ROOT` | `var/artifacts` | Directory for the local artifact blob backend (content-addressed, sha256). Keep it outside version control (`var/` is git-ignored) |
+| `AGENT_CORE_MISSION_RESUME_MAX_AGE_SECONDS` | unset (no expiry) | Refuse to resume a mission whose newest checkpoint is older than this many seconds (`CheckpointExpiredError`). Range `(0, 31536000]`. Unset keeps resume unrestricted |
+| `AGENT_CORE_MISSION_REQUEST_TTL_SECONDS` | `3600` | Lifetime of an open mission request: a worker assignment (lease), clarification, or handoff. Expired requests fail or pause their step (see `MISSION_WORKERS.md`). Range `1..2592000` |
+| `AGENT_CORE_MISSION_SCHEDULER_ENABLED` | `true` | Start the background mission scheduler with `serve`. It advances missions after worker reports, answers, handoffs, lease expiries and approvals, without an operator calling `run` |
+| `AGENT_CORE_MISSION_SCHEDULER_CONCURRENCY` | `4` | Missions advanced in parallel by one scheduler. Range `1..64` |
+| `AGENT_CORE_MISSION_SCHEDULER_POLL_INTERVAL_SECONDS` | `1` | Idle interval between scheduler cycles. Range `0.01..60` |
+| `AGENT_CORE_MISSION_CLAIM_LEASE_SECONDS` | `30` | How long a scheduler holds a mission claim. A process that dies mid-advance leaves a claim that expires; another scheduler then takes the mission over. Range `1..3600` |
+| `AGENT_CORE_MISSION_MAX_ATTEMPTS` | `5` | Consecutive failed advances before a mission is quarantined. A new event re-arms it. Range `1..100` |
+| `AGENT_CORE_MISSION_BACKOFF_BASE_SECONDS` | `1` | Base of the exponential backoff between failed advances. Range `0..3600` |
+| `AGENT_CORE_MISSION_BACKOFF_MAX_SECONDS` | `300` | Cap of the failure backoff. Range `0..86400` |
+| `AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED` | `false` | Deliver mission assignments to bound worker nodes through the durable transport. Off keeps local execution. Nodes need migration 20 and an operator binding per agent |
+| `AGENT_CORE_DISTRIBUTED_LEASE_SECONDS` | `30` | Lease a node holds on a delivered step. Renew with heartbeats. Range `1..3600` |
+| `AGENT_CORE_DISTRIBUTED_MAX_ATTEMPTS` | `3` | Delivery attempts for an idempotent step before dead-letter. Non-idempotent steps always get one attempt. Range `1..100` |
+| `AGENT_CORE_DISTRIBUTED_NODE_TIMEOUT_SECONDS` | `30` | A node with no heartbeat for this long is unavailable, and its leases are reclaimed. Range `1..86400` |
+| `AGENT_CORE_MISSION_PARKED_POLL_MAX_SECONDS` | `30` | Longest gap between safety polls of a mission waiting on a worker or an approval. Range `1..86400` |
+| `AGENT_CORE_MISSION_WORKER_LEASE_SECONDS` | `60` | Worker lease: an assignment with no heartbeat for this long is expired. Workers renew with `POST .../heartbeat`. Range `1..86400` |
+| `AGENT_CORE_MISSION_MAX_REDISPATCH` | `2` | Extra dispatches of an idempotent step after its assignment expires, each to another worker when one exists. Range `0..10` |
+| `AGENT_CORE_MISSION_MAX_ACTIVE` | `1000` | Backpressure: creating a mission is refused (409) while this many are active. Range `1..1000000` |
+| `AGENT_CORE_MISSION_RETENTION_SECONDS` | `2592000` (30 days) | Finished missions last updated longer ago than this are pruned in bounded batches. Active missions are never pruned. Set empty to disable pruning. Range `60..3000000000` |
+| `AGENT_CORE_MISSION_PRUNE_BATCH` | `100` | Maximum missions pruned per prune pass. Range `1..10000` |
+| `AGENT_CORE_BUDGET_RESERVATION_STALE_SECONDS` | `3600` | A budget reservation still open after this long, left by a dead process, is quarantined as `uncertain` (it stays charged until reconciled). Range `1..2592000` |
+| `AGENT_CORE_ARTIFACT_MAX_BYTES` | `262144` | `1..67108864`; per-artifact size cap. Larger outputs stay inline in the step result and no artifact is created |
 | `AGENT_CORE_MEMORY_MAX_TOKENS` | `1024` | `0..32000`; budget of the `<stored_memory>` section in model tasks (also capped at a quarter of the prompt budget); `0` disables injection |
 | `AGENT_CORE_MEMORY_RETRIEVAL_LIMIT` | `8` | `1..50`; records retrieved per model task |
 | `AGENT_CORE_SESSION_TTL_SECONDS` | `0` | `0..31536000`; default lifetime of new sessions (`0` = no expiry); a session can override it with `ttl_seconds` / `expires_at` |
@@ -318,3 +340,37 @@ budget_exceeded` (the invocation is recorded with `request_status = not_sent`,
 cleared only by the operator (`POST /v1/budget/reset` with `{"confirm": true}`,
 body `{"removed": n, "budget": <snapshot>}`, `budget.reset` audit event); the
 reset is deliberately not automatic.
+
+## Evidence and consensus decisions (decision settings)
+
+Review (`review_policy`) has no environment variables. It is set per request, and the
+defaults are listed in `docs/MULTI_AGENT_DECISIONS.md`.
+
+These settings define the default `DecisionPolicy` applied when `AGENT_CORE_DECISION_ENABLED=true`
+and a coordination or plan request does not supply its own `decision_policy`. A request policy
+always overrides these defaults. Mission and plan policies are persisted with the record, so
+resume never depends on the caller re-sending them (see `docs/MULTI_AGENT_ARCHITECTURE.md`).
+
+When `AGENT_CORE_DECISION_ENABLED` is `false` (default) and a request sends no policy, no
+consensus is claimed: the response reports `decision_status: not_evaluated`,
+`consensus_validated: false`, `decision_policy_source: none`, and `decision: null`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGENT_CORE_DECISION_ENABLED` | `false` | Apply the configured policy when a request sends none. Boolean |
+| `AGENT_CORE_DECISION_MIN_SPECIALISTS` | `2` | Minimum specialist reports required before a decision is evaluated. Integer `>= 1` |
+| `AGENT_CORE_DECISION_MIN_VOTERS` | `2` | Minimum independent voter clusters required for consensus. Integer `>= 1` |
+| `AGENT_CORE_DECISION_THRESHOLD` | `0.6667` (2/3) | Share of support a conclusion needs to win. Float in `(0, 1]` |
+| `AGENT_CORE_DECISION_MIN_SOURCES_PER_KEY` | `2` | Distinct sources required per claim key. Integer `>= 1` |
+| `AGENT_CORE_DECISION_MIN_QUALITY` | `0.2` | Minimum evidence quality. Float in `[0, 1]` |
+| `AGENT_CORE_DECISION_REQUIRE_ALL_SPECIALISTS` | `false` | Boolean; when `true`, a single missing specialist blocks acceptance |
+| `AGENT_CORE_DECISION_REQUIRED_KEYS` | unset | Comma-separated claim keys that must have accepted evidence |
+| `AGENT_CORE_DECISION_RESEARCH_CAPABILITY` | unset | Capability used for bounded research rounds. Unset disables research |
+| `AGENT_CORE_DECISION_RESEARCH_TOOL` | unset | Tool a research worker runs. Required when a research capability is set |
+| `AGENT_CORE_DECISION_MAX_RESEARCH_ROUNDS` | `1` | Hard bound on research rounds per decision. Integer `0..10` (validated by `DecisionPolicy`) |
+| `AGENT_CORE_DECISION_RESEARCH_REQUIRES_APPROVAL` | `false` | Boolean; research steps go through the approval gate. Without a gate they fail closed (`approval_gate_missing`) |
+
+**Missing-policy contract.** Without a policy (request or configured), coordination runs and
+returns its worker results unchanged, but no decision is produced. Nothing is marked as
+validated or accepted. Invalid policy values are rejected with `validation_error` (HTTP 400) before any
+worker runs, and a configuration error fails at startup.

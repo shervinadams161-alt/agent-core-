@@ -252,8 +252,12 @@ class MockProvider:
             in_cost = caps.input_cost_per_1k_tokens or 0.0
             out_cost = caps.output_cost_per_1k_tokens or 0.0
             cost = round(input_tokens / 1000.0 * in_cost + output_tokens / 1000.0 * out_cost, 8)
+        # The mock counts tokens with a character heuristic, not a real tokenizer.
         return ModelUsage(
-            input_tokens=input_tokens, output_tokens=output_tokens, estimated_cost_usd=cost
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            estimated_cost_usd=cost,
+            usage_source="estimated",
         )
 
     def stream(self, request: ModelRequest) -> Iterator[StreamChunk]:

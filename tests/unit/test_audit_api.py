@@ -161,6 +161,8 @@ class TestAuditCategories:
             "tasks",
             "budget",
             "planning",
+            "artifacts",
+            "missions",  # Mission 6: mission lifecycle events
         }
         for category, event_types in AUDIT_CATEGORIES.items():
             assert event_types, category

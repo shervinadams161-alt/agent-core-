@@ -104,6 +104,58 @@ request id) or `rate_limited` (429). A request that matched a route but failed
 authentication or hit a domain error is still counted under its template with
 its real status.
 
+### Durable mission path (`observability/mission_metrics.py`)
+
+Recorded on the registry above, so they reach `GET /v1/metrics/prometheus`. Every label
+value comes from a fixed set; a value outside its set is recorded as `other`, so an
+identifier can never become a label.
+
+| Series | Type | Labels (bounded) |
+|---|---|---|
+| `agent_core_mission_transitions_total` | counter | `to` (mission status) |
+| `agent_core_mission_steps_total` | counter | `outcome` |
+| `agent_core_mission_requests_total` | counter | `kind` |
+| `agent_core_mission_request_transitions_total` | counter | `kind`, `to` |
+| `agent_core_mission_retries_total` | counter | `reason` (for example `lease_lapsed`, `worker_failed`) |
+| `agent_core_mission_conflicts_total` | counter | `reason` (for example `stale_version`, `correlation_reused`, `capacity`) |
+| `agent_core_mission_dispatch_total` | counter | `outcome` |
+| `agent_core_mission_events_total` | counter | `event` |
+| `agent_core_scheduler_events_total` | counter | `event` (the scheduler's own counters) |
+
+`agent_core_scheduler_events_total` is mirrored from the same counters that
+`GET /v1/mission-scheduler` reports, so the two surfaces cannot disagree.
+
+Mission, step, agent, request, correlation, token and trace identifiers are never
+label values. Transition series are recorded after the database commit, so a retried
+or refused write is not counted twice.
+
+**Naming exception.** Newer series use the `agent_core_` prefix. The legacy
+`multi_agent_*` series below keep their original names, because renaming them would
+break existing dashboards. They are not renamed in this release.
+
+### Legacy coordination series (`multi_agent/supervisor.py`)
+
+Recorded by the legacy `coordinate` path, not the durable mission path. Unprefixed.
+
+| Series | Type |
+|---|---|
+| `multi_agent_coordinations_total` | counter |
+| `multi_agent_coordination_seconds` | histogram |
+| `multi_agent_consensus_seconds` | histogram |
+| `multi_agent_delegations_total`, `multi_agent_decisions_total`, `multi_agent_review_total`, `multi_agent_clarifications_total`, `multi_agent_handoffs_total`, `multi_agent_resumes_total` | counter |
+| `multi_agent_approval_holds_total`, `multi_agent_budget_exhausted_total`, `multi_agent_evidence_conflicts_total`, `multi_agent_partial_decisions_total`, `multi_agent_unknown_outcomes_total` | counter |
+
+### Mission report (`GET /v1/missions/report`)
+
+Operator-only, read-only. It is built from existing tables (`coordination_missions`,
+`mission_requests`, `worker_health`), the live scheduler queue, and the budget ledger's
+own report for spend. It stores nothing new. See `docs/API.md`.
+
+Token and cost attribution uses the budget ledger, which is the source of truth. A
+model call is charged to the scopes named in its request metadata (`mission_id`,
+`supervisor_id`, `role`, `agent_id`, `task_id`). Selection-stage calls now carry these
+keys, so their spend is charged to the mission and supervisor that caused it.
+
 ### Persisted statistics (`observability/statistics.py`)
 
 Domain figures are aggregated from the database at scrape time, so they survive

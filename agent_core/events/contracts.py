@@ -16,6 +16,7 @@ class EventType:
     AGENT_STATUS_CHANGED = "agent.status_changed"
     AGENT_PERMISSIONS_CHANGED = "agent.permissions_changed"
     AGENT_MODEL_CONFIG_CHANGED = "agent.model_config_changed"
+    AGENT_TOKEN_ISSUED = "agent.token_issued"
     SESSION_CREATED = "session.created"
     SESSION_STATUS_CHANGED = "session.status_changed"
     TASK_CREATED = "task.created"
@@ -58,6 +59,21 @@ class EventType:
     MEMORY_EXPIRED = "memory.expired"
     MEMORY_EVICTED = "memory.evicted"
     MEMORY_ACCESS_DENIED = "memory.access_denied"
+    SHARED_MEMORY_NAMESPACE_CREATED = "shared_memory.namespace_created"
+    SHARED_MEMORY_PUBLISHED = "shared_memory.published"
+    SHARED_MEMORY_CONFLICT_RESOLVED = "shared_memory.conflict_resolved"
+    SHARED_MEMORY_DELETED = "shared_memory.deleted"
+    SHARED_MEMORY_EXPIRED = "shared_memory.expired"
+    SHARED_MEMORY_MEMBER_CHANGED = "shared_memory.member_changed"
+    SHARED_MEMORY_ACCESS_DENIED = "shared_memory.access_denied"
+    ARTIFACT_REGISTERED = "artifact.registered"
+    ARTIFACT_GRANTED = "artifact.granted"
+    ARTIFACT_REVOKED = "artifact.revoked"
+    ARTIFACT_PINNED = "artifact.pinned"
+    ARTIFACT_UNPINNED = "artifact.unpinned"
+    ARTIFACT_DELETED = "artifact.deleted"
+    ARTIFACT_PURGED = "artifact.purged"
+    ARTIFACT_ACCESS_DENIED = "artifact.access_denied"
     # ---- Phase 3: tool governance and extensions ----
     TOOL_ENABLED = "tool.enabled"
     TOOL_DISABLED = "tool.disabled"
@@ -89,6 +105,25 @@ class EventType:
     PLAN_STEP_BLOCKED = "plan.step_blocked"
     PLAN_EVALUATED = "plan.evaluated"
     PLAN_REPLANNED = "plan.replanned"
+    # ---- Multi-agent coordination (ids and states only; never payloads) ----
+    AGENT_MESSAGE_DELIVERED = "agent.message_delivered"
+    AGENT_CONVERSATION_OPENED = "agent.conversation_opened"
+    AGENT_CONVERSATION_CLOSED = "agent.conversation_closed"
+    AGENT_MESSAGE_ACCESS_DENIED = "agent.message_access_denied"
+    AGENT_MESSAGES_PRUNED = "agent.messages_pruned"
+    COORDINATION_STARTED = "coordination.started"
+    COORDINATION_COMPLETED = "coordination.completed"
+    MISSION_REQUEST_CHANGED = "mission.request_changed"
+    # Mission lifecycle (ids, statuses, and counts only; never step payloads or outputs).
+    MISSION_CREATED = "mission.created"
+    MISSION_COMPLETED = "mission.completed"
+    MISSION_FAILED = "mission.failed"
+    MISSION_CANCELLED = "mission.cancelled"
+    MISSION_RECONCILIATION_NEEDED = "mission.reconciliation_needed"
+    APPROVAL_STATE_CHANGED = "approval.state_changed"
+    DELEGATION_STATE_CHANGED = "delegation.state_changed"
+    DELEGATION_REASSIGNED = "delegation.reassigned"
+    DELEGATION_VERIFICATION_FAILED = "delegation.verification_failed"
 
 
 #: The agent lifecycle, as a stream of named phases.  ``created`` is the
@@ -136,14 +171,23 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.AGENT_REGISTERED,
         EventType.AGENT_PERMISSIONS_CHANGED,
         EventType.AGENT_MODEL_CONFIG_CHANGED,
+        EventType.AGENT_TOKEN_ISSUED,
         EventType.TOOL_ENABLED,
         EventType.TOOL_DISABLED,
         EventType.EXTENSION_ACTIVATED,
         EventType.EXTENSION_DEACTIVATED,
     ),
+    "missions": (
+        EventType.MISSION_CREATED,
+        EventType.MISSION_COMPLETED,
+        EventType.MISSION_FAILED,
+        EventType.MISSION_CANCELLED,
+        EventType.MISSION_RECONCILIATION_NEEDED,
+    ),
     "approvals": (
         EventType.APPROVAL_REQUESTED,
         EventType.APPROVAL_DECIDED,
+        EventType.APPROVAL_STATE_CHANGED,
         EventType.TASK_STEP_AWAITING_APPROVAL,
         EventType.PROPOSAL_AWAITING_APPROVAL,
         EventType.PROPOSAL_REJECTED,
@@ -160,6 +204,23 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
         EventType.MEMORY_EXPIRED,
         EventType.MEMORY_EVICTED,
         EventType.MEMORY_ACCESS_DENIED,
+        EventType.SHARED_MEMORY_NAMESPACE_CREATED,
+        EventType.SHARED_MEMORY_PUBLISHED,
+        EventType.SHARED_MEMORY_CONFLICT_RESOLVED,
+        EventType.SHARED_MEMORY_DELETED,
+        EventType.SHARED_MEMORY_EXPIRED,
+        EventType.SHARED_MEMORY_MEMBER_CHANGED,
+        EventType.SHARED_MEMORY_ACCESS_DENIED,
+    ),
+    "artifacts": (
+        EventType.ARTIFACT_REGISTERED,
+        EventType.ARTIFACT_GRANTED,
+        EventType.ARTIFACT_REVOKED,
+        EventType.ARTIFACT_PINNED,
+        EventType.ARTIFACT_UNPINNED,
+        EventType.ARTIFACT_DELETED,
+        EventType.ARTIFACT_PURGED,
+        EventType.ARTIFACT_ACCESS_DENIED,
     ),
     "sessions": (
         EventType.SESSION_CREATED,

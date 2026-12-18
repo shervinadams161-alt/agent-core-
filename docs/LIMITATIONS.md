@@ -1,11 +1,12 @@
 # Known limitations and missing functionality
 
-This is the honest list for the repository at **Phase 2 (model router & AI
-provider integration) plus Phase 3 Increments 1–5 and the deep-integration
-additions (reasoning/goals, workflow engine, multi-agent supervisor, scoped
-agent tokens, hybrid memory, persistent budget ledger)**. Nothing here is
-claimed to work; each item is either a deliberate scope boundary or a gap to
-close in a later phase.
+This is the honest list for the repository after **Phase 2 (model router & AI
+provider integration), Phase 3 Increments 1–5, and deep-integration additions
+(reasoning/goals, workflow engine, multi-agent supervisor, scoped agent
+tokens, hybrid memory, persistent budget ledger, and the reasoning-planner
+upgrade)**. The sections distinguish implemented behavior from deliberate
+scope boundaries and remaining gaps; a deterministic heuristic is not described
+as model intelligence or calibrated confidence.
 
 ## Implemented in Phase 2 (for contrast with the list below)
 
@@ -125,10 +126,23 @@ close in a later phase.
 
 - **Autonomous multi-agent orchestration** — delegation is explicit and
   bounded: `SupervisorAgent` (`POST /v1/supervisor/coordinate`, operator key)
-  delegates declared steps to healthy capable agents through their own session
-  and canonical task, with a depth limit, result verification and failover;
-  `AgentMessageBus` is route-authorized and audited. Agents do not share
-  private state or plan jointly.
+  runs a declared, dependency-ordered step graph on capacity-reserved healthy
+  capable agents through their own session and canonical task, with a depth
+  limit, deadlines, output contracts, and failover only where it cannot repeat
+  an external effect; `AgentMessageBus` is route-authorized, idempotent, and
+  audited. Missions are durable: each coordination is checkpointed and can be
+  resumed through the mission lifecycle. A non-idempotent step that was in flight
+  across a restart is recorded as `unknown_outcome` and is not re-run. Supervisor
+  budgets cap dispatches and attempts. Approval gates, clarification and handoff,
+  shared memory, artifacts, evidence, consensus, and independent review are
+  available on their respective library, HTTP, durable-mission, and DAG-review
+  paths. The legacy `/v1/supervisor/coordinate` route does not itself expose an
+  operator approval/resume gate; mission-step clarification and handoff use
+  `POST /v1/missions/{id}/steps/{step}/clarifications` and `.../handoffs`, while
+  canonical task approvals use `/v1/approvals*`. Review-enabled DAG plans resume
+  through `MissionService` and use those task approvals for generated work. See
+  [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md) for the path-specific
+  boundaries. Agents do not share private state or plan jointly.
 - **Autonomous planning loops** — a model task calls the model **once**. Tool
   results are recorded in the transcript for a *subsequent* task in the same
   session, but are **not** fed back to the model within the same task. The
@@ -136,6 +150,39 @@ close in a later phase.
   plan → execute → evaluate → replan loop (`max_plan_revisions`,
   `max_evaluation_rounds`) driven by explicit strategies; there is no
   self-directed multi-turn model tool loop.
+
+## Reasoning and planning limitations (PR #7)
+
+  delegates declared steps to healthy capable agents through their own session
+  and canonical task, with a depth limit, result verification and failover;
+  `AgentMessageBus` is route-authorized and audited. Agents do not share
+  private state or plan jointly.
+- **Autonomous tool-feedback loops** — a normal model task calls the model
+  **once**. Tool results are recorded in the transcript for a *subsequent*
+  task in the same session, but are **not** fed back to the model within the
+  same task. The reasoning `GoalRunner` provides a bounded plan → execute →
+  evaluate → revise cycle (`max_plan_revisions`, `max_evaluation_rounds`);
+  model-backed planning receives structured outcomes during revisions, but
+  there is no self-directed per-tool model/tool/model loop with durable turn
+  state and approval-resume semantics.
+- **Intent classification is a heuristic** — `GoalSpec.assessment` uses
+  deterministic lexical rules for coarse intent, complexity, tool, and
+  delegation signals. It does not infer semantic intent reliably, estimate
+  calibrated probabilities, identify every missing requirement, choose an
+  execution strategy, or authorize a tool. Simple requests are not
+  automatically routed differently based on this label.
+- **Model-backed reasoning is plan generation, not a general reasoning oracle**
+  — `ModelBackedPlanningStrategy` can propose up to three structured task-plan
+  alternatives and receives bounded evidence on revision. It does not generate
+  independent verified facts, compare specialist agents, or prove final
+  correctness. Candidate plans are checked by deterministic graph/resource/
+  prerequisite/deadline policies before selection and still require host-side
+  tool mapping and the canonical permission/approval gates.
+- **Confidence values are heuristic** — `ConfidenceTracker`, `DecisionEngine`
+  and `SelfEvaluator` emit completion ratios, ranking margins or criterion
+  coverage. They are not statistically calibrated and must not be treated as
+  correctness probabilities or authorization signals. No calibration dataset
+  or held-out calibration evaluation is included.
 - **Real side-effect tools / external integrations** — built-ins remain safe
   mock tools (`echo`, `time.now`, `math.evaluate`, `text.summarize`, plus the
   sensitive simulation `mock.publish_report`). No shell, browser, terminal,
@@ -156,8 +203,80 @@ close in a later phase.
 - **dev-environment integration** — the repository was audited read-only; no
   client or adapter is implemented and this repository makes no dev-environment
   calls.
-- **Production deployment automation / multi-process worker pools** — one
-  in-process worker; no leases, heartbeats or distributed queue.
+- **Production deployment automation / multi-host worker pools** — the in-process
+  worker is still the default. A local SQLite transport can deliver mission steps to worker
+  nodes on one host (`AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED`). There is no HTTP node surface,
+  no remote artifact store, and no production broker or shared database. See
+  [DISTRIBUTED_TRANSPORT.md](DISTRIBUTED_TRANSPORT.md).
+
+## Mission-backed plan limitations (Mission 1)
+
+Scope: the all-delegated `execution_mode = "mission"` bridge. Review-enabled DAG plans use
+the separate adapter described below; ordinary `sequential` and non-review `dag` plans remain
+outside this mission-mode section.
+
+1. **Opt-in and all-delegated only.** A mission plan must delegate every step. A mixed
+   plan (some steps delegated, some not) is refused, not split. Use `dag` for mixed
+   plans.
+2. **No mid-plan replan.** Dynamic replanning refuses mission plans. `revise` is refused
+   while a plan is `executing`, and a finished plan is terminal.
+3. **Token and cost budgets are not enforced on the mission path.** Only the plan's time
+   limit maps to the mission deadline. `max_tokens` and `max_cost_usd` are stored but
+   not charged against mission execution.
+4. **At-least-once, not exactly-once.** A step can be dispatched more than once after a
+   crash or lease expiry. The mission marks a non-idempotent expired assignment as an
+   uncertain outcome for reconciliation, and it does not re-run it. Exactly-once
+   external effects require a worker-side idempotency key that the external system
+   enforces. The platform does not provide one.
+5. **Crash window in the link write.** The check, mission creation, and link insert
+   share one database transaction, so concurrent starts create one mission. A crash
+   that interrupts the transaction rolls all three back together, so no orphan is left
+   behind.
+6. **Approval expiry is not tested end to end on the mission path.** Approvals use the
+   existing `approval_ttl_seconds`, and an expired approval is treated as denied. This
+   has not been exercised for a mission-plan step.
+7. **The mirror is a read model.** Plan status is rebuilt from the mission on each change.
+   A plan read between a mission write and its observer call can briefly show the older
+   status. Reads after the change are consistent.
+8. **Worker identity.** A worker is an agent that holds the tool grant and capability
+   the verifier checks, and it reports results with a scoped `mission:work` token issued
+   by the server. The process test uses that path. Worker identity is only as strong as
+   the operator's token issuance; the platform does not verify the worker's host.
+9. **Intermittent decision/DAG test failure, not root-caused.** An earlier full-suite run
+   produced an intermittent decision-integration failure, and an import-order probe also
+   failed once with duplicate specialist ids and missing reviewers. Repeated focused runs
+   and fresh-container probes have not reproduced it; shared selector/capacity state is a
+   hypothesis, not a confirmed cause. This remains an open verification limitation rather
+   than a claim that the failure was fixed.
+
+Test evidence: unit tests in `tests/unit/test_mission_plan_bridge.py` (11), and
+process-level tests in `tests/integration/test_mission_plan_process.py` (3), which
+SIGKILL a real server, restart it on the same database, and verify the mission and link
+survive, that a worker result is accepted after the restart, and that two processes
+executing one plan create one mission. These are process-tested, not simulated.
+
+### Review-enabled DAG plans
+
+The `execution_mode = "mission"` restrictions above do not describe the separate DAG review
+adapter. Its boundaries are:
+
+1. **Original-step replay.** Original DAG tasks are checkpointed and preloaded into the review
+   mission, so normal resume does not execute them again. This is not a blanket proof of
+   exactly-once external side effects after a crash; canonical task identity, idempotency, and
+   the worker's side-effect semantics still apply.
+2. **Restart evidence.** `test_dag_review.py` rebuilds a container on the same SQLite database
+   and verifies explicit and scheduler-driven resume. It is not a SIGKILL test of this specific
+   adapter. The all-delegated mission bridge has separate real-process SIGKILL coverage.
+3. **Budgets and failures.** DAG original and generated tasks use the DAG executor's `PlanBudget`
+   and deadline checks. A terminal global-ledger exhaustion is propagated as
+   `budget_exhausted`; it is not hidden as a no-quorum decision. The mission-mode limitation
+   that only maps time does not apply to this adapter.
+4. **Independent specialists.** Capability-only steps may share a worker. Use distinct
+   capabilities or explicit `agent_id` targets when independent specialist votes are required;
+   repeated outcomes from one agent are collapsed by the decision layer.
+5. **Review constraints.** Research on a DAG plan requires `review_policy`; only idempotent
+   original steps may be revised. Cancellation and deadline cleanup are tested, but approval
+   expiry for this specific adapter is not a separate end-to-end case.
 
 ## Provider and routing limitations
 
@@ -428,7 +547,9 @@ close in a later phase.
 ## Observability and API hardening limitations (Phase 3 Increment 4)
 
 - **In-process metrics reset on restart** — request counts, latencies,
-  rate-limit rejections and worker cycle counters live in memory. The domain
+  rate-limit rejections, worker cycle counters, the `agent_core_mission_*` and
+  `agent_core_scheduler_events_total` series, and the legacy `multi_agent_*`
+  series live in memory. The domain
   figures (`agent_core_tasks`, `agent_core_tool_executions_total`, …) are
   derived from the database at scrape time and therefore survive, but they are
   `GROUP BY` scans: there is no incremental counter and no cache, so scrape at
@@ -474,3 +595,35 @@ close in a later phase.
   and `GET /v1/diagnostics` summarises an instance, but there is no
   OpenTelemetry exporter, no alerting and no log shipping.
 - No container image, systemd unit, or deployment manifests.
+
+## Peer collaboration (Mission 4)
+
+- **Client-chosen idempotency keys.** `message_id` is unique per sender, not globally. A refused
+  attempt uses its `message_id`, so another sender cannot reuse that id. The server does not
+  generate ids for peer messages.
+- **No task state machine.** Conversations are open or closed. They have no per-task lifecycle
+  (submitted, working, input-required, completed). Results travel as artifact references.
+- **Pull model.** Recipients read their transcript. Nothing pushes to a remote agent. The
+  `stored` status means "kept for the recipient", not "acknowledged by the recipient".
+- **Duplicate detection is per store.** Dedupe relies on the `message_id` row in the database. It
+  holds across restarts of one database file, but not across separate databases.
+- **Reserved names.** Agent ids are not checked against `supervisor`. An agent whose id is
+  `supervisor` would be treated as the supervisor by the bus. Reserve the name at registration
+  before exposing untrusted registration.
+- **Artifact content is returned as base64 in JSON.** It is bounded by the artifact size limit,
+  so large artifacts need a streaming route, which does not exist.
+- **Handoff grants are not atomic with the send.** The grant is made, then the message is sent,
+  and the grant is revoked if the send fails. A crash between the two leaves a grant that expires
+  within one hour or at the conversation deadline. It does not stay open.
+- **Operator reads.** The operator reads any conversation and any artifact. That is by design,
+  but the audit trail must be reviewed.
+- **Not built:** agent-to-agent push, streaming transcripts, cross-host conversations, and
+  multi-process load tests of the rate limit.
+
+## Security hardening limitations (Mission 5)
+
+- Token revocation is in-memory only and has no HTTP route. A revoked token is valid again after a restart
+  until it expires. Suspending the agent is the effective revocation until a persisted denylist exists.
+- Tool execution is in-process. It is not OS-level sandboxed.
+- Shared memory records with scope `shared` are readable by every agent. Only the operator can create them.
+- The static operator bearer may still register agents and change agent status. Only scoped agent tokens are refused.

@@ -43,6 +43,9 @@ from ..events.bus import EventBus
 from ..events.contracts import Event, EventType
 from ..ids import plan_id as new_plan_id
 from ..models import Agent, AgentStatus, TaskStatus
+from ..multi_agent.decision import DecisionPolicy
+from ..multi_agent.durable import MissionStatus
+from ..multi_agent.review import ReviewPolicy
 from ..observability.logging import JsonLogger, get_logger
 from ..providers.router import ModelRouter
 from ..runtime.base import ExecutionReport
@@ -61,6 +64,7 @@ from .planner import (
 )
 from .replanning import PlanReplanner, ReplanGenerator
 from .spec import (
+    DAG_EXECUTION_MODES,
     EXECUTION_MODES,
     MAX_FEEDBACK_LENGTH,
     MAX_GOAL_LENGTH,
@@ -247,6 +251,9 @@ class PlanningService:
             "success_criteria": list(understanding.success_criteria),
             "assumptions": list(understanding.assumptions),
             "context": dict(understanding.context),
+            "assessment": (
+                understanding.assessment.to_dict() if understanding.assessment is not None else None
+            ),
         }
         if criteria:
             payload["success_criteria_checks"] = [dict(item) for item in criteria]
@@ -264,6 +271,7 @@ class PlanningService:
                 "success_criteria",
                 "assumptions",
                 "context",
+                "assessment",
                 "success_criteria_checks",
             )
             if spec.get(key)
@@ -280,7 +288,7 @@ class PlanningService:
         return PlanVerifier.from_registry(self._registry).verify(
             steps,
             agent=agent,
-            allow_forward_dependencies=execution_mode == "dag",
+            allow_forward_dependencies=execution_mode in DAG_EXECUTION_MODES,
         )
 
     def _verify_targets(
@@ -300,7 +308,7 @@ class PlanningService:
         which prevents a plan from being accepted and then failing only when
         the supervisor tries to place it.
         """
-        if execution_mode != "dag":
+        if execution_mode not in DAG_EXECUTION_MODES:
             delegated = [
                 step.id
                 for step in steps
@@ -391,7 +399,7 @@ class PlanningService:
             agent=agent,
             agent_by_step=overrides,
             skip_agent_check=frozenset(unscoped),
-            allow_forward_dependencies=execution_mode == "dag",
+            allow_forward_dependencies=execution_mode in DAG_EXECUTION_MODES,
         )
         if not target_issues:
             return report
@@ -457,7 +465,7 @@ class PlanningService:
                     "step_count": len(proposal.steps),
                 },
             )
-        if execution_mode != "dag":
+        if execution_mode not in DAG_EXECUTION_MODES:
             delegated = [
                 step.id
                 for step in proposal.steps
@@ -731,8 +739,26 @@ class PlanningService:
         success_criteria_checks: Sequence[Mapping[str, Any]] | None = None,
         allow_delegation: bool = True,
         require_clarification: bool = False,
+        decision_policy: DecisionPolicy | None = None,
+        review_policy: ReviewPolicy | None = None,
     ) -> PlanRecord:
         goal = self._validate_goal(goal)
+        if review_policy is not None and decision_policy is None:
+            raise ValidationError(
+                "review_policy requires a decision_policy", details={"field": "review_policy"}
+            )
+        if (
+            decision_policy is not None
+            and decision_policy.research_capability is not None
+            and review_policy is None
+        ):
+            # Decision-only plans retain the historical refusal.  A review-enabled
+            # plan can resolve missing evidence through the supervisor's bounded
+            # research lifecycle; its generated steps use the canonical task runtime.
+            raise ValidationError(
+                "decision_policy.research_capability requires review_policy on plans",
+                details={"field": "decision_policy.research_capability"},
+            )
         if goal_spec is not None and not isinstance(goal_spec, Mapping):
             raise ValidationError("goal_spec must be an object", details={"field": "goal_spec"})
         if execution_mode not in EXECUTION_MODES:
@@ -850,7 +876,27 @@ class PlanningService:
                 "max_plan_seconds must be in (0, 604800]",
                 details={"field": "max_plan_seconds"},
             )
+        if decision_policy is not None and not any(
+            step.capability or (execution_mode == "dag" and step.agent_id)
+            for step in proposal.steps
+        ):
+            # Evidence and consensus compare specialist outputs; with no delegated step
+            # there is nothing to decide, so refuse rather than report a fake decision.
+            # DAG explicit-agent targets are delegated steps too. Mission mode retains
+            # its capability-only contract and is rejected by MissionPlanBridge.
+            raise ValidationError(
+                "decision_policy needs at least one delegated step "
+                "(a capability, or agent_id on a DAG plan)",
+                details={"field": "decision_policy"},
+            )
         goal_document = understanding.to_dict()
+        if decision_policy is not None:
+            # Persisted with the plan's goal document so every run and resume uses it.
+            goal_document["decision_policy"] = decision_policy.to_dict()
+        if review_policy is not None:
+            # Mission-backed plans and direct DAG execution both read this same durable
+            # policy; a resume cannot silently bypass independent review.
+            goal_document["review_policy"] = review_policy.to_dict()
         if success_criteria_checks is not None:
             if not isinstance(success_criteria_checks, Sequence) or isinstance(
                 success_criteria_checks, str | bytes
@@ -1301,7 +1347,7 @@ class PlanningService:
         if plan.execution_mode != "dag":
             raise ValidationError(
                 "dynamic replanning requires execution_mode='dag'; "
-                "use revise for a sequential plan",
+                "use revise for a sequential plan (mission plans cannot be replanned)",
                 details={"plan_id": plan.id, "execution_mode": plan.execution_mode},
             )
         # Make the replanner's baseline include invocations that may have
@@ -1390,6 +1436,37 @@ class PlanningService:
             )
         if self._executor is None:
             raise ConfigurationError("plan executor is not configured")
+        if plan.execution_mode == "mission":
+            # The mission is the authority for a mission-backed plan: cancel it through
+            # MissionService, and the mission observer mirrors the terminal state back.
+            bridge = self._executor.mission_bridge
+            if bridge is not None:
+                bridge.cancel(plan, actor=actor)
+            refreshed = self._store.get(plan.id)
+            if refreshed is None:
+                raise NotFoundError("plan not found", details={"plan_id": plan.id})
+            return refreshed
+        if plan.execution_mode == "dag" and plan.goal_spec.get("review_policy") is not None:
+            # A DAG review mission owns generated review/revision/research tasks.  Cancel
+            # it through MissionService so those tasks and approvals are closed too.
+            dag = getattr(self._executor, "_dag", None)
+            missions = getattr(dag, "_mission_service", None)
+            if missions is not None:
+                from .dag_review import DagReviewCoordinator
+
+                review_id = DagReviewCoordinator.coordination_id(plan)
+                try:
+                    mission = missions.mission(review_id)
+                except NotFoundError:
+                    mission = None
+                if mission is not None:
+                    if mission.status not in MissionStatus.TERMINAL:
+                        missions.cancel(review_id, actor=actor)
+                    else:
+                        missions.reconcile_dag(review_id)
+                    refreshed = self._store.get(plan.id)
+                    if refreshed is not None and refreshed.status in TERMINAL_PLAN_STATUSES:
+                        return refreshed
         task_updated = self._executor.cancel_task(
             plan, reason=reason, actor=actor, trace_id=trace_id
         )

@@ -47,7 +47,14 @@ from ..runtime.executor import SequentialRuntime
 from ..sessions.service import SessionService
 from ..tasks.approvals import ApprovalService
 from ..tasks.service import TaskService
-from .spec import TERMINAL_PLAN_STATUSES, PlanRecord, PlanStatus, VerificationReport
+from .evaluation import evaluate_task_steps
+from .spec import (
+    DAG_EXECUTION_MODES,
+    TERMINAL_PLAN_STATUSES,
+    PlanRecord,
+    PlanStatus,
+    VerificationReport,
+)
 from .store import SqlitePlanStore
 from .verifier import PlanVerifier
 
@@ -132,9 +139,17 @@ class PlanExecutor:
         self._clock = clock or SystemClock()
         self._log = logger or get_logger("agent_core.planning")
         self._dag = dag_executor
+        self._mission: Any | None = None
 
     def set_dag_executor(self, dag_executor: Any) -> None:
         self._dag = dag_executor
+
+    def set_mission_bridge(self, bridge: Any) -> None:
+        self._mission = bridge
+
+    @property
+    def mission_bridge(self) -> Any | None:
+        return self._mission
 
     def _current_verifier(self) -> PlanVerifier:
         """Verify against the live registry, not a construction-time snapshot."""
@@ -241,6 +256,34 @@ class PlanExecutor:
         )
         return replace(plan, history=(*plan.history[:-1], updated))
 
+    def _evaluate_success_criteria(self, plan: PlanRecord, task: Task) -> PlanRecord:
+        """Evaluate sequential-plan acceptance from persisted task checkpoints."""
+        if plan.status is not PlanStatus.COMPLETED:
+            return plan
+        history = self._tasks.history(task.id)
+        evaluation = evaluate_task_steps(
+            plan,
+            history.steps,
+            evaluated_at=self._clock.now(),
+            criteria=plan.goal_spec.get("success_criteria_checks"),
+        )
+        if not evaluation.passed:
+            return replace(
+                plan,
+                status=PlanStatus.FAILED,
+                evaluation=evaluation.to_dict(),
+                error={
+                    "code": "success_criteria_failed",
+                    "message": evaluation.summary,
+                    "failed_checks": [
+                        check.to_dict() for check in evaluation.checks if not check.passed
+                    ],
+                },
+                result=None,
+                updated_at=self._clock.now(),
+            )
+        return replace(plan, evaluation=evaluation.to_dict())
+
     def _sync_from_task(self, plan: PlanRecord, task: Task) -> PlanRecord:
         mapped = _TASK_TO_PLAN.get(task.status, PlanStatus.EXECUTING)
         now = self._clock.now()
@@ -302,7 +345,11 @@ class PlanExecutor:
         replan_callback: Any | None = None,
     ) -> tuple[PlanRecord, ExecutionReport | None]:
         """Run (or resume) ``plan``; returns the synced plan and the runtime report."""
-        if plan.execution_mode == "dag":
+        if plan.execution_mode == "mission":
+            if self._mission is None:
+                raise ConfigurationError("mission plan executor is not configured")
+            return self._mission.start(plan, trace_id=trace_id), None
+        if plan.execution_mode in DAG_EXECUTION_MODES:
             if self._dag is None:
                 raise ConfigurationError("DAG plan executor is not configured")
             return self._dag.execute(
@@ -408,6 +455,7 @@ class PlanExecutor:
                 # The previous process created (and possibly finished) the
                 # task but died before linking it to the plan.
                 synced = self._sync_from_task(plan, task)
+                synced = self._evaluate_success_criteria(synced, task)
                 if not self._store.save(
                     synced,
                     expected_revision=plan.revision,
@@ -482,6 +530,7 @@ class PlanExecutor:
 
         previous_status = plan.status
         synced = self._sync_from_task(plan, resulting_task)
+        synced = self._evaluate_success_criteria(synced, resulting_task)
         if synced != plan:
             if not self._store.save(
                 synced,

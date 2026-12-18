@@ -144,7 +144,7 @@ parsed, so an invalid gate is never persisted or executed.
 | Strategy | Behaviour |
 |---|---|
 | `deterministic` | Explicit `steps` are parsed and verified.  Without `steps`, the goal is split on the same explicit separators the reasoning engine uses (newline, `;`, ` then `) into a linear chain of `echo` steps (at most 20). |
-| `model` | A `ModelRequest` asks the router for a single JSON object `{"rationale": "...", "steps": [...]}` with the available tools (enabled and, when an agent is bound, granted) and their input schemas.  The answer is extracted (raw or fenced JSON), parsed with `parse_plan_steps`, verified, and repaired with the exact issues up to `MAX_REPAIR_ATTEMPTS` times.  No silent fallback: an unrepairable plan is a typed `plan_invalid` failure. |
+| `model` | A `ModelRequest` asks a structured-output-capable routed model for one JSON-schema-constrained object `{"rationale": "...", "steps": [...]}` with available tools (enabled and, when an agent is bound, granted) and their input schemas. The response must be exactly one complete JSON object (or one fenced object with no surrounding prose), then is parsed with `parse_plan_steps`, independently verified, and repaired with exact issues up to `MAX_REPAIR_ATTEMPTS`. The rationale is a concise decision summary, not private chain-of-thought. No silent fallback: an unrepairable plan is a typed `plan_invalid` failure. |
 | `auto` | The model when a router is configured; falls back to the deterministic planner **only** when the model cannot be used at all (no compatible provider / provider error / still invalid after repair).  The returned plan records which path produced it in `strategy` and `history[].rationale`. |
 
 Model calls go through the same `ModelRouter` as every other model request
@@ -182,11 +182,15 @@ The sequential path:
    `executing` and emits `plan.started`;
 4. runs (or resumes) the task through `SequentialRuntime.execute` — the same
    code path as `POST /v1/tasks/{id}/execute`;
-5. mirrors the task outcome into the plan: `completed` (with the task result
-   `{steps_executed, outputs}`), `failed` (with the task error, e.g.
-   `expectation_failed`), `waiting_approval` (with the pending approval id),
-   `retry_scheduled`, or `cancelled` when a concurrent cancel won — emitting
-   the matching `plan.*` event.
+5. evaluates caller-supplied `success_criteria_checks` against the persisted
+   `task_steps` outputs with the same deterministic evaluator used by DAG
+   execution; an unmet or malformed criterion fails the plan closed as
+   `success_criteria_failed`, even if the task itself succeeded;
+6. mirrors the task outcome into the plan: `completed` (with the task result
+   `{steps_executed, outputs}` and evaluation), `failed` (with the task error,
+   e.g. `expectation_failed`, or failed criteria), `waiting_approval` (with
+   the pending approval id), `retry_scheduled`, or `cancelled` when a
+   concurrent cancel won — emitting the matching `plan.*` event.
 
 A `waiting_approval` plan is resumed by calling execute again after the
 approval decision (the pending approval is reported while undecided); a
@@ -333,4 +337,114 @@ ninth audit category (`AUDIT_CATEGORIES`).
 * parallel execution is available only through `execution_mode = "dag"`;
   resource constraints serialize conflicting steps even inside a batch;
 * a plan's step list is immutable once persisted; every change is a new
-  revision.
+  revision;
+* `execution_mode = "mission"` requires every step to be delegated and cannot be
+  replanned; its budget is limited to the time deadline (see the mission section).
+
+## Delegated step semantics (multi-agent)
+
+When a plan step names a capability, `DagPlanExecutor` delegates it through
+`SupervisorAgent.coordinate` as a single-step graph. The plan's remaining deadline
+is passed as the delegation deadline. The following outcomes are distinguished:
+
+* A preflight failure that is retryable (nothing was materialised) fails over to
+  another worker. This is a `PreExecutionError`.
+* A worker that started and then failed is terminal for that step. The step is
+  never re-run on another agent.
+* A delegation that expired while its worker may still be running is recorded with
+  error code `unknown_outcome`, not `delegation_failed`.
+* A step waiting for approval is not counted as a failure.
+
+Capability-only steps are independently selected and are **not guaranteed to use distinct
+agents**. If two steps must represent independent specialists, give them distinct capabilities
+or explicit `agent_id` targets. The decision layer collapses repeated outcomes from one agent
+instead of counting them as two votes.
+
+The delegation semantics are described in
+[`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md#failure-and-recovery-rules).
+
+## Review-enabled DAG execution
+
+A DAG plan with `review_policy` keeps its original steps as canonical tasks. After those
+steps reach a durable terminal checkpoint, `DagReviewCoordinator` preloads their outcomes and
+creates or resumes a deterministic review mission through `MissionService.run`. Only the
+supervisor-generated review, revision, and research steps are executed by the generated-work
+executor; original successful steps are not run again. `MissionScheduler` can advance the
+same mission after an operator run, and its reconciliation mirrors the mission state back to
+the plan.
+
+The plan becomes `waiting_approval` while generated work needs an approval, and resumes after
+the approval is decided. Accepted decisions plus approved reviews complete the plan;
+rejection, unresolved review, or another terminal review error fails it. Expect gates are
+rechecked when a checkpoint is consumed. Terminal budget errors such as `budget_exhausted`
+are preserved rather than replaced by `decision_not_accepted/no_quorum`. Cancellation and
+deadline finalization close generated tasks and pending approvals as well as the mission.
+
+Research on a DAG plan requires a `review_policy`; otherwise it is refused during plan
+validation. DAG decision/review steps may target either a capability or an explicit
+`agent_id`; the all-delegated `execution_mode = "mission"` contract still requires a
+capability on every step. Generated revisions are allowed only for steps marked
+`idempotent`, and a non-idempotent original step is never revised after an external effect
+may have occurred.
+
+## Mission-backed execution (`execution_mode = "mission"`)
+
+`execution_mode = "mission"` runs an all-delegated plan as **one durable mission** through
+`MissionService`, and the `MissionScheduler` is the only thing that advances it. It is an
+explicit opt-in. Ordinary `sequential` and `dag` plans do not use this mission bridge; the
+separate review-enabled DAG flow above uses `MissionService` only for its generated review
+lifecycle.
+
+Status: **implemented and HTTP-integrated** (create, execute, status, cancel) and
+**process-tested** (SIGKILL, restart, cross-process duplicate prevention). Code:
+`agent_core/planning/mission_bridge.py`.
+
+How it works:
+
+* **Eligibility.** Every step must name a `capability` (every step is delegated). A
+  mission-mode plan with an undelegated step is refused with `validation_error`. An
+  unknown tool is refused. Planning and verification are unchanged; the verifier
+  still proves each capability has a live worker holding the tool grant.
+* **One mission per plan revision.** Starting a plan creates its mission and a
+  `plan_missions` row in one `BEGIN IMMEDIATE` transaction. Concurrent starts, in
+  one process or across processes sharing a database, create exactly one mission.
+  Re-executing returns the same mission.
+* **Advancement.** The bridge calls `MissionService.run` once to start the mission.
+  After that, the scheduler advances it. The bridge never runs a step itself.
+* **Status mirror.** A mission change notifies the bridge through a mission observer
+  (`MissionService.add_observer`). The bridge re-derives each step run and the plan
+  status from the mission row, and writes only through the store's compare-and-set.
+  The mirror is a read model. It never invents an outcome.
+* **Approval.** A step whose tool requires approval goes through the mission's
+  existing durable approval gate. The plan shows `waiting_approval` until the
+  approval is decided. A denial fails the step; the tool body never runs.
+* **Deadline.** The plan's `deadline_at` becomes the mission deadline. A plan already
+  past its deadline is refused before a mission is created.
+* **Cancellation.** `POST /v1/plans/{id}/cancel` on a mission plan cancels its
+  mission. The mirror then records the terminal state on the plan and its steps.
+* **Terminal missions close their steps.** When a mission ends, a step that has no
+  recorded outcome is closed as `failed` (or `cancelled`). It is never closed as
+  succeeded.
+
+Failure semantics. A worker that reports `failed` fails its step. The mission then
+fails each dependent with `dependency_failed`, so no dependent runs. A
+non-idempotent step whose assignment expires is reported as an uncertain outcome
+and goes to reconciliation. It is not re-run.
+
+Not supported in mission mode:
+
+* a mixed plan (some steps delegated, some not) is refused rather than split;
+* dynamic replanning refuses mission plans, and `revise` is refused while the plan
+  is `executing`, so a rewritten step list cannot orphan a running mission. A plan
+  that has finished is terminal and cannot be revised either;
+* the plan's token and cost budget (`max_tokens`, `max_cost_usd`) is not enforced by
+  the mission path. Only the time limit is mapped to the mission deadline.
+
+Claim boundary. The mission path gives at-least-once step dispatch, the same
+guarantee as the underlying mission. It does not give exactly-once external side
+effects. That requires the worker to supply an idempotency key that the external
+system enforces. The research behind this choice is in
+[`MISSION_WORKERS.md`](MISSION_WORKERS.md) and the Mission 4 notes: durable workflow
+engines promise at-least-once activity execution, and make the activity body
+responsible for idempotency (for example, Temporal's activity-retry documentation and
+the Durable Workflow execution guarantees).

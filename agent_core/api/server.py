@@ -28,6 +28,7 @@ import hmac
 import json
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -64,6 +65,7 @@ class ApiServer:
         )
         self._httpd.daemon_threads = True
         self._thread: threading.Thread | None = None
+        self._serving = False
 
     @property
     def address(self) -> tuple[str, int]:
@@ -75,7 +77,11 @@ class ApiServer:
         return self.address[1]
 
     def serve_forever(self) -> None:
-        self._httpd.serve_forever()
+        self._serving = True
+        try:
+            self._httpd.serve_forever()
+        finally:
+            self._serving = False
 
     def start_background(self) -> None:
         self._thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -86,9 +92,14 @@ class ApiServer:
         self._httpd.server_close()
 
     def shutdown(self) -> None:
-        """Stop a running server (must only be called after serve_forever started)."""
-        if self._thread is not None:
+        """Stop the serve loop, whether it runs in a background thread or the foreground.
+
+        ``BaseServer.shutdown`` blocks until the loop exits, so it is called only while a loop
+        is actually running. Calling it otherwise would wait forever.
+        """
+        if self._serving or self._thread is not None:
             self._httpd.shutdown()
+        if self._thread is not None:
             self._thread.join(timeout=5)
         self._httpd.server_close()
 
@@ -203,6 +214,9 @@ class ApiServer:
                 path=request.path,
                 method=request.method,
                 error_type=type(exc).__name__,
+                error_message=str(exc)[:500],
+                # Bounded traceback: stderr only, never returned to the client.
+                traceback=traceback.format_exc()[-4000:],
             )
             return _error(500, "internal_error", "an unexpected error occurred"), route
 
@@ -234,6 +248,23 @@ class ApiServer:
                 identity = self.container.token_authority.verify(supplied)
             except PermissionDeniedError as exc:
                 raise AuthenticationError(exc.message, details={"reason": "invalid_token"}) from exc
+            # A valid, unexpired, unrevoked token is not enough: the agent it names must still
+            # be active. Suspended or archived agents keep no API access until an operator
+            # restores them, whatever scopes their token carries.
+            from ..errors import NotFoundError
+            from ..models import AgentStatus
+
+            try:
+                agent = self.container.agents.get(identity.agent_id)
+            except NotFoundError:
+                raise AuthenticationError(
+                    "token names an unknown agent", details={"reason": "invalid_token"}
+                ) from None
+            if agent.status in (AgentStatus.SUSPENDED, AgentStatus.ARCHIVED):
+                raise PermissionDeniedError(
+                    f"Agent {identity.agent_id!r} is {agent.status.value}",
+                    details={"reason": "agent_inactive", "agent_id": identity.agent_id},
+                )
             if not identity.has_scope(req_scope):
                 raise PermissionDeniedError(
                     f"Agent {identity.agent_id!r} lacks required scope {req_scope!r}",
