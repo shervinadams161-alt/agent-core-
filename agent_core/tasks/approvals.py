@@ -22,7 +22,8 @@ State transitions are **atomic conditional updates** over SQLite
 
 from __future__ import annotations
 
-from datetime import timedelta
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from typing import Any
 
 from ..clock import Clock, SystemClock, format_iso
@@ -41,6 +42,14 @@ from ..persistence.repositories import UnitOfWork
 from ..tools.base import RiskLevel, parse_risk
 
 DEFAULT_APPROVAL_TTL_SECONDS = 900
+
+
+_STATE_LABELS: dict[tuple[ApprovalStatus, ApprovalStatus], str] = {
+    (ApprovalStatus.PENDING, ApprovalStatus.EXPIRED): "expired",
+    (ApprovalStatus.PENDING, ApprovalStatus.CANCELLED): "cancelled",
+    (ApprovalStatus.APPROVED, ApprovalStatus.CONSUMED): "consumed",
+    (ApprovalStatus.CONSUMED, ApprovalStatus.APPROVED): "released",
+}
 
 
 class ApprovalService:
@@ -189,14 +198,16 @@ class ApprovalService:
         now = self._clock.now()
         if now >= approval.expires_at:
             return False
-        return self._transition(
+        won = self._transition(
             approval,
             from_status=ApprovalStatus.CONSUMED,
             to_status=ApprovalStatus.APPROVED,
             decided_at=format_iso(approval.decided_at) if approval.decided_at else None,
             decided_by=approval.decided_by,
             decision_reason=f"released by {actor}: worker did not start",
+            actor=actor,
         )
+        return won
 
     def _transition(
         self,
@@ -207,9 +218,15 @@ class ApprovalService:
         decided_at: str | None = None,
         decided_by: str | None = None,
         decision_reason: str | None = None,
+        actor: str = "system",
+        occurred_at: datetime | None = None,
     ) -> bool:
-        """Attempt a conditional status change; True iff this caller won it."""
-        return self._uow.approvals.transition_status(
+        """Attempt a conditional status change; True iff this caller won it.
+
+        Every winning transition emits one ``approval.state_changed`` event, so the
+        history covers lazy expiry, sweeps, cancels, consumption, and release alike.
+        """
+        won = self._uow.approvals.transition_status(
             approval.id,
             from_status=from_status,
             to_status=to_status,
@@ -217,6 +234,16 @@ class ApprovalService:
             decided_by=decided_by,
             decision_reason=decision_reason,
         )
+        label = _STATE_LABELS.get((from_status, to_status))
+        if won and label is not None:
+            self._emit_state(
+                approval.id,
+                label,
+                actor,
+                decision_reason or label,
+                occurred_at or self._clock.now(),
+            )
+        return won
 
     def _expire_if_needed(self, approval: Approval) -> Approval:
         if approval.status is not ApprovalStatus.PENDING:
@@ -267,6 +294,7 @@ class ApprovalService:
                 decided_at=format_iso(now),
                 decided_by="system",
                 decision_reason="expired before decision",
+                occurred_at=now,
             )
             raise ApprovalExpiredError(
                 f"approval expired: {approval_id}", details={"approval_id": approval_id}
@@ -361,6 +389,101 @@ class ApprovalService:
                 f"approval not found: {approval_id}", details={"approval_id": approval_id}
             )
         return consumed
+
+    # -- lifecycle over HTTP ------------------------------------------------
+    def cancel(self, approval_id: str, *, actor: str, reason: str = "") -> Approval:
+        """Cancel one pending approval. Atomic: only a still-pending approval is cancelled.
+
+        A decided, expired, or consumed approval is never rewritten. Repeating the
+        cancel after it succeeded raises ``ConflictError`` (the state already is final).
+        """
+        approval = self.get(approval_id)
+        if approval.status is ApprovalStatus.EXPIRED:
+            raise ApprovalExpiredError(
+                f"approval expired: {approval_id}", details={"approval_id": approval_id}
+            )
+        if approval.status is not ApprovalStatus.PENDING:
+            raise self._already_decided(approval)
+        now = self._clock.now()
+        won = self._transition(
+            approval,
+            from_status=ApprovalStatus.PENDING,
+            to_status=ApprovalStatus.CANCELLED,
+            decided_at=format_iso(now),
+            decided_by=actor,
+            decision_reason=reason or "cancelled",
+            actor=actor,
+        )
+        if not won:
+            current = self._uow.approvals.get(approval_id)
+            if current is not None and current.status is ApprovalStatus.EXPIRED:
+                raise ApprovalExpiredError(
+                    f"approval expired: {approval_id}", details={"approval_id": approval_id}
+                )
+            raise (
+                self._already_decided(current)
+                if current
+                else ConflictError(
+                    "approval changed concurrently", details={"approval_id": approval_id}
+                )
+            )
+        return self._uow.approvals.get(approval_id) or approval
+
+    def expire_due(self) -> int:
+        """Expire every pending approval past its deadline. Returns how many this call moved."""
+        now = self._clock.now()
+        moved = 0
+        for approval in self._uow.approvals.list(status=ApprovalStatus.PENDING):
+            if now < approval.expires_at:
+                continue
+            won = self._transition(
+                approval,
+                from_status=ApprovalStatus.PENDING,
+                to_status=ApprovalStatus.EXPIRED,
+                decided_at=format_iso(now),
+                decided_by="system",
+                decision_reason="expired before decision",
+                occurred_at=now,
+            )
+            if won:
+                moved += 1
+        return moved
+
+    def history(self, approval_id: str) -> Sequence[dict[str, Any]]:
+        """Ordered state changes of one approval, read from the persisted event log."""
+        self.get(approval_id)  # raises not-found for unknown ids
+        from ..events.contracts import EventType as _ET
+
+        records = self._uow.events.list(
+            aggregate_type="approval",
+            aggregate_id=approval_id,
+            event_types=(
+                _ET.APPROVAL_REQUESTED,
+                _ET.APPROVAL_DECIDED,
+                _ET.APPROVAL_STATE_CHANGED,
+            ),
+        )
+        return [
+            {
+                "event_type": record.event_type,
+                "occurred_at": format_iso(record.occurred_at),
+                "payload": dict(record.payload),
+            }
+            for record in records
+        ]
+
+    def _emit_state(
+        self, approval_id: str, status: str, actor: str, reason: str, now: datetime
+    ) -> None:
+        self._events.emit(
+            Event(
+                event_type=EventType.APPROVAL_STATE_CHANGED,
+                aggregate_type="approval",
+                aggregate_id=approval_id,
+                payload={"status": status, "actor": actor, "decision_reason": reason},
+                occurred_at=now,
+            )
+        )
 
     def cancel_pending_for_task(self, task_id: str, *, actor: str = "system") -> int:
         """Cancel all pending approvals of a task atomically, one CAS per row."""

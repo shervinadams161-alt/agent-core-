@@ -330,6 +330,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/ARTIFACTS_AND_SHARED_MEMORY.md`](docs/ARTIFACTS_AND_SHARED_MEMORY.md) | namespaced shared memory and the artifact store: storage contracts, access model, lifecycle, migration 13, acceptance matrix and limits |
 | [`docs/RECOVERY.md`](docs/RECOVERY.md) | mission checkpoints (schema v2), crash recovery, idempotency keys, uncertain-outcome reconciliation, recovery history, and the test split (process-level vs simulated) |
 | [`docs/RECOVERY_OPERATIONS.md`](docs/RECOVERY_OPERATIONS.md) | operator runbook: reconciling uncertain steps, resuming, investigating refusals, stale budget reservations, retention |
+| [`docs/MISSION_WORKERS.md`](docs/MISSION_WORKERS.md) | external-worker missions over HTTP: assignments, clarifications, handoffs, approvals, lifecycle diagrams, failure semantics, limitations |
 | [`docs/MULTI_AGENT_RUNTIME.md`](docs/MULTI_AGENT_RUNTIME.md) | how the supervisor is wired to AgentService, TaskService, SequentialRuntime, planning, and the API |
 | [`docs/BUDGET_ACCOUNTING.md`](docs/BUDGET_ACCOUNTING.md) | scoped token and cost accounting: exact decimal cost, versioned pricing, separate input and output limits, reserve/commit/release/reconcile, usage-source labelling, Supervisor budget gate |
 | [`docs/MULTI_AGENT_DECISIONS.md`](docs/MULTI_AGENT_DECISIONS.md) | evidence validation, correlated voting, conflicts, research rounds, and verdicts for coordinated missions (library-level) |

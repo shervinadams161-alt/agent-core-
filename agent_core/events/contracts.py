@@ -108,6 +108,8 @@ class EventType:
     AGENT_MESSAGE_DELIVERED = "agent.message_delivered"
     COORDINATION_STARTED = "coordination.started"
     COORDINATION_COMPLETED = "coordination.completed"
+    MISSION_REQUEST_CHANGED = "mission.request_changed"
+    APPROVAL_STATE_CHANGED = "approval.state_changed"
     DELEGATION_STATE_CHANGED = "delegation.state_changed"
     DELEGATION_REASSIGNED = "delegation.reassigned"
     DELEGATION_VERIFICATION_FAILED = "delegation.verification_failed"
@@ -166,6 +168,7 @@ AUDIT_CATEGORIES: dict[str, tuple[str, ...]] = {
     "approvals": (
         EventType.APPROVAL_REQUESTED,
         EventType.APPROVAL_DECIDED,
+        EventType.APPROVAL_STATE_CHANGED,
         EventType.TASK_STEP_AWAITING_APPROVAL,
         EventType.PROPOSAL_AWAITING_APPROVAL,
         EventType.PROPOSAL_REJECTED,

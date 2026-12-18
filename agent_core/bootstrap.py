@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .agents.lifecycle import AgentLifecycleService
 from .agents.service import AgentService
-from .clock import Clock, SystemClock
+from .clock import Clock, SystemClock, format_iso
 from .config import Settings
 from .context.model_context import ModelContextBuilder, SecretRedactor
 from .context.tokens import ContextBudget, TruncationStrategy
@@ -30,6 +30,8 @@ from .memory.service import MemoryService
 from .memory.store import MemoryStore
 from .multi_agent import AgentMessageBus, CapabilityRegistry, MissionStore, SupervisorAgent
 from .multi_agent.artifacts import ArtifactStore
+from .multi_agent.missions import MissionService
+from .multi_agent.requests import MissionRequestStore
 from .multi_agent.shared_memory import SharedMemoryHub, namespace_read_gate
 from .observability.diagnostics import Diagnostics
 from .observability.evaluation import SystemEvaluator
@@ -137,6 +139,9 @@ class Container:
     capability_registry: CapabilityRegistry | None = None
     agent_bus: AgentMessageBus | None = None
     supervisor: SupervisorAgent | None = None
+    # ---- Mission 5: external-worker missions, durable requests, and approvals ----
+    mission_requests: MissionRequestStore | None = None
+    missions: MissionService | None = None
     # ---- Mission 3: shared memory and artifact store ----
     artifacts: ArtifactStore | None = None
     shared_memory: SharedMemoryHub | None = None
@@ -532,16 +537,31 @@ def build_container(
         max_bytes=settings.artifact_max_bytes,
         events=events,
     )
+    mission_store = MissionStore(db, resume_max_age_seconds=settings.mission_resume_max_age_seconds)
     supervisor = SupervisorAgent(
         "supervisor",
         capability_registry,
         agent_bus,
         events=events,
-        mission_store=MissionStore(
-            db, resume_max_age_seconds=settings.mission_resume_max_age_seconds
-        ),
+        mission_store=mission_store,
         metrics=metrics,
         artifacts=artifact_store,
+    )
+    mission_requests = MissionRequestStore(
+        db,
+        ttl_seconds=settings.mission_request_ttl_seconds,
+        events=events,
+        clock=lambda: format_iso(clock.now()),
+    )
+    missions = MissionService(
+        db=db,
+        supervisor=supervisor,
+        requests=mission_requests,
+        approvals=approvals,
+        agents=agents,
+        sessions=sessions,
+        tasks=tasks,
+        mission_store=mission_store,
     )
     planning_limits = PlanningLimits(
         max_steps=20,
@@ -669,6 +689,8 @@ def build_container(
         capability_registry=capability_registry,
         agent_bus=agent_bus,
         supervisor=supervisor,
+        mission_requests=mission_requests,
+        missions=missions,
         workflow_store=workflow_store,
         workflow_engine=WorkflowEngine(store=workflow_store, idempotency_store=tool_idempotency),
         plan_store=plan_store,

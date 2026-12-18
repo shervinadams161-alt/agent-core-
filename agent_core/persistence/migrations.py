@@ -741,6 +741,89 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=15,
+        name="mission_requests",
+        # Durable worker assignments, clarification requests and handoffs, plus an
+        # append-only history of their state transitions.
+        sql=(
+            """
+            CREATE TABLE mission_requests (
+                request_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL REFERENCES coordination_missions(mission_id),
+                step_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('assignment', 'clarification', 'handoff')),
+                state TEXT NOT NULL CHECK (state IN (
+                    'open', 'answered', 'delivered', 'accepted', 'assigned',
+                    'completed', 'failed', 'cancelled', 'expired', 'handed_off'
+                )),
+                agent_id TEXT NOT NULL,
+                to_agent_id TEXT,
+                correlation_id TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (mission_id, correlation_id)
+            )
+            """,
+            "CREATE INDEX ix_mission_requests_step ON mission_requests(mission_id, step_id, "
+            "kind, state)",
+            """
+            CREATE TABLE mission_steps (
+                mission_id TEXT NOT NULL REFERENCES coordination_missions(mission_id),
+                step_id TEXT NOT NULL,
+                definition_json TEXT NOT NULL,
+                PRIMARY KEY (mission_id, step_id)
+            )
+            """,
+            """
+            CREATE TABLE mission_gate_contexts (
+                mission_id TEXT PRIMARY KEY REFERENCES coordination_missions(mission_id),
+                requester_agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                task_id TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE mission_request_events (
+                event_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL REFERENCES mission_requests(request_id),
+                seq INTEGER NOT NULL CHECK (seq >= 1),
+                from_state TEXT,
+                to_state TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (request_id, seq)
+            )
+            """,
+            """
+            CREATE TRIGGER mission_request_events_no_update
+            BEFORE UPDATE ON mission_request_events
+            BEGIN
+                SELECT RAISE(ABORT, 'mission_request_events is append-only');
+            END
+            """,
+            """
+            CREATE TABLE mission_history_purge (
+                request_id TEXT PRIMARY KEY REFERENCES mission_requests(request_id)
+            )
+            """,
+            """
+            CREATE TRIGGER mission_request_events_no_delete
+            BEFORE DELETE ON mission_request_events
+            WHEN NOT EXISTS (
+                SELECT 1 FROM mission_history_purge WHERE request_id = OLD.request_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'mission_request_events is append-only');
+            END
+            """,
+        ),
+    ),
 )
 
 

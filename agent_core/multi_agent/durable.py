@@ -578,6 +578,27 @@ class MissionStore:
                 conn.execute(
                     "DELETE FROM coordination_recovery_events WHERE mission_id = ?", (mission_id,)
                 )
+                # Retention is the only path that removes request history. The purge
+                # marks let the append-only trigger accept exactly these rows.
+                conn.execute(
+                    "INSERT INTO mission_history_purge (request_id) SELECT request_id "
+                    "FROM mission_requests WHERE mission_id = ?",
+                    (mission_id,),
+                )
+                conn.execute(
+                    "DELETE FROM mission_request_events WHERE request_id IN "
+                    "(SELECT request_id FROM mission_history_purge)",
+                )
+                conn.execute(
+                    "DELETE FROM mission_history_purge WHERE request_id IN "
+                    "(SELECT request_id FROM mission_requests WHERE mission_id = ?)",
+                    (mission_id,),
+                )
+                conn.execute("DELETE FROM mission_requests WHERE mission_id = ?", (mission_id,))
+                conn.execute("DELETE FROM mission_steps WHERE mission_id = ?", (mission_id,))
+                conn.execute(
+                    "DELETE FROM mission_gate_contexts WHERE mission_id = ?", (mission_id,)
+                )
                 missions += conn.execute(
                     "DELETE FROM coordination_missions WHERE mission_id = ?", (mission_id,)
                 ).rowcount

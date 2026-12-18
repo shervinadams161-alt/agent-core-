@@ -507,3 +507,17 @@ The following authorization and token-handling hardening controls are enforced a
 3. **Token Revocation & Validation**: `TokenAuthority` embeds a unique `jti` (`token_id`), supports `revoke()` / `is_revoked()`, strips wildcard `"*"` scopes, and rejects missing, malformed, expired, revoked, or insufficient-scope tokens with `401`/`403`.
 4. **Agent Resource Ownership (`enforce_agent_ownership`)**: Cross-agent reads and writes are denied across agents, sessions, tasks, approvals, memory records, goals, workflows, and task-scoped evaluation reports (`GET /v1/evaluation/report?task_id=...`).
 5. **Regression Coverage**: Verified offline in `tests/integration/test_hardening_and_security_repairs.py`.
+
+## External worker missions (Mission 5)
+
+- Worker reports need an agent token with the `mission:work` scope, bound to the assigned
+  agent. A static API token is refused on worker routes.
+- Mission creation, run, cancel, answers, and approval cancel or expiry need the operator key.
+- Handoffs are default-deny. A worker names only a capability from the step's
+  `allowed_handoffs`; the Supervisor chooses the recipient. Loops are refused.
+- Approvals are single-use and fail closed. An expired, cancelled, or rejected approval
+  fails the step. A resumed step does not consume or re-check an approval it already used.
+- A non-idempotent step whose assignment lease expires is failed as `unknown_outcome`, not
+  re-dispatched.
+- Full details and tests: [`MISSION_WORKERS.md`](MISSION_WORKERS.md).
+

@@ -52,6 +52,7 @@ from .contracts import (
     DEFAULT_OUTPUT_CONTRACT,
     AgentMessage,
     AgentProfile,
+    AwaitingWorker,
     ClarificationRequested,
     DelegatedStep,
     DelegationPolicy,
@@ -255,6 +256,16 @@ class _StepState:
         self.approval_id: str | None = None
         #: True once the approval was consumed at the dispatch commit point.
         self.approval_committed = False
+
+
+def _already_dispatched(executor: Any, step_id: str) -> bool:
+    """True when an executor reports that a step's assignment already exists.
+
+    Such a step was authorised and committed in an earlier run; resuming it must not
+    consume or check the approval again (the approval is single-use).
+    """
+    probe = getattr(executor, "dispatched", None)
+    return bool(callable(probe) and probe(step_id))
 
 
 @dataclass(slots=True)
@@ -593,7 +604,7 @@ class SupervisorAgent:
                             step,
                             payload={**dict(step.payload), "clarification": answers[step.step_id]},
                         )
-                    if step.requires_approval:
+                    if step.requires_approval and not _already_dispatched(executor, step.step_id):
                         held = self._approval_hold(step, ctx, states[step.step_id], approval_gate)
                         if held is not None:
                             results[step.step_id] = held
@@ -1449,7 +1460,11 @@ class SupervisorAgent:
 
             # ---- Commit point.  An approval is consumed only here, immediately before
             # the worker runs. Any failure above leaves it approved for a later attempt.
-            if step.requires_approval and not st.approval_committed:
+            if (
+                step.requires_approval
+                and not st.approval_committed
+                and not _already_dispatched(executor, step.step_id)
+            ):
                 committed = (
                     ctx.approval_gate.commit(st.approval_id)
                     if ctx.approval_gate is not None and st.approval_id is not None
@@ -1507,6 +1522,23 @@ class SupervisorAgent:
                         side_effects=False,
                     )
                 )
+            except AwaitingWorker as exc:
+                # External worker owns the step now. Park durably; no failover, no retry here.
+                # The approval (if any) stays consumed: the assignment is the authorisation.
+                record.side_effects_possible = False
+                self._transition(record, DelegationState.WAITING, ctx, code=exc.code)
+                st.started.clear()
+                return _Attempt(
+                    final=self._result(
+                        step,
+                        st,
+                        ctx,
+                        state=DelegationState.WAITING,
+                        code=exc.code,
+                        error=f"awaiting worker {exc.agent_id}",
+                        side_effects=False,
+                    )
+                )
             except HandoffRequested as exc:
                 record.side_effects_possible = False
                 self._release_approval(ctx, step, st)
@@ -1516,7 +1548,15 @@ class SupervisorAgent:
                 st.handoff_to = exc.capability
                 return _Attempt(code="handoff", error=exc.reason or f"handoff to {exc.capability}")
             except TerminalDelegationError as exc:
-                return self._terminal(record, step, st, ctx, agent_id, "worker_terminal", str(exc))
+                return self._terminal(
+                    record,
+                    step,
+                    st,
+                    ctx,
+                    agent_id,
+                    getattr(exc, "code", "worker_terminal"),
+                    str(exc),
+                )
             except WorkerCrashedError as exc:
                 # The worker died mid-step: its effects are unknown. Only an idempotent
                 # step may be tried elsewhere, under the same idempotency key.

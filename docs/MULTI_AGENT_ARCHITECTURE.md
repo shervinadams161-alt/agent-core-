@@ -429,3 +429,12 @@ cost budget at the supervisor, no automatic conflict resolution between workers
 (approval gates, clarification and handoff, resume, shared memory, artifacts, and
 consensus) are library-level. Over HTTP, a coordination is durable and budgeted, but a
 client cannot resume, gate, answer, or hand off a step.
+
+## Mission 5: external workers, clarifications, handoffs, approvals over HTTP
+
+Workers are external and report over authenticated HTTP. The Supervisor records an
+assignment and parks the step; it applies reports only on `run`. Handoffs are
+default-deny: a worker names an allowed capability, and the Supervisor picks the
+recipient. See [`MISSION_WORKERS.md`](MISSION_WORKERS.md) for the lifecycles, endpoints,
+security model, and limitations.
+

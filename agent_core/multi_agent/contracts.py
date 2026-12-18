@@ -347,6 +347,9 @@ class DelegatedStep:
     step_id: str
     required_capability: str
     payload: Mapping[str, Any] = field(default_factory=dict)
+    #: Capabilities a worker may hand this step to. Default-deny: empty means no handoff.
+    #: A worker names a capability only; the supervisor chooses the recipient.
+    allowed_handoffs: tuple[str, ...] = ()
     #: Optional tool grant a worker must hold in addition to the capability.
     #: The capability registry models both as capabilities, so filtering here
     #: prevents a supervisor from choosing an agent that will fail preflight.
@@ -415,12 +418,35 @@ class HandoffRequested(Exception):
         self.reason = reason[:200]
 
 
+class AwaitingWorker(Exception):
+    """Raised by an external-dispatch executor: the step is assigned and parked.
+
+    Contract: the external worker owns the step's effects. The supervisor records
+    the step as WAITING for ``agent_id`` and returns. Nothing is retried or failed
+    over here. A later resume (after the worker reports, answers a clarification,
+    or accepts a handoff) continues the step.
+    """
+
+    def __init__(self, agent_id: str, code: str) -> None:
+        super().__init__(code)
+        self.agent_id = agent_id
+        self.code = code
+
+
 class TerminalDelegationError(DelegationError):
     """The worker reached a terminal outcome; do not fail over.
 
     Once a worker has started a task (and potentially caused external effects)
-    the supervisor must not repeat it on another agent.
+    the supervisor must not repeat it on another agent. ``code`` is recorded as the
+    step's error code (default ``worker_terminal``).
     """
+
+    code: str = "worker_terminal"
+
+    def __init__(self, message: str = "", *, code: str | None = None) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
 
 
 @dataclass(frozen=True, slots=True)

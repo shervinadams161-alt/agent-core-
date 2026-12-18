@@ -60,6 +60,8 @@ class Settings:
     artifact_max_bytes: int = 262144
     # ---- Mission 4: resume window (unset = no expiry, the default) ----
     mission_resume_max_age_seconds: float | None = None
+    #: Lifetime of an open worker request (clarification, handoff, assignment).
+    mission_request_ttl_seconds: int = 3600
     memory_max_tokens: int = 1024
     memory_retrieval_limit: int = 8
     session_ttl_seconds: int = 0
@@ -170,6 +172,7 @@ class Settings:
             memory_max_records_per_agent=_int("AGENT_CORE_MEMORY_MAX_RECORDS_PER_AGENT", "500"),
             artifact_root=source.get("AGENT_CORE_ARTIFACT_ROOT", "var/artifacts"),
             artifact_max_bytes=_int("AGENT_CORE_ARTIFACT_MAX_BYTES", "262144"),
+            mission_request_ttl_seconds=_int("AGENT_CORE_MISSION_REQUEST_TTL_SECONDS", "3600"),
             mission_resume_max_age_seconds=_optional_float(
                 "AGENT_CORE_MISSION_RESUME_MAX_AGE_SECONDS"
             ),
@@ -298,6 +301,10 @@ class Settings:
             raise ConfigError("AGENT_CORE_ARTIFACT_MAX_BYTES must be 1..67108864")
         if not self.artifact_root.strip():
             raise ConfigError("AGENT_CORE_ARTIFACT_ROOT must be non-empty")
+        from .errors import ConfigError
+
+        if not 1 <= self.mission_request_ttl_seconds <= 30 * 86400:
+            raise ConfigError("AGENT_CORE_MISSION_REQUEST_TTL_SECONDS must be 1..2592000")
         if self.mission_resume_max_age_seconds is not None and not (
             0 < self.mission_resume_max_age_seconds <= 365 * 86400
         ):

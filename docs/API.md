@@ -1219,3 +1219,107 @@ Token-authenticated requests: `POST /v1/tokens` is the only way to obtain a
 scoped agent token. `POST /v1/tasks/{task_id}/execute` and
 `POST /v1/tasks/{task_id}/resume` require the `agent:run` scope; operator
 routes reject a scoped token even when it carries `operator:admin`.
+
+## Missions and worker reports (Mission 5)
+
+Full lifecycle, failure semantics, and limitations are in
+[`MISSION_WORKERS.md`](MISSION_WORKERS.md). Operator endpoints need `X-Operator-Key`.
+Worker endpoints need an agent token from `POST /v1/tokens` with `scopes: ["mission:work"]`.
+
+### `POST /v1/missions` — operator only
+
+Create a mission. Steps are stored durably, and nothing runs yet. `requires_approval` and
+`allowed_handoffs` are accepted only here (the coordinate route refuses them).
+
+```json
+{"steps": [
+  {"step_id": "a", "required_capability": "deploy", "idempotent": true,
+   "allowed_handoffs": ["review"]},
+  {"step_id": "b", "required_capability": "deploy", "depends_on": ["a"],
+   "requires_approval": true}
+]}
+```
+
+Returns `201` with `mission_id`, `status`, and per-step `assignment_state`.
+
+### `GET /v1/missions/{mission_id}` — operator only
+
+Mission status, version, and each step's latest assignment state and agent.
+
+### `POST /v1/missions/{mission_id}/run` — operator only
+
+Advance the mission once. Dispatches ready steps, applies worker results, delivers answered
+clarifications, applies approved handoffs, and pauses on approval or worker wait. Body:
+optional `{"deadline_seconds": n}`. Returns `200` with `mission`, `succeeded`,
+`waiting_steps`, `failed_steps` (includes waiting steps, as `coordinate` does), and
+`results` (`state`, `error_code`, `error`, `output` for succeeded steps). A `409` means the mission
+has already finished.
+
+### `POST /v1/missions/{mission_id}/cancel` — operator only
+
+Cancel the mission and every open, answered, or accepted request in it.
+
+### `GET /v1/missions/{mission_id}/requests?kind=assignment|clarification|handoff` — operator only
+
+Requests of the mission, in creation order. Payloads are included for the operator;
+worker `output` is not.
+
+### `GET /v1/missions/{mission_id}/requests/{request_id}/history` — operator only
+
+Append-only state history: `seq`, `from_state`, `to_state`, `actor`, `detail`, `created_at`.
+
+### `POST /v1/missions/{mission_id}/requests/{request_id}/answer` — operator only
+
+Answer an open clarification: `{"answer": "text"}`. The answer is applied on the next `run`.
+`409` if the clarification is not open (for example, expired or cancelled).
+
+### `POST /v1/missions/{mission_id}/requests/{request_id}/cancel` — operator only
+
+Cancel an open or answered clarification, or an accepted handoff. Body: optional `{"reason"}`.
+
+### `GET /v1/missions/{mission_id}/steps/{step_id}/assignment` — worker
+
+Returns the caller's own open or latest assignment for this step and its clarification (if
+any). `403` if the step is not assigned to the calling agent.
+
+### `POST /v1/missions/{mission_id}/steps/{step_id}/result` — worker
+
+```json
+{"correlation_id": "r-1", "outcome": "succeeded", "output": "deployed"}
+```
+
+`outcome` is `succeeded` (requires non-empty `output`) or `failed` (optional `error`). Returns
+`201`, or `200` with `replayed: true` for a repeated `correlation_id` and identical body.
+`409` if a clarification or handoff is open for the step.
+
+### `POST /v1/missions/{mission_id}/steps/{step_id}/clarifications` — worker
+
+```json
+{"correlation_id": "q-1", "question": "which region?"}
+```
+
+Pauses the step. Returns `201` (or `200` with `replayed`). `409` if one is already open.
+
+### `POST /v1/missions/{mission_id}/steps/{step_id}/handoffs` — worker
+
+```json
+{"correlation_id": "h-1", "capability": "review", "reason": "needs a second look"}
+```
+
+`capability` must be listed in the step's `allowed_handoffs` (`403` otherwise) and must be
+registered (`400`). The worker never names an agent. A loop returns `409` with
+`details.reason: "loop"`. The Supervisor picks the recipient on the next `run`.
+
+### `GET /v1/approvals/{approval_id}/history`
+
+Every state change of one approval, from the persisted event log.
+
+### `POST /v1/approvals/{approval_id}/cancel` — operator only
+
+Cancel one pending approval. Body: optional `{"reason"}`. A decided, consumed, or expired
+approval is never rewritten; the call returns `409`.
+
+### `POST /v1/approvals/expire` — operator only
+
+Expire every pending approval past its deadline. Returns `{"expired": n}`.
+

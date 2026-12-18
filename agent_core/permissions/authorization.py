@@ -72,6 +72,24 @@ class AuthorizationPolicy:
         # Supervisor
         ("POST", "/v1/supervisor/coordinate"): "supervisor:coordinate",
         ("GET", "/v1/supervisor/roster"): "supervisor:coordinate",
+        # Mission 5: operator-driven missions (require_operator in the handlers).
+        ("POST", "/v1/missions"): "supervisor:coordinate",
+        ("GET", "/v1/missions/{mission_id}"): "supervisor:coordinate",
+        ("POST", "/v1/missions/{mission_id}/run"): "supervisor:coordinate",
+        ("POST", "/v1/missions/{mission_id}/cancel"): "supervisor:coordinate",
+        ("GET", "/v1/missions/{mission_id}/requests"): "supervisor:coordinate",
+        ("GET", "/v1/missions/{mission_id}/requests/{request_id}/history"): "supervisor:coordinate",
+        ("POST", "/v1/missions/{mission_id}/requests/{request_id}/answer"): "supervisor:coordinate",
+        ("POST", "/v1/missions/{mission_id}/requests/{request_id}/cancel"): "supervisor:coordinate",
+        # Mission 5: external worker reports (agent tokens only, bound to the assigned agent).
+        ("GET", "/v1/missions/{mission_id}/steps/{step_id}/assignment"): "mission:work",
+        ("POST", "/v1/missions/{mission_id}/steps/{step_id}/result"): "mission:work",
+        ("POST", "/v1/missions/{mission_id}/steps/{step_id}/clarifications"): "mission:work",
+        ("POST", "/v1/missions/{mission_id}/steps/{step_id}/handoffs"): "mission:work",
+        # Mission 5: approval lifecycle.
+        ("GET", "/v1/approvals/{approval_id}/history"): "tasks:read",
+        ("POST", "/v1/approvals/{approval_id}/cancel"): "operator:admin",
+        ("POST", "/v1/approvals/expire"): "operator:admin",
         # Memory
         ("GET", "/v1/memories"): "memory:read",
         ("GET", "/v1/memories/{memory_id}"): "memory:read",

@@ -788,6 +788,150 @@ ROUTES: tuple[RouteSpec, ...] = (
         auth="operator",
     ),
     _route(
+        "POST",
+        "/v1/missions",
+        "operator only: create an external-worker mission (steps are durable; nothing runs yet)",
+        "missions",
+        auth="operator",
+        body=(
+            B(
+                "steps",
+                "array",
+                "delegated steps (step_id, required_capability, depends_on, "
+                "idempotent, requires_approval, allowed_handoffs)",
+                required=True,
+            ),
+        ),
+        success=(201,),
+    ),
+    _route(
+        "GET",
+        "/v1/missions/{mission_id}",
+        "operator only: mission status and per-step assignment state",
+        "missions",
+        auth="operator",
+    ),
+    _route(
+        "POST",
+        "/v1/missions/{mission_id}/run",
+        "operator only: advance the mission once (dispatch, apply worker reports and answers, "
+        "pause on approval or worker wait); resumes from durable state",
+        "missions",
+        auth="operator",
+        body=(B("deadline_seconds", "number", "optional per-run deadline"),),
+    ),
+    _route(
+        "POST",
+        "/v1/missions/{mission_id}/cancel",
+        "operator only: cancel a mission and every open request in it",
+        "missions",
+        auth="operator",
+    ),
+    _route(
+        "GET",
+        "/v1/missions/{mission_id}/requests",
+        "operator only: clarification, handoff, and assignment records of a mission",
+        "missions",
+        auth="operator",
+        query=(
+            Q(
+                "kind",
+                "Only requests of this kind.",
+                enum=("assignment", "clarification", "handoff"),
+            ),
+        ),
+    ),
+    _route(
+        "GET",
+        "/v1/missions/{mission_id}/requests/{request_id}/history",
+        "operator only: append-only state history of one request",
+        "missions",
+        auth="operator",
+    ),
+    _route(
+        "POST",
+        "/v1/missions/{mission_id}/requests/{request_id}/answer",
+        "operator only: answer an open clarification (applied on the next run)",
+        "missions",
+        auth="operator",
+        body=(B("answer", "string", "answer text, 1-2000 characters", required=True),),
+    ),
+    _route(
+        "POST",
+        "/v1/missions/{mission_id}/requests/{request_id}/cancel",
+        "operator only: cancel an open or answered clarification or an accepted handoff",
+        "missions",
+        auth="operator",
+        body=(B("reason", "string"),),
+    ),
+    _route(
+        "GET",
+        "/v1/missions/{mission_id}/steps/{step_id}/assignment",
+        "worker (agent token, scope mission:work): read this step's assignment and any answer",
+        "missions",
+    ),
+    _route(
+        "POST",
+        "/v1/missions/{mission_id}/steps/{step_id}/result",
+        "worker: report success or failure of the assigned step (idempotent by correlation_id)",
+        "missions",
+        body=(
+            B("correlation_id", "string", "1-128 chars of A-Z a-z 0-9 . _ : -", required=True),
+            B("outcome", "string", "succeeded or failed", required=True),
+            B("output", "string", "required and non-empty when outcome is succeeded"),
+            B("error", "string"),
+        ),
+        success=(200, 201),
+    ),
+    _route(
+        "POST",
+        "/v1/missions/{mission_id}/steps/{step_id}/clarifications",
+        "worker: ask the operator a question; the step pauses until answered (idempotent by "
+        "correlation_id)",
+        "missions",
+        body=(
+            B("correlation_id", "string", required=True),
+            B("question", "string", "1-1000 characters", required=True),
+        ),
+        success=(200, 201),
+    ),
+    _route(
+        "POST",
+        "/v1/missions/{mission_id}/steps/{step_id}/handoffs",
+        "worker: request handoff to a capability listed in the step's allowed_handoffs; the "
+        "Supervisor chooses the recipient (idempotent by correlation_id)",
+        "missions",
+        body=(
+            B("correlation_id", "string", required=True),
+            B("capability", "string", "capability to hand off to", required=True),
+            B("reason", "string", "at most 500 characters"),
+        ),
+        success=(200, 201),
+    ),
+    _route(
+        "GET",
+        "/v1/approvals/{approval_id}/history",
+        "state changes of one approval (requested, decided, consumed, released, cancelled, "
+        "expired)",
+        "approvals",
+    ),
+    _route(
+        "POST",
+        "/v1/approvals/{approval_id}/cancel",
+        "operator only: cancel one pending approval (a decided or expired approval is never "
+        "rewritten)",
+        "approvals",
+        auth="operator",
+        body=(B("reason", "string"),),
+    ),
+    _route(
+        "POST",
+        "/v1/approvals/expire",
+        "operator only: expire every pending approval past its deadline",
+        "approvals",
+        auth="operator",
+    ),
+    _route(
         "GET",
         "/v1/evaluation/report",
         "run behavioral system evaluation over persisted runtime state",
