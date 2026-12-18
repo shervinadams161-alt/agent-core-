@@ -601,3 +601,25 @@ class TestBudgetScopeEndpoint:
         with __import__("pytest").raises(BudgetExceededError) as refused:
             container.budget_ledger.reserve("req_cap_1", tokens=6, scopes=["agent:cap-1"])
         assert refused.value.details["scope_key"] == "agent:cap-1"
+
+
+class TestMissionReviewValidation:
+    def test_missing_reviewer_capability_is_a_validation_error(self, server: ApiServer) -> None:
+        response = _call(
+            server,
+            "POST",
+            "/v1/missions",
+            body={
+                "steps": [{"step_id": "a", "required_capability": "deploy", "idempotent": True}],
+                "decision_policy": {"min_specialists": 1},
+                "review_policy": {
+                    "review_tool": "review.emit",
+                    "reviewer_capability": "missing-reviewer",
+                },
+            },
+            headers=OPERATOR,
+        )
+
+        assert response.status == 400, response.body
+        assert response.body["error"]["code"] == "validation_error"
+        assert response.body["error"]["details"]["field"] == "review_policy.reviewer_capability"

@@ -1,4 +1,10 @@
-# Multi-agent acceptance matrix (Mission 7 audit)
+# Multi-agent acceptance matrix (Mission 7 historical audit + Mission 1 addendum)
+
+> **Historical snapshot:** sections 1–9 describe the Mission 7 audit at commit `bfd3c26`.
+> They are retained as audit evidence, not as current branch status. The Mission 1 addendum at
+> the end records the DAG-review integration completed on 2026-12-18 and supersedes the rows
+> about missing PR #7 integration and missing durable review gates. Current open boundaries are
+> in [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md).
 
 This matrix maps each requirement to the code and tests that back it. It separates what is
 verified at runtime from what is only a library API. It records what is simulated, what runs
@@ -175,3 +181,22 @@ Commits in this branch and their CI workflow results (`ci` workflow: format and 
 **Pre-existing, not changed** (from earlier missions, still true)
 
 - Coordination through `/v1/supervisor/coordinate` runs on the local task runtime and has no approval gate.
+
+## Mission 1 DAG-review addendum (2026-12-18)
+
+The following current-branch results supersede the historical gaps above for review-enabled
+DAG plans:
+
+| Requirement | Current status | Implementation and evidence |
+|---|---|---|
+| DAG plans enter the durable mission lifecycle | **Verified (library/integration)** | `DagReviewCoordinator` calls `MissionService.run`; explicit resume and `mission_scheduler.tick(wait=True)` are covered by `tests/integration/test_dag_review.py`. |
+| Accepted, rejected, waiting, and restarted reviews | **Verified (simulated + SQLite)** | The DAG review integration file covers all four states, including container reconstruction on the same database. |
+| Original-step execution and durable resume | **Verified for checkpoint replay** | Original tasks are preloaded and not replayed; generated review/revision/research work is persisted in the mission trail. This is not a blanket exactly-once external-side-effect guarantee after SIGKILL. |
+| Worker binding and distinct approval ownership | **Verified (library/integration)** | Step-run agent bindings are asserted; sensitive tools use canonical `review.emit` approvals, while policy-required reviews use `delegate:reviewer` approvals without double consumption. |
+| Budgets, deadlines, cancellation, and persistence | **Verified (simulated)** | Terminal `budget_exhausted` propagation, deadline/cancellation cleanup, expect-gate recheck, and durable policy/trail reads are covered. |
+| Review and consensus on durable missions | **Implemented; no longer library-only for the DAG adapter** | `MissionService.run` restores both policies and passes them to `SupervisorAgent.coordinate`; scheduler and operator runs share that path. |
+
+The historical statement that PR #7 integration and durable review gates were absent is closed
+for this adapter. The legacy `/v1/supervisor/coordinate` route still uses the local task runtime
+and does not itself provide an operator approval/resume gate. Live-provider execution, production
+multi-host distribution, and SIGKILL coverage of this specific DAG adapter remain unverified.

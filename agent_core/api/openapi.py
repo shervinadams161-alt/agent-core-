@@ -680,6 +680,16 @@ ROUTES: tuple[RouteSpec, ...] = (
             B("goal_spec", "object", "structured goal understanding"),
             B("success_criteria", "array", "deterministic evaluation criteria"),
             B("require_clarification", "boolean", "fail when goal needs clarification"),
+            B(
+                "decision_policy",
+                "object",
+                "Evidence and consensus policy persisted with the plan.",
+            ),
+            B(
+                "review_policy",
+                "object",
+                "Independent review policy persisted with the plan; requires decision_policy.",
+            ),
         ),
         success=(201,),
     ),
@@ -821,6 +831,17 @@ ROUTES: tuple[RouteSpec, ...] = (
             ),
             B("priority", "integer", "0..100, higher runs first (default 0)"),
             B("deadline_seconds", "number", "missions past this deadline are failed"),
+            B(
+                "decision_policy",
+                "object",
+                "Evidence and consensus policy persisted for every mission advance.",
+            ),
+            B(
+                "review_policy",
+                "object",
+                "Independent reviewer policy persisted for every mission advance; "
+                "requires decision_policy.",
+            ),
         ),
         success=(201,),
     ),
@@ -835,7 +856,8 @@ ROUTES: tuple[RouteSpec, ...] = (
     _route(
         "GET",
         "/v1/missions/{mission_id}",
-        "operator only: mission status and per-step assignment state",
+        "operator only: mission status, durable policies, decision/review/dissent/evidence, "
+        "resolution trail, and original-step assignment state",
         "missions",
         auth="operator",
     ),
@@ -895,7 +917,8 @@ ROUTES: tuple[RouteSpec, ...] = (
     _route(
         "GET",
         "/v1/missions/{mission_id}/steps/{step_id}/assignment",
-        "worker (agent token, scope mission:work): read this step's assignment and any answer",
+        "worker (agent token, scope mission:work): read only this assignment's exact step "
+        "definition (including review/revision input) and any clarification answer",
         "missions",
     ),
     _route(

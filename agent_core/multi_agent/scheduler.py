@@ -28,7 +28,7 @@ from __future__ import annotations
 import concurrent.futures
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -303,6 +303,10 @@ class MissionScheduler:
         try:
             mission = self._store.get(mission_id)
             if mission.status in MissionStatus.TERMINAL:
+                # A crash can land after the mission commits but before its DAG plan
+                # mirror.  Repair that read model without advancing the mission again.
+                if isinstance(mission.state.get("dag"), Mapping):
+                    self._missions.reconcile_dag(mission_id)
                 self._drop(mission_id, token)
                 return
             if mission.status != MissionStatus.ACTIVE:
@@ -462,6 +466,9 @@ class MissionScheduler:
                     )
             except ConflictError:  # moved or already terminal: the next tick decides again
                 continue
+            # The deadline commit is durable; repair linked DAG state and close its
+            # generated tasks/approvals before publishing the read model.
+            self._missions.reconcile_dag(mission_id)
             if self._artifacts is not None:
                 # The mission has ended: its temporary artifact grants end with it.
                 self._artifacts.revoke_scope(mission_id, actor=MemoryActor.operator())

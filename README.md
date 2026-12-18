@@ -318,6 +318,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | provider integration guide (mock + Anthropic + Gemini, adding a provider) |
 | [`docs/GEMINI.md`](docs/GEMINI.md) | Google Gemini / AI Studio setup, key + model config, opt-in real tests, limits, rotation |
 | [`docs/MULTI_AGENT_ACCEPTANCE.md`](docs/MULTI_AGENT_ACCEPTANCE.md) | Mission 7 acceptance matrix: requirements mapped to code and tests, with live-provider and process-level status |
+| [`docs/MISSION1_INTEGRATION_GAP.md`](docs/MISSION1_INTEGRATION_GAP.md) | Mission 1 audit, integration gaps, implementation boundaries and verification status |
 | [`docs/MISSION6_ACCEPTANCE_MATRIX.md`](docs/MISSION6_ACCEPTANCE_MATRIX.md) | Mission 6 matrix: observability, reporting and documentation, each requirement mapped to code, route, test and status |
 | [`docs/DISTRIBUTED_TRANSPORT.md`](docs/DISTRIBUTED_TRANSPORT.md) | durable fenced transport, node bindings, and mission delivery to nodes on one host (local adapter; HTTP node surface, remote storage, and production brokers not built) |
 | [`docs/ROUTING.md`](docs/ROUTING.md) | model routing guide (selection, capabilities, fallback, explanations) |

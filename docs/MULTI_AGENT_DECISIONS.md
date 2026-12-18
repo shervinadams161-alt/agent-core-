@@ -4,9 +4,12 @@ This document describes how the Supervisor decides whether a coordinated mission
 specialist results are acceptable. It covers evidence validation, comparison, conflict
 detection, research rounds, consensus, and the final verdict.
 
-Scope: this is library-level. `SupervisorAgent.coordinate` takes an optional
-`decision_policy`. The HTTP coordination route and the DAG planning executor do not pass
-one, so over HTTP and in planning runs no decision is made. See "Limits" below.
+Scope: the decision engine is a library, integrated into `SupervisorAgent.coordinate`, the
+HTTP coordination route, and durable mission execution. `SupervisorAgent.coordinate` takes an
+optional `decision_policy`; the HTTP route accepts one (or configured defaults), and
+review-enabled DAG plans persist a `decision_policy` plus an optional `review_policy`.
+DAG review missions enter through `MissionService.run`, so their consensus and independent
+review gates survive scheduler-driven resume. See "Limits" below for the remaining boundaries.
 
 ## Problem
 
@@ -202,14 +205,14 @@ histogram `multi_agent_consensus_seconds`.
 | Contradiction and conflict detection | implemented | integrated (`needs_research`) | integrated (in decision record) | `test_multi_agent_decision.py`, `test_multi_agent_decision_lifecycle.py` |
 | Duplicate-source and correlated-voter handling | implemented | integrated | integrated | decision and lifecycle tests |
 | Freshness and quality weighting | implemented | integrated | integrated | `test_multi_agent_decision.py` |
-| Research request for unresolved conflicts | implemented, bounded | integrated (`_decide`; shared budget and approval gate) | not checkpointed; re-run on resume | `test_multi_agent_decision_lifecycle.py` |
+| Research request for unresolved conflicts | implemented, bounded | integrated (`_decide`; shared budget and approval gate) | durable missions checkpoint and replay the research trail; an uncommitted idempotent interruption may be retried | `test_multi_agent_decision_lifecycle.py`, `test_dag_review.py` |
 | Abstention, insufficient evidence, weak evidence | implemented | integrated | integrated | decision tests |
-| Configurable threshold and quorum | implemented | integrated | policy copied into the record, not persisted | threshold-boundary tests |
+| Configurable threshold and quorum | implemented | integrated | policy copied into the record and persisted in durable mission state / DAG `goal_spec` | threshold-boundary and restart tests |
 | Failed and partial specialists | implemented | integrated (`succeeded` follows verdict) | integrated | lifecycle tests |
 | Resume keeps reports and re-evaluates decision | implemented | integrated | integrated (restored reports) | `test_multi_agent_evidence_persistence.py` |
 | Spy proof that Supervisor calls both systems | verified | integrated | n/a | `test_supervisor_really_invokes_evidence_comparison_and_consensus` |
 | HTTP coordination with a decision policy | implemented | integrated (`POST /v1/supervisor/coordinate`) | record in the mission state | `test_decision_integration.py` |
-| DAG planning executor with a decision | implemented | integrated (`result.decision`, `decision_not_accepted`) | policy and decision survive restart | `test_decision_integration.py` |
+| DAG planning executor with a decision and independent review | implemented | integrated (`result.decision`, `decision_not_accepted`; `DagReviewCoordinator` → `MissionService.run`) | policy, decision, review, and resolution trail survive restart | `test_decision_integration.py`, `test_dag_review.py` |
 | Automatic re-evaluation of the disputing specialist | implemented, bounded (`max_resolution_rounds`) | integrated (`_decide` resolution loop) | every round in the trail; replayed on resume | `test_multi_agent_review_lifecycle.py`, `test_review_http.py` |
 | Reviewer roles, capability profiles, and assignment | implemented | integrated (`reviewer_capability`, `target_agent_id`) | review steps in the trail | `test_multi_agent_review.py`, `test_multi_agent_review_lifecycle.py` |
 | Structured review reports (findings, evidence, severity, confidence) | implemented | integrated | integrated (`decision.review`) | `test_multi_agent_review.py` |
@@ -218,10 +221,12 @@ histogram `multi_agent_consensus_seconds`.
 | Weighted reviewer quorum and critical veto | implemented | integrated | integrated | `test_multi_agent_review.py`, `test_review_http.py` |
 | Review disagreement stays explicit (no fabricated agreement) | implemented | integrated | integrated | `test_review_http.py` |
 | Review restart recovery (SQLite, killed process) | implemented | integrated | integrated | `test_review_process.py` (real `os._exit`) |
-| Review budget, deadline, and dispatch limits | implemented | integrated (shared budget tracker) | per-round trail | `test_multi_agent_review_lifecycle.py` |
+| Review budget, deadline, and dispatch limits | implemented | integrated (shared budget tracker) | per-round trail | `test_multi_agent_review_lifecycle.py`, `test_dag_review.py` |
+| DAG review acceptance, rejection, waiting, and restart | implemented | integrated through `MissionService.run` | durable review mission and plan mirror | `test_dag_review.py` |
+| DAG generated-work budget, deadline, and cancellation cleanup | implemented | integrated with canonical tasks and the mission scheduler | terminal plan/mission state and closed generated work | `test_dag_review.py` |
 | Review policies for security or factual accuracy as separate models | **not implemented** (kinds are labels; the reviewer agent decides) | n/a | n/a | none |
 | Reviewer quality calibrated from outcomes | **not implemented** | n/a | n/a | none |
-| Distributed or remote reviewers | **not implemented** (out of scope) | n/a | n/a | none |
+| Separate distributed reviewer pool | **not implemented**; reviewers use the mission's configured executor | n/a | n/a | none |
 | Probabilistic or model-based quality scoring | **not implemented** (quality is rule-based) | n/a | n/a | none |
 
 ## Limits
@@ -232,16 +237,24 @@ histogram `multi_agent_consensus_seconds`.
 - **Resolution is bounded.** At most `max_resolution_rounds` rounds run. A claim that is still
   disputed is escalated, not resolved. A disputed claim with no revisable specialist is escalated
   at once.
-- **Reviewer assignment is static.** Reviewers are picked from the registry by capability. No
-  dynamic selection is done, and no distributed workers are used.
+- **Reviewer assignment is static within the supervisor registry.** Reviewers are picked by
+  capability (or an explicit target); no dynamic agent creation or separate reviewer pool is
+  done. A durable mission with distributed dispatch uses that same executor for reviewer steps.
 - **Quality is rule-based.** Kind, age, and confidence are fixed factors. Confidence is
   the value the specialist reports, and it is not calibrated.
 - **Correlation uses source identifiers.** Two specialists who cite different sources for
   the same underlying fact are not detected as correlated.
-- **Library-level resume does not persist the policy.** Mission-level resume restores the
-  `decision_policy` and `review_policy` from the mission state.
-- **Research is re-run on resume.** Research rounds are not checkpointed. They run again
-  after a restart, so a research capability must be safe to repeat.
+- **Policy persistence depends on the entry point.** A bare library call does not persist a
+  policy by itself. Durable missions restore `decision_policy` and `review_policy` from their
+  checkpoint; DAG plans also store them in `goal_spec`.
+- **Durable research rounds are replayed from the trail.** A recorded round is not dispatched
+  again after restart. An interrupted round that never committed may be retried only under the
+  existing idempotency and bounded-round rules; a bare, uncheckpointed library call has no such
+  durability guarantee.
+- **Capability-based steps do not promise distinct workers.** Two independent steps with the
+  same capability may select the same agent. When a decision needs independent specialists,
+  use distinct capabilities or explicit `agent_id` targets. The decision layer collapses
+  multiple outcomes from one agent rather than counting them as independent votes.
 - **Expertise is static metadata.** It is not learned from outcomes.
 - Sequence and matrix describe the library behaviour verified by the tests above; they do
   not describe a live provider run.

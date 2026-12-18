@@ -7,6 +7,7 @@ scheduler's timing are covered by the mission scheduler tests.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import Any
 
@@ -15,7 +16,9 @@ import pytest
 from agent_core.agents.service import RegisterAgentRequest
 from agent_core.bootstrap import Container
 from agent_core.errors import ValidationError
+from agent_core.multi_agent.decision import DecisionPolicy
 from agent_core.multi_agent.durable import MissionStatus
+from agent_core.multi_agent.review import ReviewPolicy
 from agent_core.planning.spec import PlanStatus, StepRunStatus
 
 
@@ -56,7 +59,9 @@ def _worker(c: Container, name: str, capability: str) -> None:
     )
 
 
-def _plan(c: Container, name: str, steps: list[dict[str, Any]], *, mode: str = "mission") -> Any:
+def _plan(
+    c: Container, name: str, steps: list[dict[str, Any]], *, mode: str = "mission", **kwargs: Any
+) -> Any:
     for step in steps:
         if step.get("capability"):
             safe = step["capability"].replace(".", "-")
@@ -69,6 +74,7 @@ def _plan(c: Container, name: str, steps: list[dict[str, Any]], *, mode: str = "
         agent_id=agent_id,
         session_id=session_id,
         execution_mode=mode,
+        **kwargs,
     )
 
 
@@ -361,6 +367,129 @@ def test_plan_deadline_fails_the_mission_and_mirrors_to_the_plan(
     assert c.planning.get_plan(plan.id).status is PlanStatus.FAILED
     runs = {r.step_id: r for r in c.plan_store.list_step_runs(plan.id, plan.revision)}
     assert runs["slow"].status is StepRunStatus.FAILED
+
+
+def _structured_report(value: str, sources: list[str]) -> str:
+    return json.dumps(
+        {
+            "stance": "agree",
+            "conclusion": value,
+            "evidence": [
+                {
+                    "claim_key": "market",
+                    "value": value,
+                    "kind": "fact",
+                    "sources": sources,
+                    "confidence": 1.0,
+                    "age_days": 1.0,
+                }
+            ],
+            "rationale": "structured evidence",
+        }
+    )
+
+
+def _review_result(conclusion: str, stance: str, sources: list[str]) -> str:
+    return json.dumps(
+        {
+            "type": "review",
+            "kind": "factual",
+            "stance": stance,
+            "reviewed_conclusion": conclusion,
+            "confidence": 0.9,
+            "findings": [],
+            "evidence": [
+                {
+                    "claim_key": "market",
+                    "value": conclusion,
+                    "kind": "fact",
+                    "sources": sources,
+                    "confidence": 1.0,
+                    "age_days": 1.0,
+                }
+            ],
+            "recommendations": [],
+            "rationale": "independent check",
+        }
+    )
+
+
+def _policy_plan(c: Container, name: str, stance: str) -> tuple[Any, str]:
+    c.agents.register(
+        RegisterAgentRequest(name=f"reviewer-{name}", capabilities=frozenset({"reviewer"}))
+    )
+    decision = DecisionPolicy(min_specialists=2, min_voters=2, min_sources_per_key=1)
+    review = ReviewPolicy(
+        reviewers_per_kind=1,
+        quorum=1,
+        reviewer_capability="reviewer",
+        max_resolution_rounds=0,
+    )
+    created = _plan(
+        c,
+        name,
+        [
+            _step("first", capability="echo.first"),
+            _step("second", capability="echo.second"),
+        ],
+        decision_policy=decision,
+        review_policy=review,
+    )
+    plan = c.planning.get_plan(created.id)
+    c.mission_plan_bridge.start(plan, trace_id=name)
+    mission_id = c.mission_plan_bridge.mission_id(plan.id, plan.revision)
+    assert mission_id is not None
+    rows = c.mission_requests.list_for_mission(mission_id, kind="assignment")
+    by_step = {row["step_id"]: row for row in rows}
+    for step_id, sources in (("first", ["a1", "a2"]), ("second", ["b1", "b2"])):
+        _report_open(
+            c,
+            mission_id,
+            step_id,
+            by_step[step_id]["agent_id"],
+            _structured_report("X", sources),
+        )
+    c.missions.run(mission_id)
+    review_rows = [
+        row
+        for row in c.mission_requests.list_for_mission(mission_id, kind="assignment")
+        if row["step_id"].startswith("review-") and row["state"] == "open"
+    ]
+    assert len(review_rows) == 1
+    reviewer = review_rows[0]
+    _report_open(
+        c,
+        mission_id,
+        reviewer["step_id"],
+        reviewer["agent_id"],
+        _review_result("X", stance, ["independent-1", "independent-2"]),
+    )
+    c.missions.run(mission_id)
+    return c.planning.get_plan(plan.id), mission_id
+
+
+def test_mission_plan_preserves_policies_and_approved_review(container: Container) -> None:
+    c = container
+    plan, mission_id = _policy_plan(c, "policy-approved", "approve")
+    assert plan.status is PlanStatus.COMPLETED
+    assert plan.result["decision"]["accepted"] is True
+    assert plan.result["review_status"] == "approved"
+    mission = c.missions.get(mission_id)
+    assert mission["decision_policy"]["min_specialists"] == 2
+    assert mission["review_policy"]["reviewer_capability"] == "reviewer"
+    assert mission["decision"]["review"]["status"] == "approved"
+    assert plan.goal_spec["decision_policy"]["min_voters"] == 2
+    assert plan.goal_spec["review_policy"]["quorum"] == 1
+
+
+def test_mission_plan_rejected_review_never_completes(container: Container) -> None:
+    c = container
+    plan, mission_id = _policy_plan(c, "policy-rejected", "reject")
+    assert plan.status is PlanStatus.FAILED
+    assert plan.error["code"] == "decision_not_accepted"
+    assert plan.result["decision"]["accepted"] is False
+    assert plan.result["review_status"] == "rejected"
+    assert c.missions.mission(mission_id).status == MissionStatus.FAILED
 
 
 def test_concurrent_starts_for_one_revision_create_exactly_one_mission(

@@ -669,6 +669,16 @@ def build_container(
         clock=clock,
         logger=log,
         registry=tool_registry,
+        mission_service=missions,
+    )
+    # Scheduler ticks reconstruct the same generated-step executor after a restart.
+    from .planning.dag_review import DagReviewCoordinator
+
+    missions.set_dag_executor_factory(
+        lambda mission: DagReviewCoordinator(dag_executor).executor_for_mission(mission)
+    )
+    missions.set_dag_mirror(
+        lambda mission_id: DagReviewCoordinator(dag_executor).mirror_mission(mission_id)
     )
     mission_plan_bridge = MissionPlanBridge(
         db=db,

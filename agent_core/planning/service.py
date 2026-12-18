@@ -44,6 +44,8 @@ from ..events.contracts import Event, EventType
 from ..ids import plan_id as new_plan_id
 from ..models import Agent, AgentStatus, TaskStatus
 from ..multi_agent.decision import DecisionPolicy
+from ..multi_agent.durable import MissionStatus
+from ..multi_agent.review import ReviewPolicy
 from ..observability.logging import JsonLogger, get_logger
 from ..providers.router import ModelRouter
 from ..runtime.base import ExecutionReport
@@ -738,12 +740,23 @@ class PlanningService:
         allow_delegation: bool = True,
         require_clarification: bool = False,
         decision_policy: DecisionPolicy | None = None,
+        review_policy: ReviewPolicy | None = None,
     ) -> PlanRecord:
         goal = self._validate_goal(goal)
-        if decision_policy is not None and decision_policy.research_capability is not None:
-            # Research rounds run only on supervisor coordination, not on the plan path.
+        if review_policy is not None and decision_policy is None:
             raise ValidationError(
-                "decision_policy.research_capability is not supported for plans",
+                "review_policy requires a decision_policy", details={"field": "review_policy"}
+            )
+        if (
+            decision_policy is not None
+            and decision_policy.research_capability is not None
+            and review_policy is None
+        ):
+            # Decision-only plans retain the historical refusal.  A review-enabled
+            # plan can resolve missing evidence through the supervisor's bounded
+            # research lifecycle; its generated steps use the canonical task runtime.
+            raise ValidationError(
+                "decision_policy.research_capability requires review_policy on plans",
                 details={"field": "decision_policy.research_capability"},
             )
         if goal_spec is not None and not isinstance(goal_spec, Mapping):
@@ -863,17 +876,27 @@ class PlanningService:
                 "max_plan_seconds must be in (0, 604800]",
                 details={"field": "max_plan_seconds"},
             )
-        if decision_policy is not None and not any(step.capability for step in proposal.steps):
+        if decision_policy is not None and not any(
+            step.capability or (execution_mode == "dag" and step.agent_id)
+            for step in proposal.steps
+        ):
             # Evidence and consensus compare specialist outputs; with no delegated step
             # there is nothing to decide, so refuse rather than report a fake decision.
+            # DAG explicit-agent targets are delegated steps too. Mission mode retains
+            # its capability-only contract and is rejected by MissionPlanBridge.
             raise ValidationError(
-                "decision_policy needs at least one delegated step (a step with a capability)",
+                "decision_policy needs at least one delegated step "
+                "(a capability, or agent_id on a DAG plan)",
                 details={"field": "decision_policy"},
             )
         goal_document = understanding.to_dict()
         if decision_policy is not None:
             # Persisted with the plan's goal document so every run and resume uses it.
             goal_document["decision_policy"] = decision_policy.to_dict()
+        if review_policy is not None:
+            # Mission-backed plans and direct DAG execution both read this same durable
+            # policy; a resume cannot silently bypass independent review.
+            goal_document["review_policy"] = review_policy.to_dict()
         if success_criteria_checks is not None:
             if not isinstance(success_criteria_checks, Sequence) or isinstance(
                 success_criteria_checks, str | bytes
@@ -1423,6 +1446,27 @@ class PlanningService:
             if refreshed is None:
                 raise NotFoundError("plan not found", details={"plan_id": plan.id})
             return refreshed
+        if plan.execution_mode == "dag" and plan.goal_spec.get("review_policy") is not None:
+            # A DAG review mission owns generated review/revision/research tasks.  Cancel
+            # it through MissionService so those tasks and approvals are closed too.
+            dag = getattr(self._executor, "_dag", None)
+            missions = getattr(dag, "_mission_service", None)
+            if missions is not None:
+                from .dag_review import DagReviewCoordinator
+
+                review_id = DagReviewCoordinator.coordination_id(plan)
+                try:
+                    mission = missions.mission(review_id)
+                except NotFoundError:
+                    mission = None
+                if mission is not None:
+                    if mission.status not in MissionStatus.TERMINAL:
+                        missions.cancel(review_id, actor=actor)
+                    else:
+                        missions.reconcile_dag(review_id)
+                    refreshed = self._store.get(plan.id)
+                    if refreshed is not None and refreshed.status in TERMINAL_PLAN_STATUSES:
+                        return refreshed
         task_updated = self._executor.cancel_task(
             plan, reason=reason, actor=actor, trace_id=trace_id
         )

@@ -355,15 +355,45 @@ is passed as the delegation deadline. The following outcomes are distinguished:
   error code `unknown_outcome`, not `delegation_failed`.
 * A step waiting for approval is not counted as a failure.
 
+Capability-only steps are independently selected and are **not guaranteed to use distinct
+agents**. If two steps must represent independent specialists, give them distinct capabilities
+or explicit `agent_id` targets. The decision layer collapses repeated outcomes from one agent
+instead of counting them as two votes.
+
 The delegation semantics are described in
 [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md#failure-and-recovery-rules).
 
+## Review-enabled DAG execution
+
+A DAG plan with `review_policy` keeps its original steps as canonical tasks. After those
+steps reach a durable terminal checkpoint, `DagReviewCoordinator` preloads their outcomes and
+creates or resumes a deterministic review mission through `MissionService.run`. Only the
+supervisor-generated review, revision, and research steps are executed by the generated-work
+executor; original successful steps are not run again. `MissionScheduler` can advance the
+same mission after an operator run, and its reconciliation mirrors the mission state back to
+the plan.
+
+The plan becomes `waiting_approval` while generated work needs an approval, and resumes after
+the approval is decided. Accepted decisions plus approved reviews complete the plan;
+rejection, unresolved review, or another terminal review error fails it. Expect gates are
+rechecked when a checkpoint is consumed. Terminal budget errors such as `budget_exhausted`
+are preserved rather than replaced by `decision_not_accepted/no_quorum`. Cancellation and
+deadline finalization close generated tasks and pending approvals as well as the mission.
+
+Research on a DAG plan requires a `review_policy`; otherwise it is refused during plan
+validation. DAG decision/review steps may target either a capability or an explicit
+`agent_id`; the all-delegated `execution_mode = "mission"` contract still requires a
+capability on every step. Generated revisions are allowed only for steps marked
+`idempotent`, and a non-idempotent original step is never revised after an external effect
+may have occurred.
+
 ## Mission-backed execution (`execution_mode = "mission"`)
 
-`execution_mode = "mission"` runs a plan as **one durable mission** through
-`MissionService`, and the `MissionScheduler` is the only thing that advances it. It
-is an explicit opt-in. `sequential` and `dag` plans are unchanged and do not use a
-mission.
+`execution_mode = "mission"` runs an all-delegated plan as **one durable mission** through
+`MissionService`, and the `MissionScheduler` is the only thing that advances it. It is an
+explicit opt-in. Ordinary `sequential` and `dag` plans do not use this mission bridge; the
+separate review-enabled DAG flow above uses `MissionService` only for its generated review
+lifecycle.
 
 Status: **implemented and HTTP-integrated** (create, execute, status, cancel) and
 **process-tested** (SIGKILL, restart, cross-process duplicate prevention). Code:

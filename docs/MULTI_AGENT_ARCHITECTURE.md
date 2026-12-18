@@ -130,8 +130,8 @@ structural only: they do not judge truth or quality. A worker never approves its
 result as the only check, because the supervisor applies the contract and the
 verifier independently.
 
-*Not implemented:* a separate independent reviewer agent, and model-assisted quality
-judgement.
+*Not implemented:* model-assisted quality judgement. Independent review is implemented as
+separately selected reviewer steps; see [Independent review and conflict resolution](#independent-review-and-conflict-resolution-mission-2).
 
 ## Communication
 
@@ -214,12 +214,15 @@ the artifact store.
   including failover and handoff. A refusal is recorded as `budget_exhausted` and happens
   before any executor is called. The reserved capacity slot is released. The counters are
   stored in the mission state, so a resumed mission keeps its spend.
-* Token and cost budgets for supervisor delegation are *not implemented*. Worker
-  executors return text and do not report usage, so there is nothing trustworthy to
-  meter at this layer. Token and cost enforcement applies to planning runs through
-  `PlanBudget` (see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md)), and to model calls
-  through the existing `BudgetLedger`.
-* Model routing per delegated step is *not implemented*.
+* The generic `SupervisorAgent.coordinate` delegation budget counts dispatches and attempts;
+  a custom worker executor does not report token/cost usage to that layer. Canonical runtime
+  model calls use the existing `BudgetLedger`, and planning runs additionally use `PlanBudget`
+  (see [`PLANNING_ENGINE.md`](PLANNING_ENGINE.md)). The all-delegated
+  `execution_mode = "mission"` bridge maps only the plan time limit; review-enabled DAG execution retains the
+  DAG executor's plan-budget checks for original and generated work.
+* Per-step model routing is implemented through `DelegatedStep.model_policy` and the configured
+  `ModelRouter`; it fails closed when no compatible route is available. It is not a dynamic
+  provider-selection or agent-creation system.
 
 ## Human-in-the-loop
 
@@ -344,13 +347,23 @@ Without a policy, `coordinate` behaves as before, and no consensus is claimed.
   what the caller re-sends.
 * Plans (`execution_mode: dag`) accept `decision_policy`. It is stored in `goal_spec` and evaluated
   by `DagPlanExecutor` through the same `evaluate_decision`. A completed plan with a non-accepted
-  decision fails with `decision_not_accepted`. Research is refused on plans in this release.
+  decision fails with `decision_not_accepted`. A DAG plan with `review_policy` additionally stores
+  the review policy and runs its generated review/revision/research lifecycle through
+  `MissionService.run`; research is refused on a DAG plan without that review policy.
 * Unsupported evidence, missing specialists (`no_report` for plain-text output), abstentions,
   conflicts, and dissent stay in the decision payload. Plain text is never evidence.
 * Limits: research runs through the runtime's budget admission and approval gate, and fails closed
   when either refuses. `coordinate_runtime` does not apply `DelegationApprovalGate`, so
   approval-gated steps fail closed over HTTP. The HTTP path uses the local task runtime, not
   external workers.
+
+For review-enabled DAG plans, `planning/dag_review.py` is the adapter between durable
+`plan_steps` rows and the supervisor checkpoint. It does not re-execute original tasks. The
+review mission stores the original results, decision/review policies, and resolution trail;
+`MissionService.run` and `MissionScheduler` share that lifecycle. Generated canonical tasks
+use the DAG executor's budget, deadline, approval, and expect-gate handling. Terminal review
+errors are mirrored to the plan, including `budget_exhausted`, cancellation, and deadline
+cleanup.
 
 ## Metrics
 
@@ -451,21 +464,23 @@ specialists whose latest report names a disputed key. The loop stops when the de
 are approved, when `max_resolution_rounds` is reached, or when a round changes nothing.
 
 Each round is committed to the mission trail with its submissions, exclusions, and revisions.
-Restart replays recorded rounds and runs an interrupted round again. Review policy is stored with
-the mission state. See [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md) for the rules and the
-acceptance matrix.
+Restart replays recorded rounds; only an interrupted, uncommitted idempotent round may be
+retried under the existing recovery rules. Review policy is stored with the mission state. See
+[`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md) for the rules and the acceptance matrix.
 
 Over HTTP, `review_policy` needs a `decision_policy` and a `review_tool`. A disputed or unreviewed
 decision returns `409` with `review_status` and the unresolved claim keys.
 
 ## Known gaps
 
-See [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md) for the full list. The
-main ones: no model-assisted selection, no dynamic agent selection, no distributed reviewers, no
-token or cost budget at the supervisor, and the new capabilities
-(approval gates, clarification and handoff, resume, shared memory, artifacts, and
-consensus) are library-level. Over HTTP, a coordination is durable and budgeted, but a
-client cannot resume, gate, answer, or hand off a step.
+See [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md) for the full list. The main ones are
+no model-assisted selection or dynamic agent creation, no distributed reviewer pool, and no
+trustworthy token/cost metering from an arbitrary custom worker executor. Approval gates,
+clarification/handoff, durable resume, shared memory, artifacts, consensus, and independent
+review are implemented on their respective library, HTTP, durable-mission, and DAG-review paths;
+they are not all exposed by the legacy `/v1/supervisor/coordinate` request. In particular, that
+legacy route does not provide operator controls to resume, gate, answer, or hand off a step;
+use the durable mission and task-approval APIs for those operations.
 
 ## Mission 5: external workers, clarifications, handoffs, approvals over HTTP
 

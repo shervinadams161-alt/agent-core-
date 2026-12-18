@@ -12,19 +12,33 @@ from __future__ import annotations
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from ..agents.service import RegisterAgentRequest
 from ..clock import format_iso
-from ..errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
+from ..errors import (
+    ConfigurationError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
 from ..events.contracts import Event, EventType
 from ..memory.permissions import MemoryActor
+from ..models import TaskStatus
 from ..observability.mission_metrics import MissionMetrics
 from ..persistence.database import SqliteDatabase
 from .approval_gate import DelegationApprovalGate
-from .contracts import AwaitingWorker, DelegatedStep, TerminalDelegationError
+from .contracts import (
+    AgentRole,
+    AwaitingWorker,
+    DelegatedStep,
+    OutputContract,
+    TerminalDelegationError,
+)
 from .decision import DecisionPolicy, parse_report
 from .durable import Mission, MissionStatus, MissionStore, StaleMissionVersion, canonical_json
 from .requests import (
@@ -40,6 +54,7 @@ from .requests import (
     OPEN,
     MissionRequestStore,
 )
+from .review import ReviewPolicy
 from .schedule import enqueue, shift
 
 UNKNOWN_OUTCOME = "unknown_outcome"
@@ -57,11 +72,24 @@ def serialize_step(step: DelegatedStep) -> dict[str, Any]:
         "idempotent": bool(step.idempotent),
         "requires_approval": bool(step.requires_approval),
         "deadline_seconds": step.deadline_seconds,
+        "required_role": step.required_role.value if step.required_role is not None else None,
+        "target_agent_id": step.target_agent_id,
+        "output_contract": (
+            {
+                "min_chars": step.output_contract.min_chars,
+                "max_chars": step.output_contract.max_chars,
+                "required_substrings": list(step.output_contract.required_substrings),
+                "json_object_keys": list(step.output_contract.json_object_keys),
+            }
+            if step.output_contract is not None
+            else None
+        ),
         "model_policy": dict(step.model_policy) if step.model_policy is not None else None,
     }
 
 
 def deserialize_step(data: dict[str, Any]) -> DelegatedStep:
+    output_contract = data.get("output_contract")
     return DelegatedStep(
         step_id=data["step_id"],
         required_capability=data["required_capability"],
@@ -70,8 +98,22 @@ def deserialize_step(data: dict[str, Any]) -> DelegatedStep:
         required_tool=data.get("required_tool"),
         depends_on=tuple(data.get("depends_on") or ()),
         idempotent=bool(data.get("idempotent", False)),
-        requires_approval=bool(data.get("requires_approval", False)),
+        output_contract=(
+            OutputContract(
+                min_chars=int(output_contract.get("min_chars", 1)),
+                max_chars=int(output_contract.get("max_chars", 200_000)),
+                required_substrings=tuple(output_contract.get("required_substrings") or ()),
+                json_object_keys=tuple(output_contract.get("json_object_keys") or ()),
+            )
+            if isinstance(output_contract, dict)
+            else None
+        ),
         deadline_seconds=data.get("deadline_seconds"),
+        required_role=(
+            AgentRole(str(data["required_role"])) if data.get("required_role") else None
+        ),
+        requires_approval=bool(data.get("requires_approval", False)),
+        target_agent_id=data.get("target_agent_id"),
         model_policy=data.get("model_policy"),
     )
 
@@ -115,22 +157,47 @@ class MissionDispatch:
         self._steps = steps
         self._actor = actor
         self._max_redispatch = max_redispatch
+        # Original graph steps plus supervisor-generated review/revision/research steps.
+        # The parent mission reads only its original step ids; internal definitions are
+        # still persisted so an external reviewer can use the authenticated worker API.
+        self._defined_step_ids = set(steps)
         # Grants read access to artifacts for a worker before it is dispatched.
         self._share = share
         # When set, opening an assignment also enqueues its delivery to a node, atomically.
         self._distributed = distributed
 
+    def register_step(self, step: DelegatedStep) -> None:
+        """Make a supervisor-generated step available to the durable dispatcher.
+
+        The supervisor calls this immediately before execution.  No worker code runs here;
+        the definition is committed with the assignment in ``_open``.
+        """
+        self._steps[step.step_id] = step
+
     def _open(self, step_id: str, agent_id: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+        step = self._steps.get(step_id)
+        if step is None:
+            raise TerminalDelegationError(
+                f"step {step_id!r} was not registered with the mission dispatcher",
+                code="step_not_registered",
+            )
+        definition = None if step_id in self._defined_step_ids else serialize_step(step)
         if self._distributed is None:
             return self._requests.open_assignment(
-                self._mission_id, step_id, agent_id, actor=self._actor, payload=payload
+                self._mission_id,
+                step_id,
+                agent_id,
+                actor=self._actor,
+                payload=payload,
+                definition=definition,
             )
         return self._distributed.open_assignment(
             mission_id=self._mission_id,
-            step=self._steps[step_id],
+            step=step,
             agent_id=agent_id,
             actor=self._actor,
             payload=payload,
+            definition=definition,
         )
 
     def _grant_inputs(self, payload: Any, agent_id: str) -> dict[str, Any]:
@@ -168,7 +235,12 @@ class MissionDispatch:
         agent_id = candidate.agent_id  # the executor receives the AgentProfile
         mid = self._mission_id
         req = self._requests
-        step = self._steps[step_id]
+        step = self._steps.get(step_id)
+        if step is None:
+            raise TerminalDelegationError(
+                f"step {step_id!r} was not registered with the mission dispatcher",
+                code="step_not_registered",
+            )
         assignment = req.latest_assignment(mid, step_id)
         if assignment is None:
             grant = self._grant_inputs(payload, agent_id)
@@ -340,6 +412,53 @@ class MissionService:
         self._missions = mission_store
         self._new_id = id_factory
         self._distributed = distributed
+        self._dag_executor_factory: Callable[[Any], Any] | None = None
+        self._dag_mirror: Callable[[str], None] | None = None
+
+    def set_dag_executor_factory(self, factory: Callable[[Any], Any] | None) -> None:
+        """Configure the canonical-task executor used by linked DAG review missions."""
+        self._dag_executor_factory = factory
+
+    def set_dag_mirror(self, mirror: Callable[[str], None] | None) -> None:
+        """Configure plan read-model repair for scheduler-driven DAG missions."""
+        self._dag_mirror = mirror
+
+    def reconcile_dag(self, mission_id: str) -> None:
+        """Repair a linked plan mirror without advancing a terminal mission."""
+        mission = self._missions.get(mission_id)
+        if not isinstance(mission.state.get("dag"), Mapping):
+            return
+        if mission.status in (MissionStatus.CANCELLED, MissionStatus.FAILED):
+            self._cancel_gate_task(mission_id)
+        if self._dag_mirror is not None:
+            self._dag_mirror(mission_id)
+
+    def _cancel_gate_task(self, mission_id: str) -> None:
+        """Close approvals attached to a DAG mission's supervisor gate context."""
+        row = self._db.query_one(
+            "SELECT task_id FROM mission_gate_contexts WHERE mission_id = ?", (mission_id,)
+        )
+        if row is None:
+            return
+        task_id = str(row["task_id"])
+        self._approvals.cancel_pending_for_task(task_id, actor="system")
+        try:
+            task = self._tasks.get(task_id)
+        except NotFoundError:
+            return
+        if task.status not in (
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+            TaskStatus.TIMED_OUT,
+        ):
+            with suppress(ConflictError):
+                # A concurrent worker/runtime transition is already authoritative.
+                self._tasks.cancel(
+                    task_id,
+                    reason=f"mission {mission_id} ended",
+                    actor="system",
+                )
 
     @property
     def distributed(self) -> Any | None:
@@ -361,8 +480,12 @@ class MissionService:
         *,
         trace_id: str,
         decision_policy: DecisionPolicy | None = None,
+        review_policy: ReviewPolicy | None = None,
         priority: int = 0,
         deadline_seconds: float | None = None,
+        mission_id: str | None = None,
+        checkpoint_state: Mapping[str, Any] | None = None,
+        dag: Mapping[str, Any] | None = None,
     ) -> str:
         step_list = list(steps)
         if isinstance(priority, bool) or not isinstance(priority, int) or not 0 <= priority <= 100:
@@ -383,30 +506,54 @@ class MissionService:
                 "mission capacity reached; retry after active missions finish",
                 details={"max_active_missions": self._max_active},
             )
+        if review_policy is not None and decision_policy is None:
+            raise ValidationError("review_policy requires a decision_policy")
         if not step_list or len(step_list) > MAX_STEPS:
             raise ValidationError(f"steps must contain 1-{MAX_STEPS} entries")
         ids = [s.step_id for s in step_list]
         if len(set(ids)) != len(ids):
             raise ValidationError("step ids must be unique")
         self._supervisor.plan_team(step_list)  # validates graph, capabilities, and depends_on
-        mission_id = f"mis_{self._new_id()}"
-        state: dict[str, Any] = {"step_ids": ids, "schema_version": 2}
+        mission_id = mission_id or f"mis_{self._new_id()}"
+        state: dict[str, Any] = (
+            dict(checkpoint_state)
+            if checkpoint_state is not None
+            else {"step_ids": ids, "schema_version": 2}
+        )
+        state.setdefault("step_ids", ids)
+        state.setdefault("schema_version", 2)
+        if dag is not None:
+            state["dag"] = dict(dag)
         if decision_policy is not None:
             # Stored with the mission so every run decides with the same policy.
             state["decision_policy"] = decision_policy.to_dict()
-        self._missions.create(trace_id=trace_id, state=state, mission_id=mission_id)
-        now = self._clock()
-        deadline_at = shift(now, deadline_seconds) if deadline_seconds is not None else None
-        with self._db.transaction() as conn:
-            for step in step_list:
-                conn.execute(
-                    "INSERT INTO mission_steps (mission_id, step_id, definition_json) VALUES "
-                    "(?, ?, ?)",
-                    (mission_id, step.step_id, canonical_json(serialize_step(step))),
-                )
-            # Due now: the scheduler advances it without an operator calling run.
-            enqueue(conn, mission_id, now=now, priority=priority, deadline_at=deadline_at)
-        if any(step.requires_approval for step in step_list):
+        if review_policy is not None:
+            # Keep the review policy in the same durable resolution document used by the
+            # supervisor.  Resume therefore cannot silently drop or change the gate.
+            state["resolution"] = {
+                "review_policy": review_policy.to_dict(),
+                "trail": [],
+            }
+        # The mission row, its immutable step definitions, and its schedule row are one
+        # unit of work.  In particular, do not expose an active mission before enqueue:
+        # MissionScheduler._sweep() may otherwise insert the same schedule row first and
+        # make this create fail with a UNIQUE constraint error.
+        with self._db.transaction():
+            self._missions.create(trace_id=trace_id, state=state, mission_id=mission_id)
+            now = self._clock()
+            deadline_at = shift(now, deadline_seconds) if deadline_seconds is not None else None
+            with self._db.transaction() as conn:
+                for step in step_list:
+                    conn.execute(
+                        "INSERT INTO mission_steps (mission_id, step_id, definition_json) VALUES "
+                        "(?, ?, ?)",
+                        (mission_id, step.step_id, canonical_json(serialize_step(step))),
+                    )
+                # Due now: the scheduler advances it without an operator calling run.
+                enqueue(conn, mission_id, now=now, priority=priority, deadline_at=deadline_at)
+        if dag is not None or any(step.requires_approval for step in step_list):
+            # Generated DAG steps may need a supervisor gate for policy-only approval;
+            # sensitive canonical tools instead declare runtime-owned approval.
             self._create_gate_context(mission_id)
         self._m.event("created")
         self._emit_lifecycle(EventType.MISSION_CREATED, mission_id, trace_id, {"steps": len(ids)})
@@ -469,6 +616,8 @@ class MissionService:
         )
 
     def steps(self, mission_id: str) -> dict[str, DelegatedStep]:
+        mission = self._missions.get(mission_id)
+        original_ids = set(mission.state.get("step_ids") or ())
         rows = self._db.query_all(
             "SELECT step_id, definition_json FROM mission_steps WHERE mission_id = ? ORDER BY "
             "rowid",
@@ -478,21 +627,44 @@ class MissionService:
             raise NotFoundError("mission not found", details={"mission_id": mission_id})
         import json
 
-        return {r["step_id"]: deserialize_step(json.loads(r["definition_json"])) for r in rows}
+        # Review/revision/research definitions share this table for worker API access,
+        # but they are not new nodes in the parent mission graph.
+        return {
+            r["step_id"]: deserialize_step(json.loads(r["definition_json"]))
+            for r in rows
+            if r["step_id"] in original_ids
+        }
 
     def step_definition(self, mission_id: str, step_id: str) -> DelegatedStep:
-        steps = self.steps(mission_id)
-        if step_id not in steps:
-            raise NotFoundError("step not found", details={"step_id": step_id})
-        return steps[step_id]
+        # Unlike ``steps()``, this includes supervisor-generated review/revision/research
+        # definitions so their assigned workers can use the same authenticated routes.
+        self._missions.get(mission_id)
+        import json
 
-    def run(self, mission_id: str, *, deadline_seconds: float | None = None) -> Any:
+        row = self._db.query_one(
+            "SELECT definition_json FROM mission_steps WHERE mission_id = ? AND step_id = ?",
+            (mission_id, step_id),
+        )
+        if row is None:
+            raise NotFoundError("step not found", details={"step_id": step_id})
+        return deserialize_step(json.loads(row["definition_json"]))
+
+    def run(
+        self,
+        mission_id: str,
+        *,
+        deadline_seconds: float | None = None,
+        executor: Any | None = None,
+    ) -> Any:
         """Advance a mission once. Every run continues the durable mission row."""
         # One advancer per mission in this process (the scheduler and an operator run can
         # overlap). Other processes are still guarded by the version check in _run.
         with self._mission_lock(mission_id):
-            report = self._run(mission_id, deadline_seconds=deadline_seconds)
+            report = self._run(mission_id, deadline_seconds=deadline_seconds, executor=executor)
             self._settle(mission_id)
+            mission = self._missions.get(mission_id)
+            if executor is None and isinstance(mission.state.get("dag"), Mapping):
+                self.reconcile_dag(mission_id)
         self.publish(mission_id)
         return report
 
@@ -543,39 +715,66 @@ class MissionService:
         if self._missions.get(mission_id).status in MissionStatus.TERMINAL:
             self._artifacts.revoke_scope(mission_id, actor=MemoryActor.operator())
 
-    def _run(self, mission_id: str, *, deadline_seconds: float | None = None) -> Any:
-        steps = self.steps(mission_id)
+    def _run(
+        self,
+        mission_id: str,
+        *,
+        deadline_seconds: float | None = None,
+        executor: Any | None = None,
+    ) -> Any:
         mission = self._missions.get(mission_id)
         if mission.status in MissionStatus.TERMINAL:
             raise ConflictError(
                 "mission has already finished",
                 details={"mission_id": mission_id, "status": mission.status},
             )
+        steps = self.steps(mission_id)
         # Workers enter the roster only through AgentService; this grants their routes.
         self._supervisor.sync_workers(self._agents)
-        dispatch = MissionDispatch(
-            mission_id=mission_id,
-            requests=self._requests,
-            registry=self._supervisor.registry,
-            steps=steps,
-            max_redispatch=self._max_redispatch,
-            share=self._share_for(mission_id),
-            distributed=self._distributed,
-            metrics=self._m.registry,
+        dag = mission.state.get("dag")
+        if isinstance(dag, Mapping):
+            if executor is None:
+                if self._dag_executor_factory is None:
+                    raise ConfigurationError("DAG review executor is not configured")
+                executor = self._dag_executor_factory(mission)
+        else:
+            executor = MissionDispatch(
+                mission_id=mission_id,
+                requests=self._requests,
+                registry=self._supervisor.registry,
+                steps=steps,
+                max_redispatch=self._max_redispatch,
+                share=self._share_for(mission_id),
+                distributed=self._distributed,
+                metrics=self._m.registry,
+            )
+        # Read the exact policies from durable state.  Both operator runs and scheduler
+        # ticks therefore enter the same supervisor decision/review lifecycle, and a
+        # restart cannot silently turn review off.
+        raw_decision = mission.state.get("decision_policy")
+        decision_policy = (
+            DecisionPolicy.from_dict(raw_decision) if isinstance(raw_decision, Mapping) else None
+        )
+        resolution = mission.state.get("resolution")
+        raw_review = resolution.get("review_policy") if isinstance(resolution, Mapping) else None
+        review_policy = (
+            ReviewPolicy.from_dict(raw_review) if isinstance(raw_review, Mapping) else None
         )
         # The mission row exists from ``create``; every run continues it durably. The background
         # scheduler may advance the same mission at the same moment. Its write wins the CAS and
-        # this run resumes from the fresh row. Every step is idempotent, so a retry is safe.
+        # this run resumes from the fresh row.
         for attempt in range(1, _RUN_ATTEMPTS + 1):
             try:
                 return self._supervisor.coordinate(
                     list(steps.values()),
-                    dispatch,
+                    executor,
                     coordination_id=mission_id,
                     resume_mission_id=mission_id,
                     approval_gate=self._approval_gate(mission_id),
                     deadline_seconds=deadline_seconds,
                     trace_id=mission.trace_id,
+                    decision_policy=decision_policy,
+                    review_policy=review_policy,
                 )
             except StaleMissionVersion:
                 if attempt == _RUN_ATTEMPTS:
@@ -607,6 +806,8 @@ class MissionService:
             )
             # A cancelled mission is never due again.
             self._db.execute("DELETE FROM mission_schedule WHERE mission_id = ?", (mission_id,))
+        if isinstance(mission.state.get("dag"), Mapping):
+            self.reconcile_dag(mission_id)
         self._settle(mission_id)
         self._m.mission_status(MissionStatus.CANCELLED)
         self._emit_lifecycle(
@@ -636,15 +837,29 @@ class MissionService:
                     "lease_expires_at": latest.get("lease_expires_at") if latest else None,
                 }
             )
+        resolution = mission.state.get("resolution")
+        resolution = dict(resolution) if isinstance(resolution, Mapping) else {}
+        decision = mission.state.get("decision")
         return {
             "mission_id": mission.mission_id,
             "trace_id": mission.trace_id,
             "status": mission.status,
             "version": mission.version,
             "steps": assignments,
-            # The policy the mission decides with, exactly as stored (None if it has none).
+            # Policies and the complete decision/review trail are durable operator state.
+            # They contain evidence references and reviewer outcomes, never credential payloads.
             "decision_policy": mission.state.get("decision_policy"),
-            "decision": mission.state.get("decision"),
+            "review_policy": resolution.get("review_policy"),
+            "decision": decision,
+            "consensus_accepted": (
+                decision.get("consensus_accepted") if isinstance(decision, Mapping) else None
+            ),
+            "review_status": (
+                (decision.get("review") or {}).get("status")
+                if isinstance(decision, Mapping) and isinstance(decision.get("review"), Mapping)
+                else None
+            ),
+            "resolution": resolution,
         }
 
 

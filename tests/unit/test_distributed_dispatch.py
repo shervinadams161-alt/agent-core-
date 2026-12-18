@@ -93,6 +93,8 @@ def test_run_enqueues_one_delivery_keyed_by_the_assignment(world: _World) -> Non
     assert message["state"] == "ready"
     assert message["body"]["idempotency_key"] == assignment["request_id"]
     assert message["body"]["agent_id"] == world.a
+    assert message["body"]["definition"]["step_id"] == "s"
+    assert message["body"]["definition"]["required_capability"] == "deploy"
     # Re-enqueueing the same assignment is deduplicated.
     assert (
         world.transport.enqueue("mission.steps", {}, message_id=assignment["request_id"]) is False
@@ -133,6 +135,35 @@ def test_delivery_carries_only_the_grant_made_for_its_agent(world: _World) -> No
     # The payload is the assignment's own grant (no other agent's references appear here).
     assert world.assignment(delivery.mission_id)["agent_id"] == world.a
     assert delivery.payload == world.assignment(delivery.mission_id)["payload"]
+    assert delivery.definition["step_id"] == "s"
+    assert delivery.definition["payload"] == {}
+
+
+def test_generated_review_delivery_contains_its_own_definition(world: _World) -> None:
+    from agent_core.multi_agent.missions import serialize_step
+
+    mid = world.mission()
+    review = DelegatedStep(
+        step_id="review-r0-factual-0",
+        required_capability="review",
+        payload={"review": {"conclusion": "X", "kind": "factual"}},
+        idempotent=True,
+        target_agent_id=world.b,
+    )
+    world.dispatch.open_assignment(
+        mission_id=mid,
+        step=review,
+        agent_id=world.b,
+        actor="supervisor",
+        payload={},
+        definition=serialize_step(review),
+    )
+    world.node("node-b", bind=[world.b])
+    (delivery,) = world.lease("node-b")
+    assert delivery.step_id == review.step_id
+    assert delivery.definition == serialize_step(review)
+    assert delivery.definition["payload"]["review"]["conclusion"] == "X"
+    assert "deploy" not in delivery.definition["payload"]
 
 
 def test_unbound_node_cannot_commit_a_result(world: _World) -> None:

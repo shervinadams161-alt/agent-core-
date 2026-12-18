@@ -1,24 +1,26 @@
 # Remaining Limitations & Honest Scope
 
-1. **GitHub Branch / Push**: Work was performed on extracted branch archives in an offline sandbox without outbound internet or `git push` access; changes are packaged for review and push to a new branch (never `main`).
+1. **Branch / delivery scope**: Work is on `arena/6b47cc6e-agent-core`, branched from `d71cb8bb5b39e9b86f9ec790dcd09403ba6b3390`. This document does not claim that the branch is merged into `main`; remote CI status must be checked for the actual commit.
 2. **Live Provider Verification**: `AnthropicProvider` and `GeminiProvider` live API calls were **NOT EXECUTED** (`SKIPPED` in offline CI) because outbound network and real API credentials are unavailable in this environment.
 3. **Process/Container Sandboxing**: Tool and extension execution runs in-process with `ToolIdempotencyStore` and `ToolHealthMonitor`, not inside OS-level containers/seccomp/cgroups.
 4. **Distributed Multi-Node Workers**: `WorkflowEngine` and `TaskWorker` use bounded local concurrency (`ThreadPoolExecutor` + SQLite), not a multi-node distributed broker.
    - Mission steps can be delivered to bound worker nodes on one host through the durable transport (`docs/DISTRIBUTED_TRANSPORT.md`). Not built: HTTP node endpoints, a remote artifact store, a production broker or shared database, and multi-host tests.
 5. **Encryption at Rest**: SQLite persistence relies on OS filesystem protections rather than application-level database encryption.
-6. **Multi-agent: not implemented** (see [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md)):
-   - model-assisted quality judgement in review (review kinds are labels; reviewer agents judge, and the engine does not use a model);
-   - dynamic agent selection and distributed reviewers (reviewers are picked from the registry by capability, on one host);
-   - conflict resolution beyond the bounded review rounds (`max_resolution_rounds`, at most 3): a claim still disputed after them is escalated, not resolved; see [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md));
-   - model-assisted agent selection and per-step model routing;
-   - token and cost budgets enforced at the supervisor (planning runs have `PlanBudget`; the supervisor budget counts dispatches and attempts only);
-   - peer-to-peer messaging beyond the request and reply pattern (clarification and handoff are worker-signalled, not peer chat);
-   - automatic attachment of artifacts or shared-memory entries to worker payloads.
-7. **Multi-agent: implemented, but limited to the library API unless stated**:
-   - durable missions with checkpoints and resume, supervisor budgets, approval gates, clarification and handoff, shared memory, artifacts, consensus, and metrics are implemented and tested;
-   - over HTTP, coordinations are durable, budgeted, and metered, and step fields are validated strictly. Gates, resume, clarification answers, handoff, shared memory, and artifacts are **not** exposed over HTTP;
+6. **Multi-agent: remaining limitations** (see [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md)):
+   - model-assisted quality judgement in review (review kinds are labels; reviewer agents judge, and the engine does not use a model for that judgement);
+   - dynamic agent creation and a distributed reviewer pool (reviewers are selected from the local registry by capability);
+   - conflict resolution beyond bounded review rounds (`max_resolution_rounds`, at most 3): a claim still disputed after them is escalated, not resolved; see [`MULTI_AGENT_DECISIONS.md`](MULTI_AGENT_DECISIONS.md);
+   - model-assisted agent selection remains optional; per-step model routing is implemented only when a `ModelRouter` is configured and fails closed otherwise;
+   - arbitrary custom worker executors do not report trustworthy token/cost usage to the generic supervisor budget. Canonical runtime model calls use `BudgetLedger`; DAG original and generated tasks use `PlanBudget`;
+   - capability-only steps may share a worker. Distinct capabilities or explicit `agent_id` targets are required when independent specialist votes are intended;
+   - peer-to-peer messaging beyond the request/reply pattern (clarification and handoff are worker-signalled, not peer chat);
+   - automatic attachment of artifacts or shared-memory entries to worker payloads is not a general feature.
+7. **Multi-agent: implemented paths and their boundaries**:
+   - durable missions with checkpoints and resume, supervisor budgets, approval gates, clarification and handoff, shared memory, artifacts, consensus, independent review, and metrics have library and integration coverage;
+   - `POST /v1/supervisor/coordinate` supports decision/review policies and durable coordination, but does not expose operator controls to resume, gate, answer, or hand off a step. Durable mission routes and task approvals provide their respective worker/approval lifecycles;
+   - review-enabled DAG plans enter `MissionService.run` through `DagReviewCoordinator`; original DAG tasks are checkpointed and preloaded, while generated review/revision/research work uses the canonical runtime and scheduler;
    - a worker that raises a clarification or handoff signal must do so before any external side effect. The supervisor cannot verify this;
-   - the resume path is tested with explicitly constructed crash states. No test kills a real worker process mid-step;
+   - durable resume has both constructed crash-state tests and process coverage on the all-delegated mission path. The DAG-review restart test rebuilds a container on the same database; it is not a SIGKILL test of that specific adapter;
    - missions and checkpoints are removed only by an explicit `MissionStore.prune` call. Nothing schedules it, so growth continues until an operator or job calls it. Pruning is limited to terminal missions and does not preserve an audit trail beyond metrics;
    - `MemoryService` enforces namespace membership for namespaced `SHARED` records on `get` and `search`, but only when the gate is injected. A `SHARED` record with no namespace binding is readable by any agent;
    - approval gates consume an approval at the commit point, just before the worker runs. A failure before the worker starts restores it. A worker that started and then failed leaves it consumed, and a release refused after expiry also leaves it consumed. The expiry branch of the release has no direct test.
@@ -26,8 +28,9 @@
 
 ## Mission-backed plan limitations (Mission 1)
 
-Scope: `execution_mode = "mission"` only. Full detail is in
-[`LIMITATIONS.md`](LIMITATIONS.md#mission-backed-plan-limitations-mission-1).
+Scope: the all-delegated `execution_mode = "mission"` bridge. Review-enabled DAG plans use the
+separate adapter and the boundaries in [`LIMITATIONS.md`](LIMITATIONS.md#review-enabled-dag-plans).
+Full detail is in [`LIMITATIONS.md`](LIMITATIONS.md#mission-backed-plan-limitations-mission-1).
 
 1. **Opt-in, all-delegated.** Mixed plans are refused. Use `dag` for mixed plans.
 2. **No replan or revise of a mission plan** while it is executing. Dynamic replanning
@@ -37,9 +40,14 @@ Scope: `execution_mode = "mission"` only. Full detail is in
 4. **At-least-once dispatch.** Exactly-once external effects need a worker-side
    idempotency key that the external system enforces. The platform does not provide one.
 5. **Approval expiry on the mission path is not tested end to end.**
-6. **One intermittent decision-integration failure** (`test_plain_text_step_output_is_not_evidence_on_a_plan`)
-   failed once in a full-suite run and passed on rerun. Not reproduced; the likely cause is
-   shared selector state, not confirmed.
+6. **DAG review restart boundary.** The DAG-review test rebuilds a container on the same SQLite
+   database and covers explicit/scheduler resume; it does not claim a SIGKILL test of that
+   adapter. Original-step exactly-once external effects still depend on canonical task
+   identity and worker idempotency.
+7. **Intermittent decision/DAG test failure, not root-caused.** An earlier full-suite run and
+   an import-order probe failed intermittently (including duplicate specialist ids, missing
+   reviewers, and `decision_not_accepted/no_quorum`). Repeated focused runs and fresh-container
+   probes have not reproduced it; shared selector/capacity state remains only a hypothesis.
 
 ## Reasoning and planning limitations (PR #7)
 

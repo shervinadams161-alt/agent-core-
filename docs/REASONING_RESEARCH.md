@@ -1,7 +1,7 @@
 # Reasoning and Agent Architecture Research
 
-**Research date:** 2026-12-17 (UTC)  
-**Scope:** Review of Agent Core at `d71cb8bb5b39e9b86f9ec790dcd09403ba6b3390` and primary engineering sources available in the sandbox.  
+**Research date:** 2026-12-17 (UTC)
+**Scope:** Review of Agent Core at `d71cb8bb5b39e9b86f9ec790dcd09403ba6b3390` and primary engineering sources available in the sandbox.
 **Network note:** This environment permits outbound access to GitHub, npm, and PyPI hosts only. Google Search and direct access to OpenAI/Anthropic/Google documentation sites, arXiv, and paper hosts were therefore not available. I used the projects' primary GitHub documentation/source and their links to original papers. The ReAct paper link below is a bibliographic reference surfaced by its authors' implementation repository, not a claim that the paper host was fetched here.
 
 ## Sources

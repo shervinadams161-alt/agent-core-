@@ -58,6 +58,7 @@ from ..sessions.service import SessionService
 from ..tasks.approvals import ApprovalService
 from ..tasks.plan import UnresolvedReferenceError, resolve_arguments
 from ..tasks.service import TaskService
+from ..tasks.step_gates import evaluate_expectations
 from .budget import BudgetUsage, PlanBudget, budget_from_record, usage_from_invocations
 from .evaluation import evaluate_plan
 from .graph import PlanGraph
@@ -164,6 +165,7 @@ class DagPlanExecutor:
         logger: JsonLogger | None = None,
         replan_callback: Any | None = None,
         registry: Any | None = None,
+        mission_service: Any | None = None,
     ) -> None:
         self._store = store
         self._tasks = tasks
@@ -175,6 +177,7 @@ class DagPlanExecutor:
         self._verifier = verifier
         self._registry = registry
         self._resolver = resolver
+        self._mission_service = mission_service
         self._limits = limits or PlanningLimits()
         self._supervisor = supervisor
         self._model_invocations = model_invocations
@@ -796,7 +799,31 @@ class DagPlanExecutor:
             raise ConflictError("plan scheduler exceeded its execution bound")
 
         runs = {run.step_id: run for run in self._store.list_step_runs(plan.id, plan.revision)}
-        if any(run.status is StepRunStatus.WAITING_APPROVAL for run in runs.values()):
+        review = None
+        if plan.goal_spec.get("review_policy") is not None and all(
+            run.status in _TERMINAL_RUN for run in runs.values()
+        ):
+            # Original tasks are already checkpointed.  The adapter preloads their
+            # outcomes into the supervisor and executes only generated review work.
+            from .dag_review import DagReviewCoordinator
+
+            review = DagReviewCoordinator(self).run(
+                plan,
+                runs,
+                budget=budget,
+                trace_id=trace_id,
+                actor=actor,
+            )
+            if review is not None and not review.waiting and review.decision is None:
+                raise ConflictError(
+                    "review lifecycle finished without a decision",
+                    details={"plan_id": plan.id, "mission_id": review.mission_id},
+                )
+        if review is not None and review.error is not None and not review.waiting:
+            final_status = PlanStatus.FAILED
+        elif any(run.status is StepRunStatus.WAITING_APPROVAL for run in runs.values()) or (
+            review is not None and review.waiting
+        ):
             final_status = PlanStatus.WAITING_APPROVAL
         elif all(
             run.status in (StepRunStatus.SUCCEEDED, StepRunStatus.SKIPPED) for run in runs.values()
@@ -812,6 +839,7 @@ class DagPlanExecutor:
             reports=reports,
             tool_executions=tool_executions,
             trace_id=trace_id,
+            review=review,
         )
 
     # -- step execution --------------------------------------------------------
@@ -1038,6 +1066,7 @@ class DagPlanExecutor:
                     required_capability=step.capability or "",
                     payload={},
                     required_tool=step.tool,
+                    idempotent=step.idempotent,
                 )
             ],
             _worker,
@@ -1143,6 +1172,7 @@ class DagPlanExecutor:
         budget: PlanBudget,
         trace_id: str | None,
         actor: str,
+        persist_run: bool = True,
     ) -> _StepOutcome:
         if session.agent_id != agent.id:
             raise _PreflightError("session does not belong to the target agent")
@@ -1211,7 +1241,8 @@ class DagPlanExecutor:
                     started_at=run.started_at or now,
                     updated_at=now,
                 )
-                self._store.update_step_run(linked, expected_status=run.status.value)
+                if persist_run:
+                    self._store.update_step_run(linked, expected_status=run.status.value)
                 return _StepOutcome(step.id, linked)
             if task.status in (
                 TaskStatus.SUCCEEDED,
@@ -1229,6 +1260,7 @@ class DagPlanExecutor:
                         updated_at=now,
                     ),
                     task,
+                    step=step,
                 )
                 if task.status is TaskStatus.WAITING_APPROVAL:
                     approval = self._approvals.pending_for_task(task.id)
@@ -1236,7 +1268,8 @@ class DagPlanExecutor:
                         synced,
                         approval_id=approval.id if approval is not None else run.approval_id,
                     )
-                self._persist_run(synced)
+                if persist_run:
+                    self._persist_run(synced)
                 return _StepOutcome(step.id, synced)
             started = replace(
                 run,
@@ -1249,9 +1282,18 @@ class DagPlanExecutor:
                 updated_at=now,
                 error=None,
             )
-            self._store.update_step_run(started, expected_status=run.status.value)
-            outcome = self._execute_task(plan, step, started, trace_id=trace_id, actor=actor)
-            self._persist_run(outcome.run)
+            if persist_run:
+                self._store.update_step_run(started, expected_status=run.status.value)
+            outcome = self._execute_task(
+                plan,
+                step,
+                started,
+                trace_id=trace_id,
+                actor=actor,
+                persist_run=persist_run,
+            )
+            if persist_run:
+                self._persist_run(outcome.run)
             return outcome
 
     def _resume_step(
@@ -1263,6 +1305,7 @@ class DagPlanExecutor:
         budget: PlanBudget,
         trace_id: str | None,
         actor: str,
+        persist_run: bool = True,
     ) -> _StepOutcome:
         if run.task_id is None:
             raise _PreflightError("step is missing its task linkage")
@@ -1272,11 +1315,18 @@ class DagPlanExecutor:
             TaskStatus.TIMED_OUT,
             TaskStatus.CANCELLED,
         ):
-            synced = self._sync_from_task(run, task)
+            synced = self._sync_from_task(run, task, step=step)
         else:
             with budget.hold(f"{step.id}:resume"):
-                return self._execute_task(plan, step, run, trace_id=trace_id, actor=actor)
-        if synced.status is not run.status:
+                return self._execute_task(
+                    plan,
+                    step,
+                    run,
+                    trace_id=trace_id,
+                    actor=actor,
+                    persist_run=persist_run,
+                )
+        if synced.status is not run.status and persist_run:
             self._persist_run(synced)
         return _StepOutcome(step.id, synced)
 
@@ -1288,6 +1338,7 @@ class DagPlanExecutor:
         *,
         trace_id: str | None,
         actor: str,
+        persist_run: bool = True,
     ) -> _StepOutcome:
         if run.task_id is None:
             raise _PreflightError("step is missing its task linkage")
@@ -1324,7 +1375,8 @@ class DagPlanExecutor:
                         ended_at=self._clock.now(),
                         updated_at=self._clock.now(),
                     )
-                    self._persist_run(failed)
+                    if persist_run:
+                        self._persist_run(failed)
                     return _StepOutcome(step.id, failed, last_report, tool_executions)
                 retry_releases += 1
                 self._tasks.retry(task_id, actor=actor, trace_id=trace_id)
@@ -1335,7 +1387,7 @@ class DagPlanExecutor:
                     TaskStatus.TIMED_OUT,
                     TaskStatus.CANCELLED,
                 ):
-                    synced = self._sync_from_task(run, task)
+                    synced = self._sync_from_task(run, task, step=step)
                     return _StepOutcome(step.id, synced, last_report, tool_executions)
             try:
                 capacity = self._tasks.wait_for_agent_capacity(
@@ -1379,7 +1431,7 @@ class DagPlanExecutor:
                     TaskStatus.TIMED_OUT,
                     TaskStatus.CANCELLED,
                 ):
-                    synced = self._sync_from_task(run, task)
+                    synced = self._sync_from_task(run, task, step=step)
                     return _StepOutcome(step.id, synced, last_report, tool_executions)
                 raise
             if last_report is not None:
@@ -1388,7 +1440,7 @@ class DagPlanExecutor:
             else:  # pragma: no cover - runtime always returns a report
                 task = self._tasks.get(task_id)
             if task.status is TaskStatus.SUCCEEDED:
-                synced = self._sync_from_task(run, task)
+                synced = self._sync_from_task(run, task, step=step)
                 return _StepOutcome(step.id, synced, last_report, tool_executions)
             if task.status is TaskStatus.WAITING_APPROVAL:
                 approval = self._approvals.pending_for_task(task.id)
@@ -1408,11 +1460,12 @@ class DagPlanExecutor:
                     error=dict(task.error) if task.error else None,
                     updated_at=self._clock.now(),
                 )
-                self._persist_run(synced)
+                if persist_run:
+                    self._persist_run(synced)
                 run = synced
                 continue
             if task.status in (TaskStatus.FAILED, TaskStatus.TIMED_OUT, TaskStatus.CANCELLED):
-                synced = self._sync_from_task(run, task)
+                synced = self._sync_from_task(run, task, step=step)
                 return _StepOutcome(step.id, synced, last_report, tool_executions)
         raise AssertionError("unreachable")
 
@@ -1450,14 +1503,35 @@ class DagPlanExecutor:
             outputs[dependency] = run.output
         return outputs
 
-    def _sync_from_task(self, run: PlanStepRun, task: Any) -> PlanStepRun:
+    def _sync_from_task(
+        self, run: PlanStepRun, task: Any, step: PlanStep | None = None
+    ) -> PlanStepRun:
         now = self._clock.now()
+        if step is None:
+            plan = self._store.get(run.plan_id)
+            if plan is not None:
+                step = next((item for item in plan.steps if item.id == run.step_id), None)
         if task.status is TaskStatus.SUCCEEDED:
             output: Any = None
             result = task.result if isinstance(task.result, dict) else {}
             outputs = result.get("outputs")
             if isinstance(outputs, list) and outputs:
                 output = outputs[0]
+            # Reconciliation must not trust a status alone.  A durable output that
+            # violates the original gate is a deterministic failure, even if a crash
+            # or an external writer left the canonical task marked SUCCEEDED.
+            if step is not None:
+                violation = evaluate_expectations(step.expect, output)
+                if violation is not None:
+                    return replace(
+                        run,
+                        status=StepRunStatus.FAILED,
+                        output=output,
+                        error=violation.to_error(),
+                        attempts=task.attempt,
+                        ended_at=now,
+                        updated_at=now,
+                    )
             return replace(
                 run,
                 status=StepRunStatus.SUCCEEDED,
@@ -1522,6 +1596,16 @@ class DagPlanExecutor:
                 and metadata.get("plan_revision") == plan.revision
             ):
                 task_ids.add(task.id)
+        # Generated review/revision tasks carry the same durable plan metadata but do
+        # not have original plan_steps rows. Include them in the plan's usage snapshot;
+        # otherwise their provider spend would be invisible to the budget guard.
+        for task in self._tasks.list():
+            metadata = task.metadata if isinstance(task.metadata, dict) else {}
+            if (
+                metadata.get("plan_id") == plan.id
+                and metadata.get("plan_revision") == plan.revision
+            ):
+                task_ids.add(task.id)
         return tuple(sorted(task_ids))
 
     def _current_revision_usage(self, plan: PlanRecord) -> BudgetUsage:
@@ -1560,6 +1644,7 @@ class DagPlanExecutor:
         reports: list[ExecutionReport],
         tool_executions: list[dict[str, Any]],
         trace_id: str | None,
+        review: Any = None,
     ) -> tuple[PlanRecord, ExecutionReport | None]:
         self._refresh_budget_usage(plan, budget)
         plan = self._update_plan_budget(plan, budget)
@@ -1570,8 +1655,14 @@ class DagPlanExecutor:
             evaluated_at=now,
             criteria=plan.goal_spec.get("success_criteria_checks"),
         )
-        failure_error: dict[str, Any] | None = None
-        decision = self._plan_decision(plan, runs, status, trace_id=trace_id)
+        failure_error: dict[str, Any] | None = (
+            review.error if review is not None and review.error is not None else None
+        )
+        decision = (
+            review.decision
+            if review is not None
+            else self._plan_decision(plan, runs, status, trace_id=trace_id)
+        )
         if status is PlanStatus.COMPLETED:
             overrun = budget.exceeded()
             if overrun is not None:
@@ -1603,6 +1694,30 @@ class DagPlanExecutor:
             result_payload = {"evaluation": evaluation.to_dict()}
         if decision is not None:
             result_payload = {**(result_payload or {}), "decision": decision.to_dict()}
+        if review is not None:
+            result_payload = {
+                **(result_payload or {}),
+                "review_mission_id": review.mission_id,
+                "review_waiting": review.waiting,
+                "resolution": review.resolution,
+            }
+            review_payload = decision.review if decision is not None else None
+            result_payload["review_status"] = (
+                review_payload.get("status") if isinstance(review_payload, dict) else None
+            )
+        pending_approval_id = None
+        if status is PlanStatus.WAITING_APPROVAL:
+            if review is not None and review.pending_approval_id is not None:
+                pending_approval_id = review.pending_approval_id
+            else:
+                pending_approval_id = next(
+                    (
+                        run.approval_id
+                        for run in runs.values()
+                        if run.status is StepRunStatus.WAITING_APPROVAL and run.approval_id
+                    ),
+                    None,
+                )
         updated = replace(
             plan,
             status=status,
@@ -1614,18 +1729,7 @@ class DagPlanExecutor:
                 else failure_error or self._plan_error(runs, status)
             ),
             result=result_payload,
-            pending_approval_id=(
-                next(
-                    (
-                        run.approval_id
-                        for run in runs.values()
-                        if run.status is StepRunStatus.WAITING_APPROVAL and run.approval_id
-                    ),
-                    None,
-                )
-                if status is PlanStatus.WAITING_APPROVAL
-                else None
-            ),
+            pending_approval_id=pending_approval_id,
         )
         if not self._store.save(
             updated, expected_revision=plan.revision, expected_updated_at=plan.updated_at
@@ -1706,7 +1810,7 @@ class DagPlanExecutor:
         if not raw or status not in (PlanStatus.COMPLETED, PlanStatus.FAILED):
             return None
         policy = DecisionPolicy.from_dict(raw)
-        specialists = [step for step in plan.steps if step.capability]
+        specialists = [step for step in plan.steps if step.capability or step.agent_id is not None]
         if not specialists:
             return None
         outcomes: list[SpecialistOutcome] = []

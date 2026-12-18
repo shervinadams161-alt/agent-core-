@@ -16,7 +16,9 @@ are wired to the canonical `AgentService`, `SessionService`, `TaskService`, and
   `max_concurrent`, and does not reset failure history. Repeated syncs are idempotent.
 * Service-discovered agents default to `max_concurrent=1`
   (`service_max_concurrent`). Two delegated steps to the same agent therefore run one
-  after the other. This is the capacity limit working, not a stall.
+  after the other. This is the capacity limit working, not a stall. Capability-based
+  steps are not guaranteed to receive distinct agents; use distinct capabilities or
+  explicit `agent_id` targets when independent specialist votes are required.
 
 ## Canonical runtime delegation
 

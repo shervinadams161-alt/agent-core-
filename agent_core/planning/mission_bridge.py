@@ -25,7 +25,9 @@ from typing import Any
 from ..clock import Clock, format_iso
 from ..errors import ConflictError, NotFoundError, ValidationError
 from ..multi_agent.contracts import DelegatedStep, DelegationState
+from ..multi_agent.decision import DecisionPolicy
 from ..multi_agent.durable import MissionStatus
+from ..multi_agent.review import ReviewPolicy
 from .spec import PlanRecord, PlanStatus, PlanStep, PlanStepRun, StepRunStatus
 
 MISSION_MODE = "mission"
@@ -94,9 +96,10 @@ class MissionPlanBridge:
                     payload={"tool": step.tool, "arguments": dict(step.arguments)},
                     required_tool=step.tool or None,
                     depends_on=tuple(step.depends_on),
-                    # Fail closed: a non-idempotent step is never re-dispatched after a worker
-                    # has started it, because the external effect may already have happened.
-                    idempotent=False,
+                    # Fail closed by default: a non-idempotent step is never re-dispatched
+                    # after a worker has started it, because the external effect may already
+                    # have happened.  Callers must explicitly declare safe idempotency.
+                    idempotent=step.idempotent,
                     requires_approval=requires_approval,
                     target_agent_id=step.agent_id,
                 )
@@ -129,9 +132,21 @@ class MissionPlanBridge:
             mission_id = self.mission_id(plan.id, plan.revision)
             if mission_id is None:
                 self._seed_step_runs(plan)
+                raw_decision = plan.goal_spec.get("decision_policy")
+                raw_review = plan.goal_spec.get("review_policy")
+                decision_policy = (
+                    DecisionPolicy.from_dict(raw_decision)
+                    if isinstance(raw_decision, dict)
+                    else None
+                )
+                review_policy = (
+                    ReviewPolicy.from_dict(raw_review) if isinstance(raw_review, dict) else None
+                )
                 mission_id = self._missions.create(
                     self._delegated(plan),
                     trace_id=trace_id or f"plan:{plan.id}",
+                    decision_policy=decision_policy,
+                    review_policy=review_policy,
                     deadline_seconds=self._remaining_seconds(plan),
                 )
                 self._db.execute(
@@ -237,17 +252,38 @@ class MissionPlanBridge:
                 self._store.update_step_run(new, expected_status=current.status.value)
 
         status, error = _plan_state(mission.status, derived.values(), mission.state)
-        if status != plan.status or error != plan.error:
-            updated = replace(plan, status=status, error=error, updated_at=now)
+        decision = mission.state.get("decision")
+        resolution = mission.state.get("resolution")
+        result = dict(plan.result or {})
+        if isinstance(decision, dict):
+            result["decision"] = decision
+            result["consensus_accepted"] = decision.get("consensus_accepted")
+            review = decision.get("review")
+            result["review_status"] = review.get("status") if isinstance(review, dict) else None
+            result["resolution_rounds"] = (
+                review.get("resolution_rounds") if isinstance(review, dict) else None
+            )
+        if isinstance(resolution, dict):
+            result["resolution"] = resolution
+        if result:
+            result["mission_id"] = mission_id
+        if status != plan.status or error != plan.error or result != (plan.result or {}):
+            updated = replace(
+                plan,
+                status=status,
+                error=error,
+                result=result or None,
+                updated_at=now,
+            )
             if not self._store.save(
                 updated, expected_revision=plan.revision, expected_updated_at=plan.updated_at
             ):
                 raise ConflictError(
                     f"plan {plan.id} changed concurrently", details={"plan_id": plan.id}
                 )
-        result = self._store.get(plan.id)
-        assert result is not None
-        return result
+        stored: PlanRecord | None = self._store.get(plan.id)
+        assert stored is not None
+        return stored
 
     def _derive_run(
         self,
@@ -343,10 +379,57 @@ def _plan_state(
     mission_state: dict[str, Any],
 ) -> tuple[PlanStatus, dict[str, Any] | None]:
     if mission_status == MissionStatus.COMPLETED:
+        # The mission is normally the authority and only completes after an accepted
+        # decision.  Keep this mirror fail-closed as well: a legacy/inconsistent row can
+        # never turn a rejected, disputed, or unreviewed policy-backed plan into success.
+        decision = mission_state.get("decision")
+        resolution = mission_state.get("resolution")
+        review_policy = resolution.get("review_policy") if isinstance(resolution, dict) else None
+        gated = isinstance(mission_state.get("decision_policy"), dict) or bool(review_policy)
+        if gated:
+            accepted = isinstance(decision, dict) and decision.get("accepted") is True
+            consensus = isinstance(decision, dict) and decision.get("consensus_accepted") is True
+            review = decision.get("review") if isinstance(decision, dict) else None
+            review_ok = not review_policy or (
+                isinstance(review, dict) and review.get("status") == "approved"
+            )
+            if not accepted or not consensus or not review_ok:
+                reasons = decision.get("reasons", ()) if isinstance(decision, dict) else ()
+                verdict = (
+                    decision.get("verdict", "missing_decision")
+                    if isinstance(decision, dict)
+                    else "missing_decision"
+                )
+                return PlanStatus.FAILED, {
+                    "code": "decision_not_accepted",
+                    "message": "; ".join(str(item) for item in reasons) or str(verdict),
+                    "verdict": str(verdict),
+                }
         return PlanStatus.COMPLETED, None
     if mission_status == MissionStatus.CANCELLED:
         return PlanStatus.CANCELLED, None
     if mission_status == MissionStatus.FAILED:
+        decision = mission_state.get("decision")
+        resolution = mission_state.get("resolution")
+        review_policy = resolution.get("review_policy") if isinstance(resolution, dict) else None
+        gated = isinstance(mission_state.get("decision_policy"), dict) or bool(review_policy)
+        if gated and isinstance(decision, dict):
+            review = decision.get("review")
+            review_ok = not review_policy or (
+                isinstance(review, dict) and review.get("status") == "approved"
+            )
+            if (
+                decision.get("accepted") is not True
+                or decision.get("consensus_accepted") is not True
+                or not review_ok
+            ):
+                reasons = decision.get("reasons", ())
+                verdict = str(decision.get("verdict") or "missing_decision")
+                return PlanStatus.FAILED, {
+                    "code": "decision_not_accepted",
+                    "message": "; ".join(str(item) for item in reasons) or verdict,
+                    "verdict": verdict,
+                }
         failed = [run for run in runs if run.status is StepRunStatus.FAILED]
         code = (
             failed[0].error.get("code", "delegation_failed")

@@ -344,6 +344,92 @@ class DecisionRecord:
             "policy": dict(self.policy),
         }
 
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> DecisionRecord:
+        """Restore a durable decision without re-running evidence or consensus.
+
+        This is the inverse of :meth:`to_dict`; malformed checkpoint data is rejected
+        instead of being interpreted as an accepted decision.
+        """
+        if not isinstance(raw, Mapping):
+            raise ValidationError("decision record must be an object")
+
+        def boolean(name: str, default: bool = False) -> bool:
+            value = raw.get(name, default)
+            if not isinstance(value, bool):
+                raise ValidationError(f"decision record {name} must be a boolean")
+            return value
+
+        def strings(value: Any) -> tuple[str, ...]:
+            if not isinstance(value, list | tuple) or not all(isinstance(v, str) for v in value):
+                raise ValidationError("decision record contains a malformed string list")
+            return tuple(value)
+
+        def pair(value: Any) -> tuple[str, str]:
+            values = strings(value)
+            if len(values) != 2:
+                raise ValidationError("decision record contains a malformed string pair")
+            return values[0], values[1]
+
+        def triple(value: Any) -> tuple[str, str, str]:
+            values = strings(value)
+            if len(values) != 3:
+                raise ValidationError("decision record contains a malformed string triple")
+            return values[0], values[1], values[2]
+
+        try:
+            consensus = raw.get("consensus_accepted")
+            if consensus is not None and not isinstance(consensus, bool):
+                raise ValidationError("decision record consensus_accepted must be boolean or null")
+            findings = tuple(
+                EvidenceFinding(
+                    key=str(item["key"]),
+                    status=FindingStatus(str(item["status"])),
+                    sources_by_value={
+                        str(value): tuple(str(source) for source in sources)
+                        for value, sources in dict(item["sources_by_value"]).items()
+                    },
+                    distinct_sources=int(item["distinct_sources"]),
+                )
+                for item in raw.get("findings", [])
+            )
+            return cls(
+                verdict=Verdict(str(raw["verdict"])),
+                accepted=boolean("accepted"),
+                conclusion=raw.get("conclusion"),
+                support={str(k): float(v) for k, v in dict(raw.get("support", {})).items()},
+                dissent={
+                    str(key): tuple(strings(cluster) for cluster in clusters)
+                    for key, clusters in dict(raw.get("dissent", {})).items()
+                },
+                voter_clusters=tuple(strings(cluster) for cluster in raw.get("voter_clusters", [])),
+                abstentions=tuple(pair(item) for item in raw.get("abstentions", [])),
+                missing_specialists=tuple(
+                    pair(item) for item in raw.get("missing_specialists", [])
+                ),
+                unsupported=tuple(pair(item) for item in raw.get("unsupported", [])),
+                assumptions=tuple(triple(item) for item in raw.get("assumptions", [])),
+                opinions=tuple(triple(item) for item in raw.get("opinions", [])),
+                findings=findings,
+                conflicts=strings(raw.get("conflicts", [])),
+                missing_evidence=strings(raw.get("missing_evidence", [])),
+                partial=boolean("partial"),
+                reasons=strings(raw.get("reasons", [])),
+                round=int(raw.get("round", 0)),
+                trace=strings(raw.get("trace", [])),
+                escalated=boolean("escalated"),
+                policy=dict(raw.get("policy", {})),
+                decision_id=raw.get("decision_id"),
+                coordination_id=raw.get("coordination_id"),
+                trace_id=raw.get("trace_id"),
+                consensus_accepted=consensus,
+                review=dict(raw["review"]) if isinstance(raw.get("review"), Mapping) else None,
+            )
+        except ValidationError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValidationError("decision record is malformed") from exc
+
 
 # ------------------------------------------------------------------ internals
 

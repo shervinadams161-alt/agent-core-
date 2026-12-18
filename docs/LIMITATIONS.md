@@ -130,17 +130,19 @@ as model intelligence or calibrated confidence.
   capable agents through their own session and canonical task, with a depth
   limit, deadlines, output contracts, and failover only where it cannot repeat
   an external effect; `AgentMessageBus` is route-authorized, idempotent, and
-  audited. Missions are durable: each coordination is checkpointed and can
-  be resumed in library code. A non-idempotent step that was in flight across a
-  restart is recorded as `unknown_outcome` and is not re-run. Supervisor budgets
-  cap dispatches and attempts. Approval gates, clarification and handoff, shared
-  memory, artifacts, evidence and consensus decisions are library-level on the
-  durable mission path. Over HTTP, mission-step clarification and handoff are
-  available (`POST /v1/missions/{id}/steps/{step}/clarifications` and `.../handoffs`);
-  approval gates and resuming a gated mission are not (the `/v1/approvals*` routes
-  gate tasks, not missions). See
-  [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md) for what is and is
-  not implemented. Agents do not share private state or plan jointly.
+  audited. Missions are durable: each coordination is checkpointed and can be
+  resumed through the mission lifecycle. A non-idempotent step that was in flight
+  across a restart is recorded as `unknown_outcome` and is not re-run. Supervisor
+  budgets cap dispatches and attempts. Approval gates, clarification and handoff,
+  shared memory, artifacts, evidence, consensus, and independent review are
+  available on their respective library, HTTP, durable-mission, and DAG-review
+  paths. The legacy `/v1/supervisor/coordinate` route does not itself expose an
+  operator approval/resume gate; mission-step clarification and handoff use
+  `POST /v1/missions/{id}/steps/{step}/clarifications` and `.../handoffs`, while
+  canonical task approvals use `/v1/approvals*`. Review-enabled DAG plans resume
+  through `MissionService` and use those task approvals for generated work. See
+  [`MULTI_AGENT_ARCHITECTURE.md`](MULTI_AGENT_ARCHITECTURE.md) for the path-specific
+  boundaries. Agents do not share private state or plan jointly.
 - **Autonomous planning loops** — a model task calls the model **once**. Tool
   results are recorded in the transcript for a *subsequent* task in the same
   session, but are **not** fed back to the model within the same task. The
@@ -209,7 +211,9 @@ as model intelligence or calibrated confidence.
 
 ## Mission-backed plan limitations (Mission 1)
 
-Scope: `execution_mode = "mission"` only. `sequential` and `dag` are unchanged.
+Scope: the all-delegated `execution_mode = "mission"` bridge. Review-enabled DAG plans use
+the separate adapter described below; ordinary `sequential` and non-review `dag` plans remain
+outside this mission-mode section.
 
 1. **Opt-in and all-delegated only.** A mission plan must delegate every step. A mixed
    plan (some steps delegated, some not) is refused, not split. Use `dag` for mixed
@@ -234,21 +238,45 @@ Scope: `execution_mode = "mission"` only. `sequential` and `dag` are unchanged.
 7. **The mirror is a read model.** Plan status is rebuilt from the mission on each change.
    A plan read between a mission write and its observer call can briefly show the older
    status. Reads after the change are consistent.
-8. **Intermittent test failure, not reproduced.** `test_plain_text_step_output_is_not_evidence_on_a_plan`
-   (decision integration) failed once in a full-suite run and passed on rerun, in
-   isolation (three runs), and in its whole file (three runs). The likely cause is
-   shared worker-capacity or failure-rate state that the selector reads, but this was
-   not confirmed. It is recorded here rather than hidden.
-9. **Worker identity.** A worker is an agent that holds the tool grant and capability
+8. **Worker identity.** A worker is an agent that holds the tool grant and capability
    the verifier checks, and it reports results with a scoped `mission:work` token issued
    by the server. The process test uses that path. Worker identity is only as strong as
    the operator's token issuance; the platform does not verify the worker's host.
+9. **Intermittent decision/DAG test failure, not root-caused.** An earlier full-suite run
+   produced an intermittent decision-integration failure, and an import-order probe also
+   failed once with duplicate specialist ids and missing reviewers. Repeated focused runs
+   and fresh-container probes have not reproduced it; shared selector/capacity state is a
+   hypothesis, not a confirmed cause. This remains an open verification limitation rather
+   than a claim that the failure was fixed.
 
 Test evidence: unit tests in `tests/unit/test_mission_plan_bridge.py` (11), and
 process-level tests in `tests/integration/test_mission_plan_process.py` (3), which
 SIGKILL a real server, restart it on the same database, and verify the mission and link
 survive, that a worker result is accepted after the restart, and that two processes
 executing one plan create one mission. These are process-tested, not simulated.
+
+### Review-enabled DAG plans
+
+The `execution_mode = "mission"` restrictions above do not describe the separate DAG review
+adapter. Its boundaries are:
+
+1. **Original-step replay.** Original DAG tasks are checkpointed and preloaded into the review
+   mission, so normal resume does not execute them again. This is not a blanket proof of
+   exactly-once external side effects after a crash; canonical task identity, idempotency, and
+   the worker's side-effect semantics still apply.
+2. **Restart evidence.** `test_dag_review.py` rebuilds a container on the same SQLite database
+   and verifies explicit and scheduler-driven resume. It is not a SIGKILL test of this specific
+   adapter. The all-delegated mission bridge has separate real-process SIGKILL coverage.
+3. **Budgets and failures.** DAG original and generated tasks use the DAG executor's `PlanBudget`
+   and deadline checks. A terminal global-ledger exhaustion is propagated as
+   `budget_exhausted`; it is not hidden as a no-quorum decision. The mission-mode limitation
+   that only maps time does not apply to this adapter.
+4. **Independent specialists.** Capability-only steps may share a worker. Use distinct
+   capabilities or explicit `agent_id` targets when independent specialist votes are required;
+   repeated outcomes from one agent are collapsed by the decision layer.
+5. **Review constraints.** Research on a DAG plan requires `review_policy`; only idempotent
+   original steps may be revised. Cancellation and deadline cleanup are tested, but approval
+   expiry for this specific adapter is not a separate end-to-end case.
 
 ## Provider and routing limitations
 

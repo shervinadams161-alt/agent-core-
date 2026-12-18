@@ -22,7 +22,7 @@ import hashlib
 import re
 import sqlite3
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from ..errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
@@ -392,20 +392,47 @@ class MissionRequestStore:
         *,
         actor: str = "supervisor",
         payload: dict[str, Any] | None = None,
+        definition: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Assign a step to an agent (idempotent for the same agent while it is open).
+        """Assign a step to an agent without repeating completed work.
 
         ``payload`` carries what the worker is given to start with: artifact references.
         It is stored with the assignment, so a worker that polls the assignment sees them.
+        ``definition`` is persisted for supervisor-generated review/revision steps.  The
+        original mission steps remain the authority for the parent graph; these additional
+        rows make the internal steps addressable by the same authenticated worker API.
+
+        A completed/failed/cancelled assignment is returned rather than opened again.  This
+        is the durable dedupe point for a retry that crashed after a worker reported but
+        before its parent checkpoint was committed.
         """
         current = self.latest(mission_id, step_id, KIND_ASSIGNMENT)
-        if current is not None and current["state"] == OPEN:
-            if current["agent_id"] != agent_id:
+        if current is not None and current["state"] in (
+            OPEN,
+            COMPLETED,
+            FAILED,
+            CANCELLED,
+        ):
+            if current["state"] == OPEN and current["agent_id"] != agent_id:
                 raise ConflictError(
                     "step is already assigned to another agent",
                     details={"step_id": step_id},
                 )
+            if definition is not None:
+                with self._db.transaction() as conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO mission_steps "
+                        "(mission_id, step_id, definition_json) VALUES (?, ?, ?)",
+                        (mission_id, step_id, canonical_json(dict(definition))),
+                    )
             return current
+        with self._db.transaction() as conn:
+            if definition is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO mission_steps "
+                    "(mission_id, step_id, definition_json) VALUES (?, ?, ?)",
+                    (mission_id, step_id, canonical_json(dict(definition))),
+                )
         return self._insert(
             mission_id=mission_id,
             step_id=step_id,

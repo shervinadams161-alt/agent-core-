@@ -32,7 +32,8 @@ assignments through the transport. With it off, local execution is unchanged.
 3. A node leases a delivery. The claim is filtered to agents bound to that node, and capacity is
    checked, both inside the claim transaction.
 4. The delivery carries the mission, step, agent, `idempotency_key` (the assignment's
-   `request_id`), and the artifact references granted to that agent.
+   `request_id`), the artifact references granted to that agent, and the exact serialized
+   step `definition` (including generated review/revision input).
 5. The node commits a result with its lease fence. The result write and the `done` transition
    share one transaction. If either fails, both roll back.
 6. The scheduler's tick runs node-loss maintenance (see [Node loss](#node-loss-and-recovery)).
@@ -47,6 +48,9 @@ processes that share one database file.
 
 - **Atomic dispatch.** Opening an assignment and enqueueing its delivery succeed or fail
   together. Tested by forcing the enqueue to fail and checking that no assignment was left.
+- **Exact input.** New deliveries include `definition`. A legacy or incomplete message without
+  it is refused as an integration error; the dispatcher never invents or reconstructs a
+  different review/revision request from the assignment payload.
 - **Dedupe.** `message_id` is the primary key. A second enqueue of the same assignment is a no-op.
 - **Single lease.** Two nodes racing for one delivery: exactly one lease is granted.
 - **Fencing.** Each lease increments the fence. `renew`, `nack`, and `complete` must present the

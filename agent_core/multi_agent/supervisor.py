@@ -307,6 +307,16 @@ def _already_dispatched(executor: Any, step_id: str) -> bool:
     return bool(callable(probe) and probe(step_id))
 
 
+def _runtime_owns_approval(executor: Any, step: DelegatedStep) -> bool:
+    """Whether an executor will enforce the canonical tool approval itself.
+
+    DAG-generated work uses canonical tasks.  Sensitive tools must not have a
+    supervisor ``delegate:`` approval consumed before that runtime check.
+    """
+    probe = getattr(executor, "handles_approval", None)
+    return bool(callable(probe) and probe(step))
+
+
 class _ArtifactGrantError(DelegationError):
     """The worker could not be granted read access to an input artifact. No work was started."""
 
@@ -341,6 +351,32 @@ def _research_payload(policy: DecisionPolicy, question: str, rounds: int) -> dic
         payload["tool"] = policy.research_tool
         payload["arguments"] = {"question": question, "round": rounds}
     return payload
+
+
+def _step_to_dict(step: DelegatedStep) -> dict[str, Any]:
+    """Serialize a generated step for the durable resolution trail.
+
+    The mission module owns the canonical step schema; importing it lazily avoids a
+    module-import cycle while keeping one serializer for original and generated steps.
+    """
+    from .missions import serialize_step
+
+    return serialize_step(step)
+
+
+def _step_from_dict(data: Mapping[str, Any]) -> DelegatedStep:
+    from .missions import deserialize_step
+
+    return deserialize_step(dict(data))
+
+
+def _entry_waiting(entry: Mapping[str, Any], *fields: str) -> bool:
+    """Whether a persisted sub-round still has work waiting on a worker."""
+    for field_name in fields:
+        for data in dict(entry.get(field_name) or {}).values():
+            if isinstance(data, Mapping) and data.get("state") == DelegationState.WAITING.value:
+                return True
+    return False
 
 
 def _latest_report(outcomes: Sequence[SpecialistOutcome], agent_id: str) -> SpecialistReport | None:
@@ -664,6 +700,7 @@ class SupervisorAgent:
         selection_policy: SelectionPolicy | None = None,
         _parent_usage: _BudgetUsage | None = None,
         _persist: bool = True,
+        _on_step_result: Callable[[DelegationResult], None] | None = None,
     ) -> CoordinationReport:
         """Run a validated step graph with bounded parallelism, deadlines, and safe recovery.
 
@@ -813,6 +850,7 @@ class SupervisorAgent:
                         if review_policy is not None or trail
                         else None
                     ),
+                    dag=mission_box[0].state.get("dag") if mission_box[0] is not None else None,
                 ),
                 status=status,
             )
@@ -846,7 +884,11 @@ class SupervisorAgent:
                             step,
                             payload={**dict(step.payload), "clarification": answers[step.step_id]},
                         )
-                    if step.requires_approval and not _already_dispatched(executor, step.step_id):
+                    if (
+                        step.requires_approval
+                        and not _already_dispatched(executor, step.step_id)
+                        and not _runtime_owns_approval(executor, step)
+                    ):
                         held = self._approval_hold(step, ctx, states[step.step_id], approval_gate)
                         if held is not None:
                             results[step.step_id] = held
@@ -877,6 +919,8 @@ class SupervisorAgent:
                     step, _ = running.pop(fut)
                     results[step.step_id] = self._collect(fut, step, states[step.step_id], ctx)
                     results[step.step_id] = self._register_output(results[step.step_id], ctx)
+                    if _on_step_result is not None:
+                        _on_step_result(results[step.step_id])
                     if results[step.step_id].state == DelegationState.WAITING:
                         started.discard(step.step_id)
                     persist()
@@ -923,6 +967,17 @@ class SupervisorAgent:
                 commit=persist,
             )
             decision_box[0] = decision.to_dict()
+            # Generated review/revision/research steps are part of this mission's waiting
+            # state too.  The scheduler must park and recollect them, not fail the mission
+            # while an external reviewer is still running.
+            generated_waiting = [
+                sid
+                for entry in trail
+                for field in ("results", "revisions", "research")
+                for sid, data in dict(entry.get(field) or {}).items()
+                if isinstance(data, Mapping) and data.get("state") == DelegationState.WAITING.value
+            ]
+            waiting = tuple(dict.fromkeys((*waiting, *generated_waiting)))
         if decision is None:
             succeeded = not failed
         else:
@@ -997,6 +1052,7 @@ class SupervisorAgent:
         reconciliations: Mapping[str, str] | None = None,
         decision_policy: Mapping[str, Any] | None = None,
         resolution: Mapping[str, Any] | None = None,
+        dag: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build checkpoint schema v2. Every field a resume needs is recorded here."""
         state: dict[str, Any] = {
@@ -1030,6 +1086,10 @@ class SupervisorAgent:
         if resolution is not None:
             # Review and resolution rounds, with every reviewer and revision result.
             state["resolution"] = dict(resolution)
+        if dag is not None:
+            # Durable link used by the existing mission scheduler to resume a DAG
+            # review without confusing it with an external-worker mission.
+            state["dag"] = dict(dag)
         return state
 
     def _create_mission(
@@ -1313,6 +1373,158 @@ class SupervisorAgent:
             )
         return rows
 
+    @staticmethod
+    def _generated_field(step_id: str) -> str:
+        if step_id.startswith("revise-"):
+            return "revisions"
+        if step_id.startswith("research-"):
+            return "research"
+        return "results"
+
+    @staticmethod
+    def _generated_waiting(step: DelegatedStep, coord_id: str) -> DelegationResult:
+        """A durable placeholder, never a successful or usable worker result."""
+        return DelegationResult(
+            step_id=step.step_id,
+            agent_id=step.target_agent_id or "none",
+            succeeded=False,
+            error="generated step has not completed",
+            error_code="awaiting_result",
+            attempts=0,
+            state=DelegationState.WAITING,
+            coordination_id=coord_id,
+        )
+
+    def _run_generated(
+        self,
+        *,
+        steps: Sequence[DelegatedStep],
+        entry: dict[str, Any],
+        coord_id: str,
+        executor: WorkerExecutor,
+        trace_id: str | None,
+        depth: int,
+        deadline_seconds: float | None,
+        cancel_event: threading.Event | None,
+        usage: _BudgetUsage,
+        approval_gate: DelegationApprovalGate | None,
+        selection_policy: SelectionPolicy,
+        commit: Callable[[], None],
+        register: Callable[[], None] | None = None,
+    ) -> dict[str, DelegationResult]:
+        """Run generated steps while committing every observed result to their trail.
+
+        The waiting placeholders are committed *before* the first worker call.  If the
+        process dies during a reviewer or revision, resume sees exactly which steps are
+        unfinished.  Completed results are not dispatched again on that resume.
+        """
+        if not steps:
+            return {}
+        for step in steps:
+            field = self._generated_field(step.step_id)
+            rows = entry.setdefault(field, {})
+            rows.setdefault(
+                step.step_id,
+                result_to_dict(self._generated_waiting(step, coord_id)),
+            )
+        registered = register is None
+
+        def register_first() -> None:
+            nonlocal registered
+            if not registered:
+                assert register is not None
+                register()
+                registered = True
+
+        if register is None:
+            commit()
+
+        def on_result(result: DelegationResult) -> None:
+            register_first()
+            field = self._generated_field(result.step_id)
+            entry.setdefault(field, {})[result.step_id] = result_to_dict(result)
+            commit()
+
+        sub = self.coordinate(
+            list(steps),
+            executor,
+            depth=depth,
+            deadline_seconds=deadline_seconds,
+            cancel_event=cancel_event,
+            trace_id=trace_id,
+            coordination_id=coord_id,
+            approval_gate=approval_gate,
+            selection_policy=selection_policy,
+            _parent_usage=usage,
+            _persist=False,
+            _on_step_result=on_result,
+        )
+        # Include terminal results produced while finalising unfinished work as well as
+        # the normal future-completion callback above.
+        for sid, result in sub.results.items():
+            field = self._generated_field(sid)
+            entry.setdefault(field, {})[sid] = result_to_dict(result)
+        register_first()
+        commit()
+        return dict(sub.results)
+
+    def _refresh_entry(
+        self,
+        entry: dict[str, Any],
+        *,
+        coord_id: str,
+        executor: WorkerExecutor,
+        trace_id: str | None,
+        depth: int,
+        deadline_seconds: float | None,
+        cancel_event: threading.Event | None,
+        usage: _BudgetUsage,
+        approval_gate: DelegationApprovalGate | None,
+        selection_policy: SelectionPolicy,
+        commit: Callable[[], None],
+    ) -> bool:
+        """Collect only unfinished steps from a recorded generated round."""
+        if not _entry_waiting(entry, "results", "revisions", "research"):
+            return False
+        raw_steps = entry.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            # Older trails did not contain generated definitions.  They remain visible as
+            # incomplete rather than being executed with a different, reconstructed graph.
+            return False
+        all_steps = [_step_from_dict(data) for data in raw_steps]
+        pending: list[DelegatedStep] = []
+        for step in all_steps:
+            field = self._generated_field(step.step_id)
+            data = dict(entry.get(field) or {}).get(step.step_id)
+            if data is None or data.get("state") == DelegationState.WAITING.value:
+                pending.append(step)
+        if not pending:
+            return False
+        round_index = int(entry.get("round", 0))
+        sub_coord = str(
+            entry.get("coordination_id")
+            or (
+                f"{coord_id}-review-{round_index}"
+                if entry.get("type") == "review"
+                else f"{coord_id}-round-{round_index}"
+            )
+        )
+        self._run_generated(
+            steps=pending,
+            entry=entry,
+            coord_id=sub_coord,
+            executor=executor,
+            trace_id=trace_id,
+            depth=depth,
+            deadline_seconds=deadline_seconds,
+            cancel_event=cancel_event,
+            usage=usage,
+            approval_gate=approval_gate,
+            selection_policy=selection_policy,
+            commit=commit,
+        )
+        return True
+
     def _decide(
         self,
         *,
@@ -1351,6 +1563,23 @@ class SupervisorAgent:
         )
         outcomes = self._outcomes(results, round_index=0)
         research: list[DelegationResult] = []
+        # First collect any generated round that was interrupted while waiting.  Only
+        # entries already present in the trail are considered, so a future review is never
+        # dispatched merely because a process restarted.
+        for entry in list(trail):
+            self._refresh_entry(
+                entry,
+                coord_id=coord_id,
+                executor=executor,
+                trace_id=trace_id,
+                depth=depth,
+                deadline_seconds=deadline_seconds,
+                cancel_event=cancel_event,
+                usage=usage,
+                approval_gate=approval_gate,
+                selection_policy=selection_policy,
+                commit=commit,
+            )
         current = 0
         while ("round", current + 1) in by_round:  # replay recorded resolution rounds
             current += 1
@@ -1366,6 +1595,10 @@ class SupervisorAgent:
         review: ReviewOutcome | None = None
         stalled = False
         while True:
+            # Never make a final decision while a generated worker round is still
+            # waiting.  The parent mission remains active and the scheduler parks it.
+            if any(_entry_waiting(entry, "results", "revisions", "research") for entry in trail):
+                break
             if review_policy is not None:
                 review = self._review_round(
                     coord_id=coord_id,
@@ -1386,6 +1619,8 @@ class SupervisorAgent:
                     by_round=by_round,
                     commit=commit,
                 )
+                if _entry_waiting(by_round.get(("review", current), {}), "results"):
+                    break
             pending = review is not None and review.status is not ReviewStatus.APPROVED
             if decision.accepted and not pending:
                 break
@@ -1421,10 +1656,10 @@ class SupervisorAgent:
                 usage=usage,
                 approval_gate=approval_gate,
                 selection_policy=selection_policy,
+                trail=trail,
+                by_round=by_round,
+                commit=commit,
             )
-            trail.append(entry)
-            by_round[("round", current)] = entry
-            commit()
             outcomes += self._round_outcomes(entry, current)
             research += [result_from_dict(d) for d in dict(entry.get("research", {})).values()]
             decision = evaluate_decision(outcomes, policy, round_index=current)
@@ -1433,6 +1668,9 @@ class SupervisorAgent:
             stalled = not changed
 
         rounds = current
+        waiting_in_trail = any(
+            _entry_waiting(entry, "results", "revisions", "research") for entry in trail
+        )
         approved = review is None or review.status is ReviewStatus.APPROVED
         escalated = not decision.accepted and (rounds > 0 or review is not None)
         extra_reasons: list[str] = []
@@ -1450,7 +1688,9 @@ class SupervisorAgent:
             extra_trace.append(f"escalate: unresolved after {rounds} round(s)")
         review_payload: dict[str, Any] | None = None
         consensus_accepted = decision.accepted
-        accepted = decision.accepted and approved
+        # A waiting review/revision/research result is insufficient evidence, even if an
+        # earlier round happened to produce a majority.  It can never be reported as success.
+        accepted = decision.accepted and approved and not waiting_in_trail
         if review is not None:
             review_payload = review.to_dict()
             review_payload["resolution_rounds"] = rounds
@@ -1507,6 +1747,9 @@ class SupervisorAgent:
         usage: _BudgetUsage,
         approval_gate: DelegationApprovalGate | None,
         selection_policy: SelectionPolicy,
+        trail: list[dict[str, Any]],
+        by_round: dict[tuple[str, int], dict[str, Any]],
+        commit: Callable[[], None],
     ) -> tuple[dict[str, Any], bool]:
         """Dispatch one round of targeted revisions and research. Returns (entry, changed)."""
         steps: list[DelegatedStep] = []
@@ -1552,31 +1795,47 @@ class SupervisorAgent:
                     requires_approval=research_approval,
                 )
             )
-        sub_results: dict[str, DelegationResult] = {}
+        entry: dict[str, Any] = {
+            "type": "round",
+            "round": round_index,
+            "coordination_id": f"{coord_id}-round-{round_index}",
+            "targets": target_rows,
+            "refused": refused,
+            "questions": list(questions[:MAX_RESEARCH_QUESTIONS]),
+            "steps": [_step_to_dict(step) for step in steps],
+            "revisions": {},
+            "research": {},
+        }
+
+        def register_round() -> None:
+            trail.append(entry)
+            by_round[("round", round_index)] = entry
+
         if steps:
-            sub = self.coordinate(
-                steps,
-                executor,
+            self._run_generated(
+                steps=steps,
+                entry=entry,
+                coord_id=f"{coord_id}-round-{round_index}",
+                executor=executor,
+                trace_id=trace_id,
                 depth=depth,
                 deadline_seconds=deadline_seconds,
                 cancel_event=cancel_event,
-                trace_id=trace_id,
-                coordination_id=f"{coord_id}-round-{round_index}",
+                usage=usage,
                 approval_gate=approval_gate,
                 selection_policy=selection_policy,
-                _parent_usage=usage,
-                _persist=False,
+                commit=commit,
+                register=register_round,
             )
-            sub_results = dict(sub.results)
-        revisions = {
-            sid: result_to_dict(r) for sid, r in sub_results.items() if sid.startswith("revise-")
-        }
-        research_rows = {
-            sid: result_to_dict(r) for sid, r in sub_results.items() if sid.startswith("research-")
-        }
+        else:
+            # Even a round with no dispatchable targets is a durable, bounded outcome.
+            register_round()
+            commit()
+        revisions = dict(entry.get("revisions") or {})
+        research_rows = dict(entry.get("research") or {})
         changed = bool(research_rows)
-        for sid in revisions:
-            result = sub_results[sid]
+        for data in revisions.values():
+            result = result_from_dict(data)
             prior = previous.get(result.agent_id)
             if (
                 result.succeeded
@@ -1585,15 +1844,6 @@ class SupervisorAgent:
                 and result.report.to_dict() != prior.to_dict()
             ):
                 changed = True
-        entry: dict[str, Any] = {
-            "type": "round",
-            "round": round_index,
-            "targets": target_rows,
-            "refused": refused,
-            "questions": list(questions[:MAX_RESEARCH_QUESTIONS]),
-            "revisions": revisions,
-            "research": research_rows,
-        }
         return entry, changed
 
     def _review_round(
@@ -1672,32 +1922,35 @@ class SupervisorAgent:
                             target_agent_id=reviewer,
                         )
                     )
-            sub_results: dict[str, DelegationResult] = {}
-            if steps:
-                sub = self.coordinate(
-                    steps,
-                    executor,
-                    depth=depth,
-                    deadline_seconds=deadline_seconds,
-                    cancel_event=cancel_event,
-                    trace_id=trace_id,
-                    coordination_id=review_coord,
-                    approval_gate=approval_gate,
-                    selection_policy=selection_policy,
-                    _parent_usage=usage,
-                    _persist=False,
-                )
-                sub_results = dict(sub.results)
             entry = {
                 "type": "review",
                 "round": round_index,
+                "coordination_id": review_coord,
                 "subject": subject,
                 "slots": slots,
-                "results": {sid: result_to_dict(r) for sid, r in sub_results.items()},
+                "steps": [_step_to_dict(step) for step in steps],
+                "results": {},
             }
+            # The review round and its exact reviewer assignments are durable before the
+            # first reviewer runs.  A crash can therefore resume only unfinished slots.
             trail.append(entry)
             by_round[("review", round_index)] = entry
             commit()
+            if steps:
+                self._run_generated(
+                    steps=steps,
+                    entry=entry,
+                    coord_id=review_coord,
+                    executor=executor,
+                    trace_id=trace_id,
+                    depth=depth,
+                    deadline_seconds=deadline_seconds,
+                    cancel_event=cancel_event,
+                    usage=usage,
+                    approval_gate=approval_gate,
+                    selection_policy=selection_policy,
+                    commit=commit,
+                )
         submissions: list[ReviewSubmission] = []
         slots_by_step: dict[str, dict[str, Any]] = dict(entry["slots"])
         for step_id, slot_info in slots_by_step.items():
@@ -2192,6 +2445,7 @@ class SupervisorAgent:
                 step.requires_approval
                 and not st.approval_committed
                 and not _already_dispatched(executor, step.step_id)
+                and not _runtime_owns_approval(executor, step)
             ):
                 committed = (
                     ctx.approval_gate.commit(st.approval_id)
@@ -2215,6 +2469,11 @@ class SupervisorAgent:
                 st.approval_committed = True
 
             # ---- Phase B: execution.  From here on, external effects are possible.
+            # Durable dispatchers may need to register supervisor-generated review,
+            # revision, and research steps before the first assignment is opened.
+            register_step = getattr(executor, "register_step", None)
+            if register_step is not None:
+                register_step(step)
             self._transition(record, DelegationState.RUNNING, ctx)
             record.side_effects_possible = True
             st.started.set()

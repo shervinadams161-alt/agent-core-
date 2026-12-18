@@ -115,6 +115,39 @@ class TestAdvancement:
         assert row is not None
 
 
+class TestCreationAtomicity:
+    def test_enqueue_failure_rolls_back_the_whole_new_mission(
+        self, sc: Container, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mission_id = "mis-atomic-create"
+
+        def fail_enqueue(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("schedule unavailable")
+
+        monkeypatch.setattr("agent_core.multi_agent.missions.enqueue", fail_enqueue)
+        with pytest.raises(RuntimeError, match="schedule unavailable"):
+            sc.missions.create(
+                [DelegatedStep(step_id="s", required_capability="deploy")],
+                trace_id="atomic-create",
+                mission_id=mission_id,
+            )
+
+        assert (
+            sc.db.query_one(
+                "SELECT 1 FROM coordination_missions WHERE mission_id = ?", (mission_id,)
+            )
+            is None
+        )
+        assert (
+            sc.db.query_one("SELECT 1 FROM mission_steps WHERE mission_id = ?", (mission_id,))
+            is None
+        )
+        assert (
+            sc.db.query_one("SELECT 1 FROM mission_schedule WHERE mission_id = ?", (mission_id,))
+            is None
+        )
+
+
 class TestLeases:
     def test_idempotent_expired_assignment_is_redispatched(self, sc: Container) -> None:
         mid, _ = _step_mission(sc, idempotent=True, spare=True)

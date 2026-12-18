@@ -17,6 +17,9 @@ from agent_core.agents.service import RegisterAgentRequest
 from agent_core.api.router import Request
 from agent_core.api.server import create_server
 from agent_core.bootstrap import Container
+from agent_core.multi_agent import DelegatedStep
+from agent_core.multi_agent.decision import DecisionPolicy
+from agent_core.multi_agent.review import ReviewPolicy
 from agent_core.tools.base import ToolContext, ToolResult, ToolSpec
 
 AUTH = {"authorization": "Bearer test-token", "x-operator-key": "test-operator-key"}
@@ -351,3 +354,70 @@ class TestHttpReview:
         assert body["consensus_accepted"] is True
         assert body["decision"]["accepted"] is False
         assert reviewers.calls == []
+
+    def test_external_reviewer_gets_only_its_exact_review_definition(self, review_container):
+        container, _, reviewers = review_container
+        add_reviewers(container, reviewers)
+        mid = container.missions.create(
+            [
+                DelegatedStep(step_id="s1", required_capability="cap-a", idempotent=True),
+                DelegatedStep(step_id="s2", required_capability="cap-b", idempotent=True),
+            ],
+            trace_id="worker-definition",
+            decision_policy=DecisionPolicy.from_dict(_policy()),
+            review_policy=ReviewPolicy.from_dict(_review_policy()),
+        )
+        container.missions.run(mid)
+        assignments = container.mission_requests.list_for_mission(mid, kind="assignment")
+        by_step = {row["step_id"]: row for row in assignments}
+        for step_id, sources in (("s1", SRC_A), ("s2", SRC_B)):
+            container.mission_requests.record_worker_result(
+                mid,
+                step_id,
+                by_step[step_id]["agent_id"],
+                correlation_id=f"result-{step_id}",
+                outcome="succeeded",
+                output=json.dumps(_report("X", sources)),
+            )
+        container.missions.run(mid)
+        review_rows = [
+            row
+            for row in container.mission_requests.list_for_mission(mid, kind="assignment")
+            if row["step_id"].startswith("review-") and row["state"] == "open"
+        ]
+        assert len(review_rows) == 2
+        assigned = review_rows[0]
+        other = review_rows[1]
+        server = create_server(container)
+        try:
+            token = container.token_authority.issue(assigned["agent_id"], scopes=("mission:work",))
+            response = server.handle(
+                Request(
+                    method="GET",
+                    path=f"/v1/missions/{mid}/steps/{assigned['step_id']}/assignment",
+                    headers={"authorization": f"Bearer {token}"},
+                )
+            )
+            assert response.status == 200, response.body
+            assert response.body["step"]["step_id"] == assigned["step_id"]
+            payload = response.body["step"]["payload"]
+            review = payload.get("review") or payload["arguments"]["review"]
+            assert review["conclusion"] == "X"
+            assert len(review["supporting_reports"]) == 2
+            assert response.body["assignment"]["agent_id"] == assigned["agent_id"]
+
+            other_token = container.token_authority.issue(
+                other["agent_id"], scopes=("mission:work",)
+            )
+            denied = server.handle(
+                Request(
+                    method="GET",
+                    path=f"/v1/missions/{mid}/steps/{assigned['step_id']}/assignment",
+                    headers={"authorization": f"Bearer {other_token}"},
+                )
+            )
+            assert denied.status == 403
+            assert "step" not in denied.body
+            assert "payload" not in denied.body
+        finally:
+            server.close()

@@ -115,6 +115,8 @@ _PLAN_CREATE_KEYS = frozenset(
         "goal_spec",
         "success_criteria",
         "require_clarification",
+        "decision_policy",
+        "review_policy",
     }
 )
 _PLAN_REVISE_KEYS = frozenset({"feedback", "steps", "strategy", "rationale", "provider", "model"})
@@ -1920,13 +1922,17 @@ def build_router(container: Container) -> Router:
                 "success_criteria must be an array", details={"field": "success_criteria"}
             )
         policy: DecisionPolicy | None = None
+        review_policy: ReviewPolicy | None = None
+        research_enabled = body.get("review_policy") is not None
         if body.get("decision_policy") is not None:
-            policy, _ = _request_decision_policy(container, body, research=False)
+            policy, _ = _request_decision_policy(container, body, research=research_enabled)
         elif container.settings.decision_enabled and any(
             isinstance(s, dict) and s.get("capability") for s in (steps or [])
         ):
             # Configured defaults apply to plans that declare delegated steps up front.
-            policy, _ = _request_decision_policy(container, body, research=False)
+            policy, _ = _request_decision_policy(container, body, research=research_enabled)
+        if body.get("review_policy") is not None:
+            review_policy = _request_review_policy(container, body, policy, workers=True)
         plan = planning.create_plan(
             goal,
             steps=steps,
@@ -1949,6 +1955,7 @@ def build_router(container: Container) -> Router:
             allow_delegation=request.agent_identity is None,
             require_clarification=require_clarification,
             decision_policy=policy,
+            review_policy=review_policy,
         )
         return json_response({"plan": plan.to_dict()}, status=201)
 
@@ -2136,7 +2143,7 @@ def build_router(container: Container) -> Router:
         # Build the graph once so a malformed request fails before any worker runs.
         supervisor.plan_team(dsteps)
         policy, policy_source = _request_decision_policy(container, body, research=True)
-        review_policy = _request_review_policy(body, policy)
+        review_policy = _request_review_policy(container, body, policy, workers=False)
         rep = supervisor.coordinate_runtime(
             dsteps,
             agent_service=container.agents,
@@ -2231,6 +2238,7 @@ def build_router(container: Container) -> Router:
             raise ValidationError("steps may contain at most 50 entries", details={"max_steps": 50})
         dsteps = [_parse_delegated_step(s, i, mission=True) for i, s in enumerate(raw_steps, 1)]
         policy, _ = _request_decision_policy(container, body, research=False)
+        review_policy = _request_review_policy(container, body, policy, workers=True)
         deadline = body.get("deadline_seconds")
         if deadline is not None and not _is_number(deadline):
             raise ValidationError("deadline_seconds must be a number")
@@ -2238,6 +2246,7 @@ def build_router(container: Container) -> Router:
             dsteps,
             trace_id=request.header("x-trace-id") or "api",
             decision_policy=policy,
+            review_policy=review_policy,
             priority=body.get("priority", 0),
             deadline_seconds=float(deadline) if deadline is not None else None,
         )
@@ -2336,21 +2345,33 @@ def build_router(container: Container) -> Router:
         )
         return json_response({"request": _request_view(done)})
 
+    def _step_definition_view(definition: Any) -> dict[str, Any]:
+        # Local import keeps the HTTP module independent of mission construction cycles.
+        from ..multi_agent.missions import serialize_step
+
+        return serialize_step(definition)
+
     def worker_assignment(request: Request) -> Response:
         agent_id = _worker_agent(request)
         service = _mission_service()
         mission_id, step_id = request.params["mission_id"], request.params["step_id"]
-        service.step_definition(mission_id, step_id)
         assignment = service.requests.latest_assignment(mission_id, step_id)
         if assignment is None or assignment["agent_id"] != agent_id:
             raise PermissionDeniedError(
                 "this step is not assigned to the calling agent",
                 details={"reason": "not_assigned_agent", "step_id": step_id},
             )
+        # Authorize the assignment before reading or returning its definition. A worker can
+        # never use this route as an oracle for another agent's review/revision payload.
+        definition = service.step_definition(mission_id, step_id)
         clarification = service.requests.latest(mission_id, step_id, "clarification")
         return json_response(
             {
                 "assignment": _request_view(assignment),
+                # The assigned worker needs the exact input, including a review subject or
+                # revision request.  This is its own step definition, never another agent's
+                # assignment or result payload.
+                "step": _step_definition_view(definition),
                 "clarification": _request_view(clarification) if clarification else None,
             }
         )
@@ -2961,12 +2982,18 @@ def build_router(container: Container) -> Router:
 
 
 def _request_review_policy(
-    body: dict[str, Any], policy: DecisionPolicy | None
+    container: Container,
+    body: dict[str, Any],
+    policy: DecisionPolicy | None,
+    *,
+    workers: bool,
 ) -> ReviewPolicy | None:
-    """The independent review policy of one coordination request, strictly validated.
+    """Validate an independent-review request for the selected execution path.
 
     Review is a gate on a decision, so it needs a decision policy. Runtime coordination
-    runs reviewers as tools, so it also needs ``review_tool``.
+    executes reviewers as tools; external workers and mission-backed plans instead select
+    reviewers from registered worker capabilities. Both paths require their actual
+    reviewer capability to exist in the roster rather than accepting an unusable policy.
     """
     raw = body.get("review_policy")
     if raw is None:
@@ -2977,11 +3004,21 @@ def _request_review_policy(
             "review_policy requires a decision policy (decision_policy or configured defaults)",
             details={"field": "review_policy"},
         )
-    if review.review_tool is None:
+    if not workers and review.review_tool is None:
         raise ValidationError(
             "review_policy.review_tool is required on supervisor coordination",
             details={"field": "review_policy.review_tool"},
         )
+    if workers and review.reviewer_capability:
+        supervisor = _require_service(container.supervisor, "supervisor")
+        # Agent registration and registry synchronisation are separate operations in
+        # the container. Validate against the same live roster the mission will use.
+        supervisor.sync_workers(container.agents)
+        if not supervisor.registry.discover(required_capability=review.reviewer_capability):
+            raise ValidationError(
+                f"no registered worker provides review capability {review.reviewer_capability!r}",
+                details={"field": "review_policy.reviewer_capability"},
+            )
     return review
 
 
@@ -3000,9 +3037,9 @@ def _request_decision_policy(
     * otherwise, if ``AGENT_CORE_DECISION_ENABLED`` is set: the configured defaults.
     * otherwise: no policy, no decision, and the response says ``not_evaluated``.
 
-    Research rounds run only on supervisor coordination (``research=True``). A
-    request that asks for research on missions or plans is refused; configured
-    defaults drop research there instead, because those paths cannot run it.
+    Research rounds require ``research=True``.  Supervisor coordination and
+    review-enabled plans/missions may use them; decision-only plans refuse them.
+    Configured defaults drop research on paths that cannot run it.
     """
     raw = body.get("decision_policy")
     if raw is not None:

@@ -49,6 +49,9 @@ class Delivery:
     idempotent: bool
     idempotency_key: str
     payload: dict[str, Any]
+    # The exact delegated input (including generated review/revision requests).  The
+    # assignment remains the authority for ownership and reported output.
+    definition: dict[str, Any]
     expires_at: str
 
 
@@ -85,17 +88,25 @@ class DistributedMissionDispatch:
         agent_id: str,
         actor: str,
         payload: dict[str, Any] | None,
+        definition: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Open the assignment and enqueue its delivery in one transaction."""
         with self._db.transaction():
             assignment = self._requests.open_assignment(
-                mission_id, step.step_id, agent_id, actor=actor, payload=payload
+                mission_id,
+                step.step_id,
+                agent_id,
+                actor=actor,
+                payload=payload,
+                definition=definition,
             )
             if assignment["state"] == OPEN:
                 self._enqueue(mission_id, step, assignment)
         return assignment
 
     def _enqueue(self, mission_id: str, step: Any, assignment: dict[str, Any]) -> None:
+        from ..multi_agent.missions import serialize_step
+
         request_id = str(assignment["request_id"])
         body = {
             "mission_id": mission_id,
@@ -107,6 +118,7 @@ class DistributedMissionDispatch:
             # Artifact references granted to this agent. Only nodes bound to the agent can lease
             # this message, so only they receive these references.
             "payload": dict(assignment.get("payload") or {}),
+            "definition": serialize_step(step),
         }
         self._transport.enqueue(
             self._queue,
@@ -144,6 +156,10 @@ class DistributedMissionDispatch:
                         idempotent=bool(body["idempotent"]),
                         idempotency_key=str(body["idempotency_key"]),
                         payload=dict(body.get("payload") or {}),
+                        # Never deliver a legacy/incomplete message without its exact input.
+                        # A missing definition is an integration error, not permission to invent
+                        # or reconstruct a different review/revision request.
+                        definition=dict(body["definition"]),
                         expires_at=lease.expires_at,
                     )
                 )
