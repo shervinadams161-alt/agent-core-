@@ -10,7 +10,7 @@ served at `GET /v1/docs`.
 |---|---|
 | `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
-| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `POST /v1/approvals/{id}/revoke`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `POST /v1/approvals/{id}/revoke`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/tokens/revoke`, `GET /v1/tokens/revocations`, `POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
 If no token is configured the server refuses to bind any non-loopback address
 (`ConfigError`). Tokens are compared in constant time and never logged or
@@ -1274,6 +1274,8 @@ operator key for operator access.
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/v1/tokens` | Operator | Issue a scoped HMAC-SHA256 agent token |
+| `POST` | `/v1/tokens/revoke` | Operator | Revoke a token or JTI; persistent installations store only a SHA-256 digest |
+| `GET` | `/v1/tokens/revocations` | Operator | List redacted revocation audit entries |
 | `POST` | `/v1/goals` | Bearer | Create a reasoning goal |
 | `GET` | `/v1/goals` | Bearer | List reasoning goals (paginated) |
 | `POST` | `/v1/goals/{goal_id}/plan` | Bearer | Generate and optionally execute a reasoning plan |

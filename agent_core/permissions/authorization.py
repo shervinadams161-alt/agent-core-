@@ -48,6 +48,8 @@ class AuthorizationPolicy:
         ("POST", "/v1/tasks/{task_id}/cancel"): "tasks:write",
         ("POST", "/v1/tasks/{task_id}/retry"): "tasks:write",
         ("POST", "/v1/approvals/{approval_id}/decision"): "operator:admin",
+        ("POST", "/v1/tokens/revoke"): "operator:admin",
+        ("GET", "/v1/tokens/revocations"): "operator:admin",
         ("POST", "/v1/tasks/{task_id}/execute"): "agent:run",
         ("POST", "/v1/tasks/{task_id}/resume"): "agent:run",
         # Reasoning / Goals

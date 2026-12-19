@@ -51,6 +51,7 @@ from .observability.redaction import register_secrets
 from .observability.statistics import PersistedStatistics
 from .observability.tracing import Tracer
 from .permissions.identity import TokenAuthority
+from .permissions.revocation import SqliteRevocationStore
 from .persistence.database import SqliteDatabase
 from .persistence.memory_store import SqliteMemoryStore
 from .persistence.migrations import apply_migrations
@@ -828,7 +829,10 @@ def build_container(
         tool_idempotency=tool_idempotency,
         tool_health=tool_health,
         token_authority=(
-            TokenAuthority(settings.token_signing_secret)
+            TokenAuthority(
+                settings.token_signing_secret,
+                revocation_store=SqliteRevocationStore(db, clock=lambda: clock.now().timestamp()),
+            )
             if settings.token_signing_secret
             else (
                 None

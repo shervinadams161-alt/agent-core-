@@ -610,6 +610,27 @@ ROUTES: tuple[RouteSpec, ...] = (
     ),
     _route(
         "POST",
+        "/v1/tokens/revoke",
+        "revoke a token by token ID or presented token (operator only)",
+        "auth",
+        auth="operator",
+        body=(
+            B("token_or_jti", "string", "token or token identifier to revoke", required=True),
+            B("reason", "string", "audit reason"),
+            B("token_family", "string", "optional token family label"),
+        ),
+    ),
+    _route(
+        "GET",
+        "/v1/tokens/revocations",
+        "list token revocation audit entries without token hashes (operator only)",
+        "auth",
+        auth="operator",
+        query=(Q("limit", "maximum results", "integer"), Q("offset", "result offset", "integer")),
+        list_key="revocations",
+    ),
+    _route(
+        "POST",
         "/v1/goals",
         "create a reasoning goal",
         "reasoning",

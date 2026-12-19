@@ -80,6 +80,8 @@ class TestRouteTable:
             ("PATCH", "/v1/tools/{name}"),
             ("GET", "/v1/audit"),
             ("POST", "/v1/tokens"),
+            ("POST", "/v1/tokens/revoke"),
+            ("GET", "/v1/tokens/revocations"),
             ("POST", "/v1/missions"),
             ("GET", "/v1/missions/{mission_id}"),
             ("POST", "/v1/missions/{mission_id}/run"),

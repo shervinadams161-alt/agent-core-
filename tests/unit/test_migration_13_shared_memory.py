@@ -69,7 +69,7 @@ def test_upgrade_makes_owner_admin_and_backfills_keys(monkeypatch):
     _insert_legacy(db)
     # Latest main owns migration 21 (knowledge). Mission 2 appends binding and gate
     # context migrations as 22 and 23 so existing knowledge databases remain valid.
-    assert migrations.apply_migrations(db) == 23
+    assert migrations.apply_migrations(db) == 25
     role = db.query_one(
         "SELECT role FROM shared_memory_members WHERE namespace='legacy' AND agent_id='owner'"
     )
