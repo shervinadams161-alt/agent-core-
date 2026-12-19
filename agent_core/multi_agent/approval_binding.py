@@ -55,7 +55,7 @@ def delegation_binding(
     actual_tool = tool_name or _value(step, "required_tool") or payload.get("tool")
     if not isinstance(actual_tool, str) or not actual_tool.strip():
         actual_tool = f"delegate:{capability}"
-    actual_arguments = _plain(dict(arguments)) if arguments is not None else payload
+    actual_arguments = _plain(dict(arguments)) if arguments is not None else _plain(payload)
     return {
         "mission_id": mission_id,
         "step_id": str(_value(step, "step_id")),
