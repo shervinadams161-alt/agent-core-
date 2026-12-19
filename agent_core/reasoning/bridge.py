@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import threading
-import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -13,7 +12,6 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ..errors import PermissionDeniedError, PlanningError, ToolNotFoundError
 from ..events.bus import EventBus
-from ..events.contracts import Event, EventType
 from ..models import TaskStatus as CanonicalTaskStatus
 from ..tasks.service import TaskService
 from .graph import DependencyGraph
@@ -140,28 +138,55 @@ class ThreadPoolPlanOrchestrator:
         cancel = cancellation_event if cancellation_event is not None else threading.Event()
         effective_timeout = timeout if timeout is not None else self.config.default_timeout
 
+        handle_box: list[TaskHandle] = []
+
+        def _invoke_with_timeout() -> str:
+            if effective_timeout <= 0:
+                return str(fn())
+            outcome: list[tuple[bool, Any]] = []
+
+            def _target() -> None:
+                try:
+                    outcome.append((True, fn()))
+                except Exception as exc:
+                    outcome.append((False, exc))
+
+            runner = threading.Thread(target=_target, daemon=True)
+            runner.start()
+            runner.join(timeout=effective_timeout)
+            if runner.is_alive():
+                raise TimeoutError(f"task {name or 'step'} exceeded {effective_timeout}s")
+            if not outcome:
+                raise RuntimeError(f"task {name or 'step'} exited without a result")
+            ok, value = outcome[0]
+            if not ok:
+                raise value
+            return str(value)
+
         def _run() -> str:
             last_exc: Exception | None = None
-            for _ in range(max(0, max_retries) + 1):
+            total_attempts = max(0, max_retries) + 1
+            for attempt in range(1, total_attempts + 1):
                 if cancel.is_set():
                     raise RuntimeError("cancelled before start")
-                start = time.monotonic()
+                if handle_box:
+                    with handle_box[0]._lock:
+                        handle_box[0].attempts = attempt
                 try:
-                    res = fn()
-                    if (time.monotonic() - start) > effective_timeout:
-                        raise TimeoutError(f"task {name or 'step'} exceeded {effective_timeout}s")
-                    return str(res)
+                    return _invoke_with_timeout()
                 except Exception as exc:
                     last_exc = exc
             assert last_exc is not None
             raise last_exc
 
         fut = self._pool.submit(_run)
-        return TaskHandle(
+        handle = TaskHandle(
             task_id=f"rt_{uuid.uuid4().hex[:12]}",
             _future=fut,
             _cancel_event=cancel,
         )
+        handle_box.append(handle)
+        return handle
 
     def close(self) -> None:
         self._pool.shutdown(wait=False)
@@ -308,15 +333,7 @@ class ReasoningOrchestrationBridge:
                 "plan_revision": plan.revision,
             },
         )
-        if self._events is not None:
-            self._events.emit(
-                Event(
-                    event_type=EventType.TASK_CREATED,
-                    aggregate_type="task",
-                    aggregate_id=task.id,
-                    payload={"goal_id": goal.id, "plan_id": plan.id, "steps": len(plan.tasks)},
-                )
-            )
+        # TaskService.create() already emits EventType.TASK_CREATED atomically.
         return task
 
     def execute_plan_via_runtime(

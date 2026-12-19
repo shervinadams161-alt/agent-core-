@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+
 from collections.abc import Sequence
+
+logger = logging.getLogger(__name__)
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -270,8 +274,11 @@ class MemoryConsolidator:
                     data=dict(snap.get("data") or {}),
                 )
                 restored += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "memory.consolidation_rollback_failed",
+                    extra={"memory_id": snap.get("id"), "error_type": type(exc).__name__},
+                )
         return restored
 
     def consolidate(
@@ -337,25 +344,27 @@ class MemoryConsolidator:
                 for did in dup_ids:
                     try:
                         drec = rec_by_id[did]
-                        snapshots.append(
-                            {
-                                "id": drec.id,
-                                "agent_id": drec.agent_id,
-                                "session_id": drec.session_id,
-                                "scope": drec.scope.value,
-                                "kind": drec.kind,
-                                "key": drec.key,
-                                "content": drec.content,
-                                "tags": list(drec.tags or ()),
-                                "importance": drec.importance,
-                                "confidence": drec.confidence,
-                                "data": dict(drec.data or {}),
-                            }
-                        )
+                        snapshot = {
+                            "id": drec.id,
+                            "agent_id": drec.agent_id,
+                            "session_id": drec.session_id,
+                            "scope": drec.scope.value,
+                            "kind": drec.kind,
+                            "key": drec.key,
+                            "content": drec.content,
+                            "tags": list(drec.tags or ()),
+                            "importance": drec.importance,
+                            "confidence": drec.confidence,
+                            "data": dict(drec.data or {}),
+                        }
                         self._service.delete(did, actor=actor)
+                        snapshots.append(snapshot)
                         superseded.append(did)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(
+                            "memory.consolidation_delete_failed",
+                            extra={"memory_id": did, "error_type": type(exc).__name__},
+                        )
                 if snapshots:
                     self._audit_log.append(
                         {"canonical_id": canon.id, "removed_snapshots": snapshots}
