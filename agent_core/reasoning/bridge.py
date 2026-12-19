@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import logging
 import threading
 import uuid
@@ -106,10 +107,8 @@ class TaskHandle:
 
     def wait(self, timeout: float | None = None) -> TaskStatus:
         """Wait for the future to complete (does not kill an uncooperative daemon thread)."""
-        try:
+        with contextlib.suppress(Exception):
             self._future.result(timeout=timeout)
-        except Exception:
-            pass
         return self.status
 
     def cancel(self) -> None:
@@ -281,22 +280,28 @@ class ThreadPoolPlanOrchestrator:
             total_attempts = max(0, max_retries) + 1
             for attempt in range(1, total_attempts + 1):
                 if cancel.is_set():
-                    logger.info("reasoning.task_cancelled", extra={"step": step_label, "attempt": attempt})
+                    logger.info(
+                        "reasoning.task_cancelled",
+                        extra={"step": step_label, "attempt": attempt},
+                    )
                     raise RuntimeError("cancelled before start")
 
                 prev_thread = last_thread_box[0]
-                if prev_thread is not None and prev_thread.is_alive():
-                    if not (idempotent and allow_overlapping_retries):
-                        logger.warning(
-                            "reasoning.retry_blocked_overlapping_execution",
-                            extra={
-                                "step": step_label,
-                                "attempt": attempt,
-                                "idempotent": idempotent,
-                            },
-                        )
-                        assert last_exc is not None
-                        raise last_exc
+                if (
+                    prev_thread is not None
+                    and prev_thread.is_alive()
+                    and not (idempotent and allow_overlapping_retries)
+                ):
+                    logger.warning(
+                        "reasoning.retry_blocked_overlapping_execution",
+                        extra={
+                            "step": step_label,
+                            "attempt": attempt,
+                            "idempotent": idempotent,
+                        },
+                    )
+                    assert last_exc is not None
+                    raise last_exc
 
                 if handle_box:
                     with handle_box[0]._lock:

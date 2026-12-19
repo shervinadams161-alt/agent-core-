@@ -28,7 +28,9 @@ from agent_core.reasoning.models import Goal, Plan, TaskSpec
 
 def test_thread_pool_orchestrator_enforces_active_timeout() -> None:
     release = threading.Event()
-    orchestrator = ThreadPoolPlanOrchestrator(OrchestratorConfig(max_workers=2, default_timeout=0.05))
+    orchestrator = ThreadPoolPlanOrchestrator(
+        OrchestratorConfig(max_workers=2, default_timeout=0.05)
+    )
     try:
         started = time.monotonic()
         handle = orchestrator.submit(
@@ -58,7 +60,9 @@ def test_thread_pool_orchestrator_tracks_retry_attempts() -> None:
             raise ValueError("transient")
         return "ok"
 
-    orchestrator = ThreadPoolPlanOrchestrator(OrchestratorConfig(max_workers=1, default_timeout=1.0))
+    orchestrator = ThreadPoolPlanOrchestrator(
+        OrchestratorConfig(max_workers=1, default_timeout=1.0)
+    )
     try:
         handle = orchestrator.submit(flaky, name="flaky", max_retries=2)
         deadline = time.monotonic() + 1.0

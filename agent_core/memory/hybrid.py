@@ -5,10 +5,7 @@ from __future__ import annotations
 import copy
 import logging
 import threading
-
 from collections.abc import Sequence
-
-logger = logging.getLogger(__name__)
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -19,6 +16,8 @@ from .embeddings import DeterministicHashEmbedding, EmbeddingProvider, cosine_si
 from .permissions import MemoryActor
 from .retrieval import ScoredMemory
 from .service import MemoryService
+
+logger = logging.getLogger(__name__)
 
 
 class MemoryLayer(StrEnum):
