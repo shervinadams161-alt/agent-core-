@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -40,6 +41,7 @@ class ToolRegistry:
     def __init__(self, *, default_timeout_seconds: float | None = None) -> None:
         self._tools: dict[str, Tool] = {}
         self._disabled: set[str] = set()
+        self._execution_capabilities: dict[str, set[str]] = {}
         self._lock = threading.RLock()
         self.default_timeout_seconds = default_timeout_seconds
 
@@ -110,6 +112,25 @@ class ToolRegistry:
             return float(self.default_timeout_seconds)
         return None
 
+    def _grant_execution(self, name: str) -> str:
+        """Internal runtime capability issuer; never expose the token to a tool."""
+        token = uuid.uuid4().hex
+        with self._lock:
+            self._execution_capabilities.setdefault(name, set()).add(token)
+        return token
+
+    def _consume_execution(self, name: str, token: str | None) -> bool:
+        if not token:
+            return False
+        with self._lock:
+            capabilities = self._execution_capabilities.get(name)
+            if not capabilities or token not in capabilities:
+                return False
+            capabilities.remove(token)
+            if not capabilities:
+                self._execution_capabilities.pop(name, None)
+            return True
+
     def execute(
         self,
         name: str,
@@ -117,6 +138,7 @@ class ToolRegistry:
         context: ToolContext,
         *,
         timeout_seconds: float | None = None,
+        execution_capability: str | None = None,
     ) -> tuple[ToolResult, float]:
         """Validate and execute a tool.
 
@@ -140,6 +162,15 @@ class ToolRegistry:
         if not self.is_enabled(name):
             return (
                 ToolResult.failure("tool_disabled", f"tool {name} is disabled", tool=name),
+                0.0,
+            )
+        if spec.requires_approval and not self._consume_execution(name, execution_capability):
+            return (
+                ToolResult.failure(
+                    "approval_required",
+                    "sensitive tool execution requires the governed runtime capability",
+                    tool=name,
+                ),
                 0.0,
             )
         try:

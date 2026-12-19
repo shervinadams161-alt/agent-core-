@@ -16,6 +16,7 @@ from agent_core.multi_agent import (
     SupervisorAgent,
 )
 from agent_core.multi_agent.approval_gate import DelegationApprovalGate
+from agent_core.multi_agent.contracts import WorkerCrashedError
 from agent_core.multi_agent.durable import MissionStatus, MissionStore
 
 
@@ -108,6 +109,12 @@ def test_approved_step_runs_once_on_resume_and_the_approval_is_consumed(
     assert rec.calls == ["gated", "after"]
     assert report.succeeded is True
     assert container.approvals.get(approval.id).status is ApprovalStatus.CONSUMED
+    assert not gate.release(approval.id)
+    assert container.approvals.get(approval.id).status is ApprovalStatus.CONSUMED
+    token_row = container.db.query_one(
+        "SELECT consumption_token FROM approvals WHERE id = ?", (approval.id,)
+    )
+    assert token_row is not None and token_row["consumption_token"] is None
     assert sup._missions.get("gate-approve").status == MissionStatus.COMPLETED
 
 
@@ -214,3 +221,75 @@ def test_dispatch_failure_before_the_worker_runs_keeps_the_approval(
     # Nothing ran, so the approval is restored rather than spent on a dispatch that failed.
     assert container.approvals.get(approval_id).status is ApprovalStatus.APPROVED
     assert sup._missions.get("gate-prefail").status == MissionStatus.FAILED
+
+
+def test_idempotent_retry_requires_a_new_exact_recipient_approval(container: Container) -> None:
+    gate = _gate(container)
+    registry = CapabilityRegistry(cooldown_seconds=3600, unhealthy_threshold=1)
+    for agent_id in ("worker-1", "worker-2"):
+        registry.register(
+            AgentProfile(
+                agent_id=agent_id,
+                role=AgentRole.EXECUTOR,
+                capabilities=frozenset({"deploy"}),
+                max_concurrent=1,
+            )
+        )
+    sup = SupervisorAgent(
+        "sup-gate-retry", registry, AgentMessageBus(), mission_store=MissionStore(container.db)
+    )
+    step = DelegatedStep(
+        step_id="gated",
+        required_capability="deploy",
+        requires_approval=True,
+        idempotent=True,
+    )
+    sup.coordinate([step], Recorder(), coordination_id="gate-retry", approval_gate=gate)
+    first = container.approvals.latest_for_task_tool(
+        gate._task_id,
+        "delegate:deploy",
+        arguments={"mission_id": "gate-retry", "step_id": "gated"},
+    )
+    assert first is not None
+    container.approvals.decide(first.id, approve=True, actor="operator-1")
+
+    calls: list[str] = []
+
+    def crash_then_succeed(agent, step_id, payload) -> str:
+        calls.append(agent.agent_id)
+        if agent.agent_id == "worker-1":
+            # Keep this recipient out of the next selection, as a real health
+            # transition would, while leaving worker-2 available.
+            registry.record_failure("worker-1", unhealthy_threshold=1)
+            raise WorkerCrashedError("worker lost")
+        return "ok"
+
+    parked = sup.coordinate(
+        [step], crash_then_succeed, resume_mission_id="gate-retry", approval_gate=gate
+    )
+
+    assert calls == ["worker-1"]
+    assert parked.results["gated"].error_code == "approval_pending"
+    assert not gate.release(first.id)
+    assert container.approvals.get(first.id).status is ApprovalStatus.CONSUMED
+    # Locate the new request by its recipient rather than relying on a legacy
+    # lookup, whose arguments intentionally remain the stable legacy shape.
+    second = next(
+        approval
+        for approval in container.approvals.list(task_id=gate._task_id)
+        if approval.binding and approval.binding.get("agent_id") == "worker-2"
+    )
+    assert second.id != first.id
+    assert second.status is ApprovalStatus.PENDING
+    container.approvals.decide(second.id, approve=True, actor="operator-2")
+
+    finished = sup.coordinate(
+        [step], crash_then_succeed, resume_mission_id="gate-retry", approval_gate=gate
+    )
+
+    assert finished.succeeded is True
+    assert calls == ["worker-1", "worker-2"]
+    assert container.approvals.get(first.id).status is ApprovalStatus.CONSUMED
+    assert container.approvals.get(second.id).status is ApprovalStatus.CONSUMED
+    assert not gate.release(second.id)
+    assert container.approvals.get(second.id).status is ApprovalStatus.CONSUMED

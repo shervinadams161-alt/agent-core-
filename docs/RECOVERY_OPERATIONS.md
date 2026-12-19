@@ -1,8 +1,9 @@
 # Recovery — Operator Runbook
 
 Companion to [`RECOVERY.md`](RECOVERY.md), which defines the guarantees. This page says
-what to do. Everything here runs through the Python store API; there is no HTTP route for
-reconciliation or resume.
+what to do. Explicit reconciliation and resume use the Python store API; there is no HTTP
+route for those operations. A configured scheduler can advance missions and perform
+retention and stale-reservation sweeps automatically.
 
 ## 1. Mission states
 
@@ -76,14 +77,17 @@ changed = ledger.quarantine_stale_reservations(older_than_seconds=900)
 
 The sweep marks each such row `uncertain`. An uncertain reservation **stays charged**. It is
 never released automatically, because the provider call may have completed. Release one
-only after you have confirmed with the provider that no charge occurred. Nothing runs the
-sweep on a schedule, so run it when you restart a service.
+only after you have confirmed with the provider that no charge occurred. A running mission
+scheduler performs this sweep on each tick when a ledger is configured; otherwise run it
+explicitly when you restart a service.
 
 ## 6. Retention
 
 `MissionStore.prune(updated_before=…, limit=…)` removes terminal missions, their
 checkpoints and their recovery history. It never removes a `needs_reconciliation` or
-`active` mission. No scheduler calls it, so schedule it yourself if growth matters.
+`active` mission. The configured CLI scheduler calls it every 30 ticks when retention is
+set (30 days by default); library-only configurations can leave it disabled. Review this
+automatic deletion policy before deployment.
 
 ## 7. Configuration
 

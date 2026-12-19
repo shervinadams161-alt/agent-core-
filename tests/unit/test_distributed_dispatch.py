@@ -8,18 +8,26 @@ is driven by an explicit ``advance`` rather than a sleep. Multi-process behaviou
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import Any
 
 import pytest
 
 from agent_core.agents.service import RegisterAgentRequest
 from agent_core.bootstrap import Container, build_container
-from agent_core.clock import ManualClock
+from agent_core.clock import ManualClock, format_iso
 from agent_core.config import Settings
 from agent_core.distributed import StaleLeaseError, generate_node_token
-from agent_core.errors import PermissionDeniedError
+from agent_core.distributed.mission_dispatch import DistributedMissionDispatch
+from agent_core.errors import ConflictError, PermissionDeniedError
 from agent_core.multi_agent import DelegatedStep
-from agent_core.multi_agent.requests import COMPLETED, EXPIRED, FAILED, OPEN
+from agent_core.multi_agent.requests import (
+    COMPLETED,
+    EXPIRED,
+    FAILED,
+    OPEN,
+    MissionRequestStore,
+)
 
 TRANSPORT_LEASE = 30  # distributed_lease_seconds default
 ASSIGNMENT_LEASE = 60  # mission_worker_lease_seconds default
@@ -68,6 +76,24 @@ class _World:
         if run:
             self.container.missions.run(mid)
         return mid
+
+    def gated_mission(self, *, idempotent: bool = True) -> tuple[str, Any]:
+        mid = self.container.missions.create(
+            [
+                DelegatedStep(
+                    step_id="s",
+                    required_capability="deploy",
+                    idempotent=idempotent,
+                    requires_approval=True,
+                )
+            ],
+            trace_id="gated-unit",
+        )
+        self.container.missions.run(mid)
+        approval = self.container.approvals.list()[0]
+        self.container.approvals.decide(approval.id, approve=True, actor="operator")
+        self.container.missions.run(mid)
+        return mid, approval
 
     def assignment(self, mid: str) -> dict[str, Any]:
         found = self.requests.latest_assignment(mid, "s")
@@ -280,6 +306,65 @@ def test_exhausted_delivery_fails_the_assignment_with_the_worker_error(world: _W
     assert any(d.get("reason") == "transport_exhausted" for d in reasons), reasons
 
 
+def test_unbound_node_cannot_fail_an_assignment(world: _World) -> None:
+    mid = world.mission(idempotent=False)
+    token = world.node("node-a", bind=[world.a])
+    (delivery,) = world.lease("node-a")
+    world.transport.unbind_agent("node-a", world.a)
+
+    with pytest.raises(PermissionDeniedError, match="not bound"):
+        world.dispatch.fail(
+            "node-a", token, message_id=delivery.message_id, fence=delivery.fence, error="bad"
+        )
+    assert world.assignment(mid)["state"] == OPEN
+    assert world.transport.get(delivery.message_id)["state"] == "leased"
+
+
+def test_tampered_delivery_cannot_fail_the_original_assignment(world: _World) -> None:
+    mid, approval = world.gated_mission(idempotent=False)
+    token = world.node("node-a", bind=[world.a])
+    (delivery,) = world.lease("node-a")
+    message = world.transport.get(delivery.message_id)
+    assert message is not None
+    body = dict(message["body"])
+    body["step_id"] = "tampered-step"
+    world.container.db.execute(
+        "UPDATE transport_messages SET body_json = ? WHERE message_id = ?",
+        (json.dumps(body), delivery.message_id),
+    )
+
+    assert (
+        world.dispatch.fail(
+            "node-a", token, message_id=delivery.message_id, fence=delivery.fence, error="bad"
+        )
+        == "superseded"
+    )
+    assert world.assignment(mid)["state"] == OPEN
+    assert world.transport.get(delivery.message_id)["state"] == "done"
+    assert world.container.approvals.get(approval.id).status.value == "consumed"
+
+
+def test_lapsed_assignment_cannot_be_failed_by_a_live_transport_lease(world: _World) -> None:
+    mid, _ = world.gated_mission(idempotent=False)
+    token = world.node("node-a", bind=[world.a])
+    (delivery,) = world.lease("node-a")
+    # Keep only the transport lease alive while the assignment lease lapses.
+    world.clock.advance(25)
+    world.transport.renew(delivery.message_id, "node-a", token=token, fence=delivery.fence)
+    world.clock.advance(25)
+    world.transport.renew(delivery.message_id, "node-a", token=token, fence=delivery.fence)
+    world.clock.advance(11)  # assignment lease has lapsed; transport lease remains live
+
+    assert (
+        world.dispatch.fail(
+            "node-a", token, message_id=delivery.message_id, fence=delivery.fence, error="late"
+        )
+        == "superseded"
+    )
+    assert world.assignment(mid)["state"] == OPEN
+    assert world.transport.get(delivery.message_id)["state"] == "done"
+
+
 def test_superseded_delivery_is_closed_and_never_run(world: _World) -> None:
     mid = world.mission(idempotent=True)
     world.node("node-a", bind=[world.a])
@@ -422,3 +507,87 @@ def test_node_result_completes_the_mission_end_to_end(world: _World) -> None:
     # The mission advances from the committed result, through the same path as HTTP workers.
     world.container.missions.run(mid)
     assert world.container.missions.get(mid)["status"] == "completed"
+
+
+def test_gated_delivery_cannot_change_the_assigned_agent(world: _World) -> None:
+    mid, _ = world.gated_mission()
+    assignment = world.assignment(mid)
+    message = world.transport.get(assignment["request_id"])
+    assert message is not None
+    body = dict(message["body"])
+    body["agent_id"] = world.b
+    world.container.db.execute(
+        "UPDATE transport_messages SET body_json = ? WHERE message_id = ?",
+        (json.dumps(body), assignment["request_id"]),
+    )
+    world.node("node-b", bind=[world.b])
+
+    assert world.lease("node-b") == []
+    assert world.assignment(mid)["state"] == OPEN
+
+
+def test_gated_delivery_cannot_change_its_invocation_definition(world: _World) -> None:
+    mid, _ = world.gated_mission()
+    assignment = world.assignment(mid)
+    message = world.transport.get(assignment["request_id"])
+    assert message is not None
+    body = dict(message["body"])
+    body["definition"] = dict(body["definition"])
+    body["definition"]["payload"] = {"injected": True}
+    world.container.db.execute(
+        "UPDATE transport_messages SET body_json = ? WHERE message_id = ?",
+        (json.dumps(body), assignment["request_id"]),
+    )
+    world.node("node-a", bind=[world.a])
+
+    assert world.lease("node-a") == []
+    assert world.assignment(mid)["state"] == OPEN
+
+
+def test_gated_heartbeat_rechecks_durable_authorization(world: _World) -> None:
+    mid, _ = world.gated_mission()
+    assignment = world.assignment(mid)
+    world.node("node-a", bind=[world.a])
+    (delivery,) = world.lease("node-a")
+    world.container.db.execute(
+        "UPDATE mission_requests SET approval_binding_json = ? WHERE request_id = ?",
+        ("{}", assignment["request_id"]),
+    )
+
+    with pytest.raises(ConflictError, match="no longer current or authorized"):
+        world.dispatch.heartbeat(
+            "node-a",
+            world.tokens["node-a"],
+            message_id=delivery.message_id,
+            fence=delivery.fence,
+        )
+    assert world.assignment(mid)["state"] == OPEN
+
+
+def test_gated_delivery_authorizes_in_an_independent_request_store(world: _World) -> None:
+    mid, _ = world.gated_mission()
+    independent = MissionRequestStore(
+        world.container.db,
+        clock=lambda: format_iso(world.clock.now()),
+        lease_seconds=world.requests.lease_seconds,
+    )
+    dispatch = DistributedMissionDispatch(
+        db=world.container.db,
+        transport=world.transport,
+        requests=independent,
+    )
+    token = world.node("node-independent", bind=[world.a])
+    (delivery,) = dispatch.lease("node-independent", token)
+
+    assert (
+        dispatch.complete(
+            "node-independent",
+            token,
+            message_id=delivery.message_id,
+            fence=delivery.fence,
+            outcome="succeeded",
+            output="independent node completed",
+        )
+        == "completed"
+    )
+    assert world.assignment(mid)["state"] == COMPLETED

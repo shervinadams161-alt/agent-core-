@@ -60,22 +60,54 @@ bearer token can create agents, sessions and tasks; only a caller with the
   scalars type-strict). An approval for one argument set can never authorize
   a call with a different, missing or extra argument; an unverifiable
   (`None`) argument set fails closed.
-- Approvals are single-use and per invocation: upon successful execution the
-  approval becomes `consumed`. A consumed approval never authorizes another
-  invocation and never blocks a new approval request — a second sensitive
-  call (even with identical arguments) gets a fresh pending approval.
+- Approvals are single-use and per invocation: the approval becomes `consumed`
+  at the invocation/dispatch commit point, immediately before tool execution or
+  durable assignment delivery. A consumed approval never authorizes another
+  invocation and never blocks a new approval request — a second sensitive call
+  (even with identical arguments) gets a fresh pending approval. Approved rows
+  also expire, and operators can revoke them before consumption.
 - A missing grant is always a flat denial. An approval cannot substitute for
   a grant, and an ungranted sensitive tool never parks for approval.
 - Decisions are **atomic** (conditional `UPDATE … WHERE status = 'pending'`):
   of two concurrent decisions exactly one wins and the other gets a
   structured `409 conflict`. Terminal approvals (`rejected`, `cancelled`,
-  `expired`, `consumed`) are immutable; an expired approval can never be
-  approved.
+  `revoked`, `expired`, `consumed`) are immutable; an expired approval can never
+  be approved.
 - Approvals expire (default 900 s, `AGENT_CORE_APPROVAL_TTL_SECONDS`), are
   checked lazily on read/decide/cancel/evaluate, and cannot be decided twice.
 - Only the operator key can decide; the bearer token alone gets `401`.
   When `AGENT_CORE_OPERATOR_KEY` is unset, grants and approvals are disabled
   entirely (`operator_key_not_configured`).
+
+### Delegated and distributed dispatch authorization (Mission 2)
+
+- Delegated approvals retain the legacy `delegate:<capability>` row name and
+  legacy lookup arguments for compatibility. The canonical `binding` document is
+  authoritative: it binds mission/coordination, step, resolved agent, actual
+  tool, original payload, resolved arguments, and requester/session/task owner.
+  An unbound legacy row can be read or decided, but cannot authorize an exact
+  invocation. Approval request/decision/state events and assignment history carry the binding
+  digest (and assignment approval id), never the consumption token.
+- Assignment creation validates the binding identity and the immutable mission
+  step definition before consuming an approval. A caller cannot downgrade a
+  stored `requires_approval` flag or attach an approval for another recipient,
+  tool, or payload. Replaying the same fenced assignment is a continuation, not
+  a second consumption; handoff, a new recipient, or expired-assignment
+  re-dispatch requires a fresh exact approval.
+- Worker reads, reports, heartbeats, and distributed lease/heartbeat/complete/fail
+  operations revalidate the current open assignment and its durable authorization.
+  Distributed deliveries also match the persisted request id, agent, definition,
+  payload, idempotency key, and lease state; corrupted, unbound, or superseded
+  messages are closed without execution or assignment mutation. A superseded
+  failure report closes only its delivery and returns `superseded`.
+- Independent node processes can validate a consumed approval directly from the
+  shared SQLite row without constructing an `ApprovalService`. Assignment creation
+  still requires the full approval service. One-time consumption tokens are not
+  exposed through the HTTP approval API and are cleared after assignment commit.
+- Pending and approved state, gate contexts (migration 23), assignment bindings,
+  and consumed state survive restart. The gate does not reconstruct its in-memory
+  release-token map after restart; without the original secret, release fails
+  closed and a fresh invocation approval is required.
 
 ### Tool execution
 
@@ -414,10 +446,18 @@ only to agents whose input you trust. See [`MEMORY.md`](MEMORY.md).
   events, it does not redact them; treat the operator key as the boundary.
 - **SQLite file is unencrypted** — anyone who can read `var/agent_core.db`
   sees all state. Filesystem permissions are the protection.
-- **Lazy expiry** — approvals are enforced only when read
-  or evaluated; no background sweeper runs. Memory records and sessions
-  expire the same way (on use, on the worker sweep, or on the operator
-  endpoint), not on a timer.
+- **Lazy expiry** — pending and approved approvals are enforced when read or
+  evaluated; no background approval sweeper runs. Operators can invoke the
+  expiry endpoint explicitly. Memory records and sessions expire the same way
+  (on use, on the worker sweep, or on the operator endpoint), not on a timer.
+- **Narrow, single-use release capability** — a delegation consumption token can
+  restore an approval only after a proven pre-dispatch failure. The gate's token
+  map is process-local and is not reconstructed after restart. The persisted
+  token is cleared when its assignment commits or its attempt ends, and release checks
+  the token and deadline in the same atomic update, so a concurrent commit cannot be
+  bypassed. Without the original secret, restart recovery fails closed instead of
+  resurrecting an uncertain invocation; durable assignment authorization itself
+  is SQLite-backed.
 - **Memory is not a secret store** — records are stored in plaintext and
   `shared` records are readable by every agent. Redaction of known secret
   patterns before a model call is best-effort.
@@ -512,11 +552,12 @@ The following authorization and token-handling hardening controls are enforced a
 
 - Worker reports need an agent token with the `mission:work` scope, bound to the assigned
   agent. A static API token is refused on worker routes.
-- Mission creation, run, cancel, answers, and approval cancel or expiry need the operator key.
+- Mission creation, run, cancel, answers, and approval cancel, revoke, decision, or expiry need the operator key.
 - Handoffs are default-deny. A worker names only a capability from the step's
   `allowed_handoffs`; the Supervisor chooses the recipient. Loops are refused.
-- Approvals are single-use and fail closed. An expired, cancelled, or rejected approval
-  fails the step. A resumed step does not consume or re-check an approval it already used.
+- Approvals are single-use and fail closed. An expired, cancelled, revoked, or rejected
+  approval fails the step. A resumed step does not consume or re-check an approval it
+  already used; a new recipient or invocation requires a fresh approval.
 - A non-idempotent step whose assignment lease expires is failed as `unknown_outcome`, not
   re-dispatched.
 - Full details and tests: [`MISSION_WORKERS.md`](MISSION_WORKERS.md).

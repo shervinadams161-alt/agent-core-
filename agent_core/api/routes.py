@@ -2137,7 +2137,16 @@ def build_router(container: Container) -> Router:
                 f"steps may contain at most {supervisor.limits.max_steps} entries",
                 details={"max_steps": supervisor.limits.max_steps},
             )
-        dsteps = [_parse_delegated_step(s, i) for i, s in enumerate(raw_steps, 1)]
+        dsteps = [_parse_delegated_step(s, i, mission=True) for i, s in enumerate(raw_steps, 1)]
+        raw_coordination_id = body.get("coordination_id")
+        if raw_coordination_id is not None and (
+            not isinstance(raw_coordination_id, str) or not raw_coordination_id.strip()
+        ):
+            raise ValidationError(
+                "coordination_id must be a non-empty string",
+                details={"field": "coordination_id"},
+            )
+        coordination_id = raw_coordination_id or f"coord_{uuid.uuid4().hex[:12]}"
         deadline = body.get("deadline_seconds")
         if deadline is not None and not _is_number(deadline):
             raise ValidationError("deadline_seconds must be a number")
@@ -2145,6 +2154,26 @@ def build_router(container: Container) -> Router:
         supervisor.plan_team(dsteps)
         policy, policy_source = _request_decision_policy(container, body, research=True)
         review_policy = _request_review_policy(container, body, policy, workers=False)
+        from ..multi_agent.gate_context import CoordinationGateContexts
+
+        contexts = CoordinationGateContexts(
+            db=container.db,
+            agents=container.agents,
+            sessions=container.sessions,
+            tasks=container.tasks,
+            approvals=container.approvals,
+        )
+        approval_gate = contexts.gate(
+            coordination_id,
+            create=any(step.requires_approval for step in dsteps),
+        )
+        resume_mission_id = None
+        mission_row = container.db.query_one(
+            "SELECT mission_id FROM coordination_missions WHERE mission_id = ?",
+            (coordination_id,),
+        )
+        if mission_row is not None:
+            resume_mission_id = coordination_id
         rep = supervisor.coordinate_runtime(
             dsteps,
             agent_service=container.agents,
@@ -2156,6 +2185,9 @@ def build_router(container: Container) -> Router:
             budget_ledger=container.budget_ledger,
             decision_policy=policy,
             review_policy=review_policy,
+            coordination_id=coordination_id,
+            approval_gate=approval_gate,
+            resume_mission_id=resume_mission_id,
         )
         decision = rep.decision
         if decision is not None:
@@ -2362,6 +2394,9 @@ def build_router(container: Container) -> Router:
                 "this step is not assigned to the calling agent",
                 details={"reason": "not_assigned_agent", "step_id": step_id},
             )
+        service.requests.validate_assignment_authorization(
+            assignment, mission_id=mission_id, step_id=step_id, agent_id=agent_id
+        )
         # Authorize the assignment before reading or returning its definition. A worker can
         # never use this route as an oracle for another agent's review/revision payload.
         definition = service.step_definition(mission_id, step_id)
@@ -2452,6 +2487,16 @@ def build_router(container: Container) -> Router:
         body = request.json() if request.body else {}
         reason = _body_str(body, "reason", default="") or ""
         approval = ctx.approvals.cancel(
+            request.params["approval_id"], actor=_request_actor(request), reason=reason
+        )
+        return json_response({"approval": approval.to_dict()})
+
+    def revoke_approval(request: Request) -> Response:
+        require_operator(container, request)
+        _owned_approval(request, request.params["approval_id"])
+        body = request.json() if request.body else {}
+        reason = _body_str(body, "reason", default="") or ""
+        approval = ctx.approvals.revoke(
             request.params["approval_id"], actor=_request_actor(request), reason=reason
         )
         return json_response({"approval": approval.to_dict()})
@@ -2964,6 +3009,7 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/mission-scheduler", scheduler_status)
     router.add("GET", "/v1/approvals/{approval_id}/history", approval_history)
     router.add("POST", "/v1/approvals/{approval_id}/cancel", cancel_approval)
+    router.add("POST", "/v1/approvals/{approval_id}/revoke", revoke_approval)
     router.add("POST", "/v1/approvals/expire", expire_approvals)
     router.add("POST", "/v1/conversations", create_conversation_route)
     router.add("GET", "/v1/conversations/{conversation_id}", get_conversation_route)

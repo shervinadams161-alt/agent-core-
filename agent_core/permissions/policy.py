@@ -36,6 +36,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -49,6 +50,7 @@ class ApprovalDecision(StrEnum):
     APPROVED = "approved"
     REJECTED = "rejected"
     EXPIRED = "expired"
+    REVOKED = "revoked"
     MISMATCH = "mismatch"
 
 
@@ -110,8 +112,10 @@ def check_tool_permission(
     tool: ToolSpec,
     *,
     task_id: str | None = None,
+    session_id: str | None = None,
     arguments: Mapping[str, Any] | None = None,
     approval: Approval | None = None,
+    now: datetime | None = None,
 ) -> PermissionDecision:
     """Evaluate whether ``agent`` may use ``tool`` for this invocation.
 
@@ -141,6 +145,51 @@ def check_tool_permission(
         )
 
     # Rule 2: approval-gated tools need a matching, still-valid approval.
+    if approval is not None:
+        # An approval is not a transferable permission grant.  Check the owner
+        # fields even for legacy rows that predate the canonical binding document.
+        if approval.agent_id != agent.id or (
+            session_id is not None and approval.session_id != session_id
+        ):
+            return PermissionDecision(
+                allowed=False,
+                reason="approval_required",
+                requires_approval=True,
+                approval=ApprovalDecision.PENDING,
+                risk=risk,
+            )
+        if approval.binding is not None:
+            bound_agent = approval.binding.get("agent_id")
+            bound_task = approval.binding.get("task_id")
+            bound_tool = approval.binding.get("tool_name", approval.binding.get("tool"))
+            if (
+                (bound_agent is not None and bound_agent != agent.id)
+                or (bound_task is not None and bound_task != task_id)
+                or (bound_tool is not None and bound_tool != tool.name)
+                or (
+                    "arguments" in approval.binding
+                    and not arguments_equal(approval.binding["arguments"], arguments)
+                )
+            ):
+                return PermissionDecision(
+                    allowed=False,
+                    reason="approval_arguments_mismatch",
+                    requires_approval=True,
+                    approval=ApprovalDecision.MISMATCH,
+                    risk=risk,
+                )
+        moment = now or datetime.now(UTC)
+        if (
+            approval.status in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED)
+            and moment >= approval.expires_at
+        ):
+            return PermissionDecision(
+                allowed=False,
+                reason="approval_expired",
+                requires_approval=True,
+                approval=ApprovalDecision.EXPIRED,
+                risk=risk,
+            )
     if approval is None:
         return PermissionDecision(
             allowed=False,
@@ -205,6 +254,14 @@ def check_tool_permission(
             approval=ApprovalDecision.EXPIRED,
             risk=risk,
         )
+    if status is ApprovalStatus.REVOKED:
+        return PermissionDecision(
+            allowed=False,
+            reason="approval_revoked",
+            requires_approval=True,
+            approval=ApprovalDecision.REVOKED,
+            risk=risk,
+        )
     if status is ApprovalStatus.CONSUMED:
         return PermissionDecision(
             allowed=False,
@@ -231,9 +288,17 @@ class PermissionPolicy:
         tool: ToolSpec,
         *,
         task_id: str | None = None,
+        session_id: str | None = None,
         arguments: Mapping[str, Any] | None = None,
         approval: Approval | None = None,
+        now: datetime | None = None,
     ) -> PermissionDecision:
         return check_tool_permission(
-            agent, tool, task_id=task_id, arguments=arguments, approval=approval
+            agent,
+            tool,
+            task_id=task_id,
+            session_id=session_id,
+            arguments=arguments,
+            approval=approval,
+            now=now,
         )

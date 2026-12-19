@@ -91,13 +91,14 @@ def _env() -> dict[str, str]:
 class _Fleet:
     """A container on a shared database, with worker nodes registered and bound to one agent."""
 
-    def __init__(self, settings: Settings, *, idempotent: bool) -> None:
+    def __init__(self, settings: Settings, *, idempotent: bool, gated: bool = False) -> None:
         self.container = build_container(settings, env={})
         self.db_path = settings.db_path
         self.dispatch = self.container.missions.distributed
         self.transport = self.dispatch.transport
         self.requests = self.container.mission_requests
         self.idempotent = idempotent
+        self.gated = gated
         self.agent = self.container.agents.register(
             RegisterAgentRequest(name="remote-worker", capabilities=["deploy"])
         ).id
@@ -112,10 +113,21 @@ class _Fleet:
 
     def mission(self) -> str:
         mid = self.container.missions.create(
-            [DelegatedStep(step_id="s", required_capability="deploy", idempotent=self.idempotent)],
+            [
+                DelegatedStep(
+                    step_id="s",
+                    required_capability="deploy",
+                    idempotent=self.idempotent,
+                    requires_approval=self.gated,
+                )
+            ],
             trace_id="process",
         )
         self.container.missions.run(mid)
+        if self.gated:
+            approval = self.container.approvals.list()[0]
+            self.container.approvals.decide(approval.id, approve=True, actor="operator")
+            self.container.missions.run(mid)
         return mid
 
     def assignment(self, mid: str) -> dict[str, Any]:
@@ -265,5 +277,52 @@ def test_slow_holder_past_its_lease_cannot_commit(tmp_path: Path) -> None:
         assert assignment["state"] == COMPLETED
         assert assignment["payload"]["output"].endswith("fence 2")
         assert assignment["state"] != OPEN
+    finally:
+        fleet.close()
+
+
+def test_gated_assignment_survives_container_restart(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, distributed_lease_seconds=30)
+    fleet = _Fleet(settings, idempotent=True, gated=True)
+    token = fleet.node("node-restart")
+    mid = fleet.mission()
+    request_id = fleet.assignment(mid)["request_id"]
+    fleet.close()
+
+    restarted = build_container(settings, env={})
+    try:
+        dispatch = restarted.missions.distributed
+        (delivery,) = dispatch.lease("node-restart", token)
+        assert delivery.request_id == request_id
+        assert (
+            dispatch.complete(
+                "node-restart",
+                token,
+                message_id=delivery.message_id,
+                fence=delivery.fence,
+                outcome="succeeded",
+                output="after restart",
+            )
+            == "completed"
+        )
+        assignment = restarted.mission_requests.latest_assignment(mid, "s")
+        assert assignment is not None and assignment["state"] == COMPLETED
+    finally:
+        restarted.close()
+
+
+def test_gated_delivery_completes_in_an_independent_node_process(tmp_path: Path) -> None:
+    fleet = _Fleet(_settings(tmp_path, distributed_lease_seconds=30), idempotent=True, gated=True)
+    try:
+        token = fleet.node("node-gated")
+        mid = fleet.mission()
+        request_id = fleet.assignment(mid)["request_id"]
+        proc = _spawn(fleet.db_path, "node-gated", token, "normal", 30)
+        result = _result(proc)
+
+        assert result["completed"] == 1
+        assert fleet.assignment(mid)["state"] == COMPLETED
+        message = fleet.transport.get(request_id)
+        assert message is not None and message["state"] == "done"
     finally:
         fleet.close()

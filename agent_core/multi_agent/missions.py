@@ -31,12 +31,13 @@ from ..memory.permissions import MemoryActor
 from ..models import TaskStatus
 from ..observability.mission_metrics import MissionMetrics
 from ..persistence.database import SqliteDatabase
-from .approval_gate import DelegationApprovalGate
+from .approval_gate import DelegationApprovalGate, GateDecision
 from .contracts import (
     AgentRole,
     AwaitingWorker,
     DelegatedStep,
     OutputContract,
+    PreExecutionError,
     TerminalDelegationError,
 )
 from .decision import DecisionPolicy, parse_report
@@ -149,6 +150,7 @@ class MissionDispatch:
         share: Callable[[Sequence[str], str], list[dict[str, Any]]] | None = None,
         distributed: Any | None = None,
         metrics: Any | None = None,
+        approval_gate: DelegationApprovalGate | None = None,
     ) -> None:
         self._m = MissionMetrics(metrics)
         self._mission_id = mission_id
@@ -165,6 +167,88 @@ class MissionDispatch:
         self._share = share
         # When set, opening an assignment also enqueues its delivery to a node, atomically.
         self._distributed = distributed
+        self._approval_gate = approval_gate
+        self._approval_commits: dict[tuple[str, str], dict[str, Any]] = {}
+        # The supervisor uses this to avoid sending a second, worker-visible bus message
+        # before the durable assignment commit.
+        self.durable_dispatch = True
+
+    def set_approval_commit(
+        self,
+        step_id: str,
+        agent_id: str,
+        *,
+        approval_id: str,
+        consumption_token: str,
+        binding: dict[str, Any],
+    ) -> None:
+        """Pass the one-time commit capability to the assignment transaction."""
+        self._approval_commits[(step_id, agent_id)] = {
+            "approval_id": approval_id,
+            "consumption_token": consumption_token,
+            "binding": dict(binding),
+        }
+
+    def _authorize_new_dispatch(
+        self,
+        step: DelegatedStep,
+        agent_id: str,
+        payload: Mapping[str, Any] | None,
+    ) -> None:
+        """Authorize one new invocation for the actual recipient.
+
+        This is used for initial direct dispatch, handoff, and idempotent redispatch.
+        A pending decision parks without changing the old assignment; an approved
+        decision is consumed once and its token is passed to the assignment transaction.
+        """
+        if not step.requires_approval or (step.step_id, agent_id) in self._approval_commits:
+            return
+        if self._approval_gate is None:
+            raise TerminalDelegationError(
+                "step requires approval but no approval gate is configured",
+                code="approval_gate_missing",
+            )
+        arguments = dict(payload or {})
+        outcome = self._approval_gate.check(
+            step,
+            mission_id=self._mission_id,
+            agent_id=agent_id,
+            tool_name=step.required_tool,
+            arguments=arguments,
+        )
+        if outcome.decision is GateDecision.PENDING:
+            raise AwaitingWorker(agent_id, "approval_pending")
+        if outcome.decision is not GateDecision.ALLOW:
+            raise TerminalDelegationError(
+                outcome.reason,
+                code="approval_denied",
+            )
+        committed = self._approval_gate.commit(
+            outcome.approval_id,
+            step=step,
+            mission_id=self._mission_id,
+            agent_id=agent_id,
+            tool_name=step.required_tool,
+            arguments=arguments,
+        )
+        if committed.decision is not GateDecision.ALLOW or not committed.commit_token:
+            raise TerminalDelegationError(
+                committed.reason,
+                code="approval_denied",
+            )
+        self.set_approval_commit(
+            step.step_id,
+            agent_id,
+            approval_id=outcome.approval_id or committed.approval_id or "",
+            consumption_token=committed.commit_token,
+            binding=self._approval_gate.binding_for(
+                step,
+                mission_id=self._mission_id,
+                agent_id=agent_id,
+                tool_name=step.required_tool,
+                arguments=arguments,
+            ),
+        )
 
     def register_step(self, step: DelegatedStep) -> None:
         """Make a supervisor-generated step available to the durable dispatcher.
@@ -182,23 +266,41 @@ class MissionDispatch:
                 code="step_not_registered",
             )
         definition = None if step_id in self._defined_step_ids else serialize_step(step)
+        commit = self._approval_commits.get((step_id, agent_id))
+        if step.requires_approval and commit is None:
+            raise PreExecutionError("approval-gated assignment has no exact approval commit")
+        approval_id = commit["approval_id"] if commit else None
+        approval_binding = commit["binding"] if commit else None
+        consumption_token = commit["consumption_token"] if commit else None
         if self._distributed is None:
-            return self._requests.open_assignment(
+            assignment = self._requests.open_assignment(
                 self._mission_id,
                 step_id,
                 agent_id,
                 actor=self._actor,
                 payload=payload,
                 definition=definition,
+                approval_id=approval_id,
+                approval_binding=approval_binding,
+                consumption_token=consumption_token,
             )
-        return self._distributed.open_assignment(
-            mission_id=self._mission_id,
-            step=step,
-            agent_id=agent_id,
-            actor=self._actor,
-            payload=payload,
-            definition=definition,
-        )
+        else:
+            assignment = self._distributed.open_assignment(
+                mission_id=self._mission_id,
+                step=step,
+                agent_id=agent_id,
+                actor=self._actor,
+                payload=payload,
+                definition=definition,
+                approval_id=approval_id,
+                approval_binding=approval_binding,
+                consumption_token=consumption_token,
+            )
+        if commit is not None:
+            self._approval_commits.pop((step_id, agent_id), None)
+            if self._approval_gate is not None and approval_id is not None:
+                self._approval_gate.forget(approval_id)
+        return assignment
 
     def _grant_inputs(self, payload: Any, agent_id: str) -> dict[str, Any]:
         """Grant ``agent_id`` read access to the payload's artifacts and return their references.
@@ -227,9 +329,30 @@ class MissionDispatch:
         prior = assignment.get("payload") or {}
         return {"artifact_refs": list(prior.get("artifact_refs") or ())}
 
-    # Used by the Supervisor to skip a second approval check for a dispatched step.
+    # Used by the Supervisor to skip a second approval check only for continuation of
+    # an authorized assignment. Failed/cancelled/unauthorized rows never suppress a
+    # fresh approval; MissionDispatch handles new recipients for handoff/redispatch.
     def dispatched(self, step_id: str) -> bool:
-        return self._requests.latest_assignment(self._mission_id, step_id) is not None
+        assignment = self._requests.latest_assignment(self._mission_id, step_id)
+        if assignment is None:
+            return False
+        step = self._steps.get(step_id)
+        if step is None:
+            return False
+        if not step.requires_approval:
+            return True
+        # MissionDispatch authorizes a new recipient itself for handoff/redispatch;
+        # an existing authorized row only continues or supplies a prior outcome.
+        return not (
+            assignment["state"] not in (OPEN, COMPLETED, EXPIRED)
+            or not self._requests._assignment_authorization_valid(
+                assignment,
+                mission_id=self._mission_id,
+                step_id=step_id,
+                agent_id=assignment["agent_id"],
+                binding=None,
+            )
+        )
 
     def __call__(self, candidate: Any, step_id: str, payload: Any) -> Any:
         agent_id = candidate.agent_id  # the executor receives the AgentProfile
@@ -243,9 +366,21 @@ class MissionDispatch:
             )
         assignment = req.latest_assignment(mid, step_id)
         if assignment is None:
+            self._authorize_new_dispatch(step, agent_id, payload)
             grant = self._grant_inputs(payload, agent_id)
             self._open(step_id, agent_id, grant)
             raise AwaitingWorker(agent_id, "assigned")
+        if step.requires_approval and not self._requests._assignment_authorization_valid(
+            assignment,
+            mission_id=mid,
+            step_id=step_id,
+            agent_id=assignment["agent_id"],
+            binding=None,
+        ):
+            raise TerminalDelegationError(
+                "assignment is not bound to a valid approval",
+                code="assignment_unauthorized",
+            )
         state = assignment["state"]
         if state == COMPLETED:
             output = str(assignment["payload"].get("output", ""))
@@ -281,6 +416,7 @@ class MissionDispatch:
                 raise TerminalDelegationError(
                     "no other worker is available to re-dispatch", code="assignment_expired"
                 )
+            self._authorize_new_dispatch(step, recipient, payload)
             grant = self._grant_inputs(payload, recipient)
             self._open(step_id, recipient, grant)
             self._m.retry("lease_lapsed")
@@ -294,7 +430,7 @@ class MissionDispatch:
 
         handoff = req.open_handoff(mid, step_id) or req.accepted_handoff(mid, step_id)
         if handoff is not None:
-            return self._resolve_handoff(handoff, assignment, step)
+            return self._resolve_handoff(handoff, assignment, step, payload)
 
         answered = self._answered_clarification(step_id)
         if answered is not None:
@@ -313,7 +449,11 @@ class MissionDispatch:
         return None
 
     def _resolve_handoff(
-        self, handoff: dict[str, Any], assignment: dict[str, Any], step: DelegatedStep
+        self,
+        handoff: dict[str, Any],
+        assignment: dict[str, Any],
+        step: DelegatedStep,
+        payload: Mapping[str, Any] | None,
     ) -> str:
         """The Supervisor, not the worker, chooses the recipient of a handoff."""
         req = self._requests
@@ -344,6 +484,19 @@ class MissionDispatch:
                 FAILED,
                 actor=self._actor,
                 detail={"reason": "handoff_artifact_unavailable"},
+            )
+            raise
+        try:
+            self._authorize_new_dispatch(step, recipient, payload)
+        except TerminalDelegationError:
+            # No new recipient was authorized.  Close the requested transfer and the
+            # old assignment as failed rather than leaving a misleading open handoff.
+            req.cancel_request(handoff["request_id"], actor=self._actor, reason="approval_denied")
+            req.close_assignment(
+                assignment,
+                FAILED,
+                actor=self._actor,
+                detail={"reason": "approval_denied"},
             )
             raise
         req.assign_handoff(handoff["request_id"], recipient, actor=self._actor)
@@ -424,41 +577,49 @@ class MissionService:
         self._dag_mirror = mirror
 
     def reconcile_dag(self, mission_id: str) -> None:
-        """Repair a linked plan mirror without advancing a terminal mission."""
+        """Close terminal gate state and repair a linked plan mirror, if present."""
         mission = self._missions.get(mission_id)
+        if mission.status in MissionStatus.TERMINAL:
+            self._cancel_gate_task(mission_id)
         if not isinstance(mission.state.get("dag"), Mapping):
             return
-        if mission.status in (MissionStatus.CANCELLED, MissionStatus.FAILED):
-            self._cancel_gate_task(mission_id)
         if self._dag_mirror is not None:
             self._dag_mirror(mission_id)
 
     def _cancel_gate_task(self, mission_id: str) -> None:
-        """Close approvals attached to a DAG mission's supervisor gate context."""
-        row = self._db.query_one(
-            "SELECT task_id FROM mission_gate_contexts WHERE mission_id = ?", (mission_id,)
+        """Close every unconsumed approval owned by a mission's gate contexts.
+
+        Durable external missions use ``mission_gate_contexts``.  The coordinator
+        route instead stores the same requester/session/task identity in
+        ``coordination_gate_contexts``.  Both tables can describe one mission, so
+        clean up each distinct task rather than accidentally leaving an approved
+        coordinator approval usable after its mission has ended.
+        """
+        rows = self._db.query_all(
+            "SELECT task_id FROM mission_gate_contexts WHERE mission_id = ? "
+            "UNION SELECT task_id FROM coordination_gate_contexts WHERE coordination_id = ?",
+            (mission_id, mission_id),
         )
-        if row is None:
-            return
-        task_id = str(row["task_id"])
-        self._approvals.cancel_pending_for_task(task_id, actor="system")
-        try:
-            task = self._tasks.get(task_id)
-        except NotFoundError:
-            return
-        if task.status not in (
-            TaskStatus.SUCCEEDED,
-            TaskStatus.FAILED,
-            TaskStatus.CANCELLED,
-            TaskStatus.TIMED_OUT,
-        ):
-            with suppress(ConflictError):
-                # A concurrent worker/runtime transition is already authoritative.
-                self._tasks.cancel(
-                    task_id,
-                    reason=f"mission {mission_id} ended",
-                    actor="system",
-                )
+        for row in rows:
+            task_id = str(row["task_id"])
+            self._approvals.cancel_unconsumed_for_task(task_id, actor="system")
+            try:
+                task = self._tasks.get(task_id)
+            except NotFoundError:
+                continue
+            if task.status not in (
+                TaskStatus.SUCCEEDED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+                TaskStatus.TIMED_OUT,
+            ):
+                with suppress(ConflictError):
+                    # A concurrent worker/runtime transition is already authoritative.
+                    self._tasks.cancel(
+                        task_id,
+                        reason=f"mission {mission_id} ended",
+                        actor="system",
+                    )
 
     @property
     def distributed(self) -> Any | None:
@@ -581,9 +742,13 @@ class MissionService:
 
     def _create_gate_context(self, mission_id: str) -> None:
         """Approval-gated steps need a requester, session, and task to attach approvals to."""
-        agent = self._agents.register(
-            RegisterAgentRequest(name=f"mission-gate-{mission_id}", activate=True)
-        )
+        # Keep the original name for new contexts.  Retention can leave an audit
+        # agent behind; use a fresh internal owner if a reused mission id collides
+        # with it, so old pending approvals cannot authorize the new mission.
+        name = f"mission-gate-{mission_id}"
+        if self._db.query_one("SELECT 1 FROM agents WHERE name = ?", (name,)) is not None:
+            name = f"mission-gate-{uuid.uuid4().hex}"
+        agent = self._agents.register(RegisterAgentRequest(name=name, activate=True))
         session = self._sessions.create(agent_id=agent.id)
         self._sessions.activate(session.id)
         task = self._tasks.create(
@@ -663,7 +828,9 @@ class MissionService:
             report = self._run(mission_id, deadline_seconds=deadline_seconds, executor=executor)
             self._settle(mission_id)
             mission = self._missions.get(mission_id)
-            if executor is None and isinstance(mission.state.get("dag"), Mapping):
+            if mission.status in MissionStatus.TERMINAL or (
+                executor is None and isinstance(mission.state.get("dag"), Mapping)
+            ):
                 self.reconcile_dag(mission_id)
         self.publish(mission_id)
         return report
@@ -747,6 +914,7 @@ class MissionService:
                 share=self._share_for(mission_id),
                 distributed=self._distributed,
                 metrics=self._m.registry,
+                approval_gate=self._approval_gate(mission_id),
             )
         # Read the exact policies from durable state.  Both operator runs and scheduler
         # ticks therefore enter the same supervisor decision/review lifecycle, and a
@@ -798,6 +966,10 @@ class MissionService:
                     details={"mission_id": mission_id, "status": mission.status},
                 )
             cancelled = self._requests.cancel_mission(mission_id, actor=actor)
+            # The synthetic gate task owns both delegation and any nested canonical
+            # approvals.  Cancellation closes approved-but-unconsumed rows as well as
+            # pending rows; consumed assignments remain fenced by their request state.
+            self._cancel_gate_task(mission_id)
             self._missions.update(
                 mission_id,
                 expected_version=mission.version,

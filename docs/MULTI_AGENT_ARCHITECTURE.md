@@ -156,9 +156,11 @@ Messages carry `message_id`, `correlation_id`, `trace_id`, `parent_task_id`, and
 `created_at`. The supervisor sets `correlation_id` to the delegation id and `trace_id`
 to the caller's trace.
 
-*Not implemented:* a persistent message store (history is in memory), a
-`CLARIFICATION_REQUEST` round-trip, and peer-to-peer collaboration. `HANDOFF`,
-`PROGRESS`, `CANCELLATION`, and `COORDINATION` exist as message types only.
+The request/reply history and dedupe cache above are bounded in-memory state when no
+`ConversationStore` is configured. With the bootstrap store, conversation messages and
+dedupe records are persisted; see **Peer collaboration lifecycle** below. Worker
+clarification and handoff use their dedicated durable mission routes. `HANDOFF`,
+`PROGRESS`, `CANCELLATION`, and `COORDINATION` are message types, not a second runtime.
 
 ## Shared context and memory
 
@@ -200,9 +202,10 @@ worker read access just before dispatch, and a failed grant rejects that candida
 worker then reads through the store, which checks the grant. Outputs above the size cap stay
 inline and no artifact is created.
 
-Neither the shared-memory hub nor the artifact store is exposed over HTTP. Both are wired
-into the container (`container.artifacts`, `container.shared_memory`), and the supervisor uses
-the artifact store.
+The shared-memory hub has no generic HTTP namespace API, but artifact metadata/content and
+grant/revoke routes are exposed under `/v1/artifacts*`. Both stores are wired into the
+container (`container.artifacts`, `container.shared_memory`), and the supervisor uses the
+artifact store.
 
 ## Budgets and cost
 
@@ -239,19 +242,26 @@ is built on the existing `ApprovalService` and bound to a real task and session:
   (`approval_pending`). Nothing is dispatched. The mission stays `ACTIVE`, and its
   dependents are parked as `dependency_waiting`.
 * Approved: the check does not spend the approval. The approval is consumed (single use)
-  at the commit point, immediately before the worker runs. If the attempt fails before the
-  worker starts (policy denial, rejection, `PreExecutionError`, clarification or handoff
-  request), the consumption is reversed (`ApprovalService.release_unused`) so a later
-  dispatch can use it. A release is refused after expiry, and the approval then stays
-  consumed. A worker that started may have had side effects, so its approval is not released.
-* Rejected, expired, cancelled, or already consumed: the step fails (`approval_denied`).
-* No gate configured: the step fails closed (`approval_gate_missing`).
+  at the commit point, immediately before the worker runs. For an in-process attempt that
+  fails before the worker starts (policy denial, rejection, `PreExecutionError`, clarification
+  or handoff request), the original one-time token can reverse the consumption so a later
+  identical pre-side-effect attempt can use it. A durable assignment instead retains the
+  consumed approval as its authorization and clears the token at commit. Release is refused
+  after expiry or after the token has been cleared; a worker that started may have had side
+  effects, so its approval is not released. Attempt termination retires the token in
+  memory and SQLite; a retry after a started attempt requires a fresh exact recipient
+  approval rather than carrying the prior commit forward.
+* Rejected, expired, cancelled, revoked, or incompatible legacy rows fail (`approval_denied`).
+  A consumed exact invocation is never reused; a new invocation receives a fresh approval
+  request. No gate configured fails closed (`approval_gate_missing`).
 
 Resuming a parked mission re-checks the gate. The approval is recorded through the same
 `decide` path as tool approvals, with the actor and decision reason kept.
 
-**HTTP does not accept `requires_approval`.** The API rejects unknown step fields with
-400, so a client cannot set this flag and have it silently ignored.
+**HTTP accepts explicit `requires_approval`.** The coordinator supplies a durable
+`CoordinationGateContexts` gate and parks flagged steps before dispatch. Repeat the request
+with the same `coordination_id` after the operator decision to resume. Unknown step fields
+are still rejected with 400, so a client cannot set a misspelled flag and have it ignored.
 
 ## Clarification and handoff
 
@@ -306,10 +316,12 @@ The full contract is in [`RECOVERY.md`](RECOVERY.md); operator steps are in
 * **Outcome.** A mission is `completed` or `failed` when it finishes, `needs_reconciliation`
   when an outcome is uncertain, and stays `active` while steps are parked.
 
-Missions and checkpoints are kept until `MissionStore.prune(updated_before=...)` removes
-them. Only terminal missions are eligible, and a batch is bounded by `limit`. Pruning runs
-only when called. No scheduler calls it yet, so growth is still unbounded in a deployment
-that does not call it.
+Missions and checkpoints are removed only by `MissionStore.prune(updated_before=...)`.
+Only terminal missions are eligible, and a batch is bounded by `limit`. The normal CLI
+scheduler is enabled by default and prunes every 30 ticks when retention is configured
+(30 days by default); a library-only `SchedulerConfig` leaves retention disabled unless
+set explicitly. There is no HTTP prune route. Automatic deletion is therefore a deployment
+retention-policy decision, not an operator-only action.
 
 Testing is split and labelled. **Process-level** tests in
 `tests/integration/test_mission_recovery_process.py` run a real child process that calls
@@ -353,9 +365,9 @@ Without a policy, `coordinate` behaves as before, and no consensus is claimed.
 * Unsupported evidence, missing specialists (`no_report` for plain-text output), abstentions,
   conflicts, and dissent stay in the decision payload. Plain text is never evidence.
 * Limits: research runs through the runtime's budget admission and approval gate, and fails closed
-  when either refuses. `coordinate_runtime` does not apply `DelegationApprovalGate`, so
-  approval-gated steps fail closed over HTTP. The HTTP path uses the local task runtime, not
-  external workers.
+  when either refuses. Direct `coordinate_runtime` callers must supply a `DelegationApprovalGate`
+  for flagged steps; the HTTP coordinator supplies its durable gate context. The HTTP path uses
+  the local canonical task runtime, not external workers.
 
 For review-enabled DAG plans, `planning/dag_review.py` is the adapter between durable
 `plan_steps` rows and the supervisor checkpoint. It does not re-execute original tasks. The
@@ -477,10 +489,11 @@ See [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md) for the full list. Th
 no model-assisted selection or dynamic agent creation, no distributed reviewer pool, and no
 trustworthy token/cost metering from an arbitrary custom worker executor. Approval gates,
 clarification/handoff, durable resume, shared memory, artifacts, consensus, and independent
-review are implemented on their respective library, HTTP, durable-mission, and DAG-review paths;
-they are not all exposed by the legacy `/v1/supervisor/coordinate` request. In particular, that
-legacy route does not provide operator controls to resume, gate, answer, or hand off a step;
-use the durable mission and task-approval APIs for those operations.
+review are implemented on their respective library, HTTP, durable-mission, and DAG-review paths.
+The `/v1/supervisor/coordinate` request supports explicit approval gating and durable resume by
+`coordination_id`; it does not provide separate operator controls to answer or hand off a
+coordination-runtime step. Use the durable mission worker routes for external-worker
+clarification/handoff and `/v1/approvals*` for canonical task decisions.
 
 ## Mission 5: external workers, clarifications, handoffs, approvals over HTTP
 

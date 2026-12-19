@@ -49,6 +49,7 @@ from ..multi_agent.supervisor import (
     PreExecutionError,
     SupervisorAgent,
     TerminalDelegationError,
+    _DecisionAgentState,
 )
 from ..observability.logging import JsonLogger, get_logger
 from ..runtime.base import ExecutionReport
@@ -579,9 +580,32 @@ class DagPlanExecutor:
         reports: list[ExecutionReport] = []
         tool_executions: list[dict[str, Any]] = []
         rounds = 0
+        decision_state: _DecisionAgentState | None = None
+        decision_state_revision: int | None = None
         while rounds < _MAX_EXECUTION_ROUNDS:
             rounds += 1
             runs = {run.step_id: run for run in self._store.list_step_runs(plan.id, plan.revision)}
+            if decision_state_revision != plan.revision:
+                raw_decision_policy = plan.goal_spec.get("decision_policy")
+                policy = (
+                    DecisionPolicy.from_dict(raw_decision_policy) if raw_decision_policy else None
+                )
+                decision_state = (
+                    _DecisionAgentState(policy)
+                    if policy is not None and (policy.min_specialists > 1 or policy.min_voters > 1)
+                    else None
+                )
+                decision_state_revision = plan.revision
+            if decision_state is not None:
+                # Plan steps are delegated in separate supervisor calls.  Seed
+                # claims only from final runs: a pending/waiting/retrying step
+                # must be able to continue on its existing authorized worker.
+                with decision_state.lock:
+                    decision_state.agents.update(
+                        run.agent_id
+                        for run in runs.values()
+                        if run.status in _TERMINAL_RUN and run.agent_id
+                    )
             # Reconcile rows left RUNNING by a terminated executor with
             # canonical task state.  Never recover tasks globally from inside a
             # plan: that could interrupt unrelated plans/sessions.  A task that
@@ -701,6 +725,7 @@ class DagPlanExecutor:
                         budget=budget,
                         trace_id=trace_id,
                         actor=actor,
+                        decision_state=decision_state,
                     ): step_id
                     for step_id in batch
                 }
@@ -855,6 +880,7 @@ class DagPlanExecutor:
         budget: PlanBudget,
         trace_id: str | None,
         actor: str,
+        decision_state: _DecisionAgentState | None = None,
     ) -> _StepOutcome:
         step = next((item for item in plan.steps if item.id == run.step_id), None)
         if step is None:
@@ -887,6 +913,7 @@ class DagPlanExecutor:
                 budget=budget,
                 trace_id=trace_id,
                 actor=actor,
+                decision_state=decision_state,
             )
         except BudgetExceededError as exc:
             failed = replace(
@@ -946,10 +973,17 @@ class DagPlanExecutor:
         budget: PlanBudget,
         trace_id: str | None,
         actor: str,
+        decision_state: _DecisionAgentState | None = None,
     ) -> _StepOutcome:
         if step.capability:
             return self._start_delegated(
-                plan, step, run, budget=budget, trace_id=trace_id, actor=actor
+                plan,
+                step,
+                run,
+                budget=budget,
+                trace_id=trace_id,
+                actor=actor,
+                decision_state=decision_state,
             )
         target = agent
         target_session = session
@@ -981,6 +1015,7 @@ class DagPlanExecutor:
         budget: PlanBudget,
         trace_id: str | None,
         actor: str,
+        decision_state: _DecisionAgentState | None = None,
     ) -> _StepOutcome:
         supervisor = self._supervisor
         if supervisor is None:
@@ -1073,6 +1108,7 @@ class DagPlanExecutor:
             depth=1,
             deadline_seconds=deadline_seconds,
             trace_id=trace_id,
+            _decision_agent_state=decision_state,
         )
         if "outcome" in captured:
             outcome = captured["outcome"]

@@ -36,6 +36,7 @@ from ..clock import Clock, SystemClock, format_iso
 from ..context.model_context import ModelContextBuilder
 from ..errors import (
     AgentCoreError,
+    ApprovalExpiredError,
     BudgetExceededError,
     ConflictError,
     ContextOverflowError,
@@ -869,7 +870,13 @@ class ModelTaskRunner(RuntimeSupport):
             else None
         )
         decision = check_tool_permission(
-            agent, spec, task_id=task.id, arguments=proposal.arguments, approval=approval
+            agent,
+            spec,
+            task_id=task.id,
+            session_id=session.id,
+            arguments=proposal.arguments,
+            approval=approval,
+            now=self._clock.now(),
         )
 
         if not decision.allowed:
@@ -958,18 +965,38 @@ class ModelTaskRunner(RuntimeSupport):
             )
             if value is not None
         ]
+        approval_id = (
+            approval.id
+            if approval is not None and approval.status is ApprovalStatus.APPROVED
+            else None
+        )
+        if approval_id is not None:
+            try:
+                self._approvals.consume(approval_id)
+            except (ConflictError, ApprovalExpiredError) as exc:
+                self._transition_proposal(
+                    proposal, current_status, ProposalStatus.DENIED, trace_id=trace_id
+                )
+                return self._finish_failure(
+                    task,
+                    executed,
+                    code="approval_unavailable",
+                    message="approval is no longer usable",
+                    reason=f"proposal {proposal.position}: approval could not be consumed",
+                    trace_id=trace_id,
+                    error_details={"detail": str(exc)},
+                )
+        execution_capability = (
+            self._registry._grant_execution(proposal.tool_name) if approval_id is not None else None
+        )
         with trace.span("tool.execute", tool=proposal.tool_name, step=proposal.position):
             result, duration_ms = self._registry.execute(
                 proposal.tool_name,
                 proposal.arguments,
                 tool_context,
                 timeout_seconds=min(timeouts) if timeouts else None,
+                execution_capability=execution_capability,
             )
-        approval_id = (
-            approval.id
-            if (approval is not None and approval.status is ApprovalStatus.APPROVED)
-            else None
-        )
         execution = ToolExecution(
             id=new_execution_id(),
             task_id=task.id,
@@ -1013,8 +1040,6 @@ class ModelTaskRunner(RuntimeSupport):
             trace_id=trace_id,
         )
         self._tasks.mark_tool_call(task.id, 1)
-        if approval is not None and approval.status is ApprovalStatus.APPROVED:
-            self._approvals.consume(approval.id)
         # Record the tool result in the transcript (deduplicated per proposal).
         self._conversation.append(
             session_id=session.id,
@@ -1091,7 +1116,7 @@ class ModelTaskRunner(RuntimeSupport):
         except ConflictError:
             current = self._tasks.get(task.id)
             if current.status is TaskStatus.CANCELLED:
-                self._approvals.cancel_pending_for_task(task.id, actor="runtime")
+                self._approvals.cancel_unconsumed_for_task(task.id, actor="runtime")
                 self._proposals.cancel_pending_for_task(task.id, actor="runtime")
             self._release_agent_after_task(current, trace_id=trace_id)
             return ExecutionReport(task=current, completed=False, tool_executions=executed)

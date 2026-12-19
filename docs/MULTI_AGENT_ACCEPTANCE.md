@@ -1,10 +1,13 @@
-# Multi-agent acceptance matrix (Mission 7 historical audit + Mission 1 addendum)
+# Multi-agent acceptance matrix (historical audit + Mission 1, 2, and 4 addenda)
 
 > **Historical snapshot:** sections 1–9 describe the Mission 7 audit at commit `bfd3c26`.
 > They are retained as audit evidence, not as current branch status. The Mission 1 addendum at
-> the end records the DAG-review integration completed on 2026-12-18 and supersedes the rows
-> about missing PR #7 integration and missing durable review gates. Current open boundaries are
-> in [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md).
+> the end records the DAG-review integration completed on 2026-12-18. The Mission 2 addendum
+> supersedes the historical coordination-approval and distributed-dispatch gaps, including the
+> statement that `/v1/supervisor/coordinate` lacks an approval gate. The Mission 4 addendum below
+> supersedes stale row-level statements about planning, collaboration routes, and route counts.
+> Current open boundaries are in [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md) and the
+> [Mission 4 final report](MISSION4_FINAL_REPORT.md).
 
 This matrix maps each requirement to the code and tests that back it. It separates what is
 verified at runtime from what is only a library API. It records what is simulated, what runs
@@ -28,15 +31,15 @@ calls in tests use the mock provider.
 | Step | Status | Implementation | Tests | Notes |
 |---|---|---|---|---|
 | Mission creation | Verified (HTTP) | `multi_agent/missions.py` `MissionService.create`; `POST /v1/missions` | `tests/integration/test_mission_http_process.py` (process) | Durable mission row |
-| Task analysis | Not built on this branch | Planning lives in PR #7 (`agent_core/planning/*`), not merged | None on this branch | See section 6 |
+| Task analysis | Historical snapshot only; superseded by Mission 4 | Planning lived in PR #7 at the snapshot; it is now merged and wired through `agent_core/planning/*` | Current planning/DAG/mission tests are listed in the Mission 4 addendum | See the Mission 4 addendum below |
 | Specialist selection | Verified (library) | `multi_agent/registry.py` `select`; `multi_agent/selection.py` | `tests/unit/test_multi_agent_selection.py` (21) | Deterministic ordering; optional model assist, validated and shortlisted |
 | Model routing | Verified (library) | `multi_agent/model_routing.py` `route_step`; `providers/router.py` `ModelRouter` | `test_multi_agent_selection.py`; mock provider only | Fails closed on unavailable preference |
 | Delegation | Verified (HTTP) | `multi_agent/requests.py` assignments; `MissionDispatch` | `test_mission_http_process.py`, `test_mission_external_workers.py` | External worker over HTTP with `mission:work` token |
-| Agent collaboration (peer messages) | Partial | `multi_agent/bus.py`, `multi_agent/conversations.py` | Existing bus security tests; no dedicated Mission 5 collaboration tests | **No HTTP routes.** See section 3 |
+| Agent collaboration (peer messages) | Historical snapshot: partial; superseded for the persisted conversation HTTP surface | `multi_agent/bus.py`, `multi_agent/conversations.py` | Existing bus security and collaboration HTTP tests | The raw bus `history()` view remains internal; see section 3 and the Mission 4 addendum |
 | Independent review | Verified (library) | `multi_agent/review.py`; Mission 2 exclusion rules | `test_multi_agent_review*.py` | Mission 2 reviewer exclusion reasons (self-review, duplicate reviewer, and others) |
 | Evidence comparison, consensus | Verified (library) | `multi_agent/consensus.py`, `decision.py` | `test_multi_agent_consensus.py`, `test_multi_agent_decision*.py` | |
 | Conflict resolution | Verified (library) | Review and consensus paths | `test_multi_agent_review_lifecycle.py` | |
-| Approval where required | Verified (HTTP) | `multi_agent/approval_gate.py`; `/v1/approvals*` | `test_mission_http_process.py` (approval cases), `test_multi_agent_approval_gate.py` | `/v1/supervisor/coordinate` has **no approval gate**; approval-gated work is refused there |
+| Approval where required | Verified (HTTP) | `multi_agent/approval_gate.py`; `/v1/approvals*` | `test_mission_http_process.py` (approval cases), `test_multi_agent_approval_gate.py` | At the historical snapshot, `/v1/supervisor/coordinate` had no approval gate; the Mission 2 addendum below supersedes that gap |
 | Artifact and memory exchange | Partial | `multi_agent/artifacts.py`, `shared_memory.py` | `test_multi_agent_artifact_sharing.py`, `test_shared_memory_artifact_security.py` | Grant expiry and scope revocation are in code; handoff context transfer is only partially tested |
 | Result validation | Partial | Review verdicts and `result_from_dict` | Review tests | No separate validator for arbitrary worker output |
 | Mission completion | Verified (HTTP) | `MissionService.run`, state machine | `test_mission_http_process.py`, `test_mission_recovery_process.py` | |
@@ -48,8 +51,8 @@ calls in tests use the mock provider.
 | Background execution | Verified (process) | `multi_agent/scheduler.py`; `tests/integration/test_mission_scheduler_process.py` | Mission 4 scheduler runs without an operator calling `run` |
 | Process restart recovery | Verified (process) | `tests/integration/test_mission_recovery_process.py`; `test_mission_http_process.py` restart cases | |
 | Safe retry and reconciliation | Verified (simulated + process) | Non-idempotent expiry produces `unknown_outcome`; idempotent expiry re-dispatches; `tests/unit/test_mission_scheduler.py` | Reconciliation is a state, not an automated resolver |
-| Distributed worker execution | Partial | Durable fenced transport and node registry: `agent_core/distributed/transport.py`, `tests/unit/test_distributed_transport.py`, `tests/integration/test_distributed_transport_process.py` | **Not used by missions.** No HTTP node endpoints, no broker, no remote blob backend |
-| Complete permission enforcement | Partial | All 120 non-public routes have an `_EXACT` scope entry; default is `operator:admin`; bus is `default_deny=True` in bootstrap. Nine collaboration routes are registered (`/v1/conversations*`, `/v1/artifacts/{id}/grants*`, handoffs) | The `_EXACT` scope entries for the operator-gated routes are not the gate: `auth=operator` is checked first and refuses agent tokens. Scope entries for those routes are therefore documentation only |
+| Distributed worker execution | Partial | Durable fenced transport and node registry: `agent_core/distributed/transport.py`, `tests/unit/test_distributed_transport.py`, `tests/integration/test_distributed_transport_process.py` | Durable mission dispatch is integrated; no HTTP node endpoints, broker, or remote blob backend |
+| Complete permission enforcement | Partial | All 121 non-public routes have an `_EXACT` scope entry; default is `operator:admin`; bus is `default_deny=True` in bootstrap. Nine collaboration routes are registered (`/v1/conversations*`, `/v1/artifacts/{id}/grants*`, handoffs) | The `_EXACT` scope entries for the operator-gated routes are not the gate: `auth=operator` is checked first and refuses agent tokens. Scope entries for those routes are therefore documentation only |
 | Token and cost budget enforcement | Partial | `providers/intelligence.py` `BudgetLedger`; `tests/unit/test_multi_agent_budget.py` | Per-mission/worker/role/model attribution is **not built** (section 4) |
 | Traceable decisions and audit history | Partial | Mission events, recovery events, request history (`GET .../history`) | No per-mission trace and no operational report (section 4) |
 
@@ -112,7 +115,7 @@ calls in tests use the mock provider.
 - `agent_core/planning/dag_executor.py` calls `SupervisorAgent` directly through
   `supervisor.registry` and `supervisor.coordinate`. It does not use `MissionService`. As a
   result it gets none of the durable mission guarantees: no persisted state, no restart
-  resume, no approval gate, and no scheduler.
+  resume, no approval gate at that historical snapshot, and no scheduler.
 - **Required integration before reasoning and planning can use the completed lifecycle:**
   route `dag_executor` through `MissionService.create` and `run`, so plan steps become
   durable mission steps; make approval-gated steps use `/v1/missions`, not
@@ -180,7 +183,8 @@ Commits in this branch and their CI workflow results (`ci` workflow: format and 
 
 **Pre-existing, not changed** (from earlier missions, still true)
 
-- Coordination through `/v1/supervisor/coordinate` runs on the local task runtime and has no approval gate.
+- Historical coordination note: `/v1/supervisor/coordinate` ran on the local task runtime without
+  an approval gate at the Mission 7 snapshot. Mission 2 now supplies the explicit durable gate.
 
 ## Mission 1 DAG-review addendum (2026-12-18)
 
@@ -197,6 +201,39 @@ DAG plans:
 | Review and consensus on durable missions | **Implemented; no longer library-only for the DAG adapter** | `MissionService.run` restores both policies and passes them to `SupervisorAgent.coordinate`; scheduler and operator runs share that path. |
 
 The historical statement that PR #7 integration and durable review gates were absent is closed
-for this adapter. The legacy `/v1/supervisor/coordinate` route still uses the local task runtime
-and does not itself provide an operator approval/resume gate. Live-provider execution, production
-multi-host distribution, and SIGKILL coverage of this specific DAG adapter remain unverified.
+for this adapter. The legacy `/v1/supervisor/coordinate` route uses the local canonical task
+runtime; Mission 2 now adds its explicit `requires_approval` gate and durable resume context.
+Runtime-owned sensitive tools retain their nested task approval and registry execution capability.
+Live-provider execution, production multi-host distribution, and SIGKILL coverage of this specific
+DAG adapter remain unverified.
+
+## Mission 2 approval-gate addendum (2026-12-18)
+
+The following current-branch results supersede the corresponding historical gaps above:
+
+| Requirement | Current status | Implementation and evidence |
+|---|---|---|
+| Exact invocation binding with legacy call compatibility | **Verified (library/integration)** | Canonical mission/step/agent/tool/payload/argument and requester/session/task bindings are enforced by `approval_binding.py`, `approval_gate.py`, `tasks/approvals.py`, and `MissionRequestStore`. Legacy delegated row fields remain readable, but an unbound row cannot authorize dispatch. Covered by `test_mission2_approval_lifecycle.py`, `test_multi_agent_approval_gate.py`, and approval-integrity tests. |
+| Coordinator pending, decision, rejection, and resume | **Verified (HTTP + library/process)** | `POST /v1/supervisor/coordinate` accepts `requires_approval` and `allowed_handoffs`, creates a durable coordination gate context, and resumes with the same `coordination_id`. Covered by `test_mission_http_process.py`, `test_multi_agent_approval_gate.py`, and `test_mission2_approval_lifecycle.py`. |
+| One-time durable dispatch authorization | **Verified (simulated + independent process + restart)** | In-process, durable assignment, distributed delivery, independent SQLite store/node process, container restart, handoff, and expired-assignment re-dispatch tests cover continuation versus a fresh invocation. See `test_distributed_dispatch.py`, `test_distributed_mission_process.py`, and `test_mission_http_process.py`. |
+| Expiry, revocation, cancellation, and release | **Verified (library + HTTP)** | Pending and approved rows expire lazily; approved unconsumed rows can be revoked; mission/task cancellation closes unconsumed rows. Release requires the original token and checks token/deadline atomically. Covered by `test_mission2_approval_lifecycle.py`, `test_approval_atomicity.py`, and the operator-revocation HTTP test. |
+| Direct dispatch and tamper resistance | **Verified (library/process)** | Missing or changed definitions, recipient/payload mismatches, missing stored definitions, stale leases/fences, unbound nodes, and tampered result/heartbeat/failure deliveries fail closed. The registry still returns `approval_required` without an explicit one-time execution capability. |
+
+No live-provider or production multi-host claim is added. SIGKILL coverage includes pending HTTP
+coordination approval and gated distributed assignment restart; it is not a blanket exactly-once
+external-side-effect guarantee for every adapter. Arbitrary caller-supplied Python callbacks remain
+outside the governed canonical tool adapter and are not claimed to be approval-safe.
+
+## Mission 4 final consolidation addendum (2026-12-18)
+
+The following rows are the current audit disposition and supersede conflicting historical row text:
+
+| Historical row / claim | Current status | Evidence and boundary |
+|---|---|---|
+| “Task analysis — not built / PR #7 not merged” | **Superseded: implemented and offline-tested** | `agent_core/planning/` is on merged `main`; `PlanningService`, verified DAG execution, and the mission adapter are wired in `bootstrap.py`. This is not a claim of general autonomous planning. |
+| “Agent collaboration — no HTTP routes” | **Superseded for the persisted peer/conversation surface** | Conversation, message, handoff, artifact-grant, and related routes are registered and authorized. The raw in-process bus `history()` view remains internal; use participant-scoped reads. |
+| Route/scope counts from the historical snapshot | **Superseded by the exact current inventory** | PR #12 has 124 router/OpenAPI operations, 121 non-public routes, 29 operator routes, and 121 explicit scope entries with no missing or stale keys. |
+| Container shutdown ownership | **Fixed in this candidate** | `Container.close()` now stops the mission scheduler before closing SQLite; `test_container_close_stops_the_scheduler` covers the regression. |
+| Full multi-agent production integration | **Not claimed** | Offline HTTP/process recovery passes, but live providers, multi-host deployment, exactly-once external effects, and production hardening remain separate verification scopes. |
+
+The detailed current limitations are in [`REMAINING_LIMITATIONS.md`](REMAINING_LIMITATIONS.md); the exact test and CI evidence is in [`MISSION4_FINAL_REPORT.md`](MISSION4_FINAL_REPORT.md).

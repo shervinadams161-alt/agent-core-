@@ -92,6 +92,7 @@ class AuthorizationPolicy:
         # Mission 5: approval lifecycle.
         ("GET", "/v1/approvals/{approval_id}/history"): "tasks:read",
         ("POST", "/v1/approvals/{approval_id}/cancel"): "operator:admin",
+        ("POST", "/v1/approvals/{approval_id}/revoke"): "operator:admin",
         ("POST", "/v1/approvals/expire"): "operator:admin",
         # Peer collaboration. Participation, state, deadlines, and rate limits are enforced by the
         # bus; these scopes gate the route, and the handlers never accept a caller-chosen role.

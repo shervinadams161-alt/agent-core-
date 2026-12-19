@@ -179,6 +179,10 @@ class Container:
     system_evaluator: SystemEvaluator | None = None
 
     def close(self) -> None:
+        # The scheduler owns a database-backed background loop too.  Stop it before
+        # closing the connection; stop() is idempotent for the serve shutdown path.
+        if self.mission_scheduler is not None and self.mission_scheduler.running:
+            self.mission_scheduler.stop()
         if self.worker is not None and self.worker.running:
             self.worker.stop()  # never close the database under a running loop
         if self.plan_orchestrator is not None:
@@ -600,6 +604,7 @@ def build_container(
         clock=lambda: format_iso(clock.now()),
         lease_seconds=settings.mission_worker_lease_seconds,
         metrics=metrics,
+        approvals=approvals,
     )
     distributed = None
     if settings.distributed_dispatch_enabled:

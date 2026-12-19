@@ -38,8 +38,9 @@ assignments through the transport. With it off, local execution is unchanged.
    share one transaction. If either fails, both roll back.
 6. The scheduler's tick runs node-loss maintenance (see [Node loss](#node-loss-and-recovery)).
 
-A delivery whose assignment has moved on (re-dispatched, completed, or expired) is closed under
-the lease that claimed it. It is never returned to a node.
+A delivery whose assignment has moved on (re-dispatched, completed, or expired), whose body was
+tampered with, or whose approval binding is no longer valid is closed under the lease that claimed
+it. It is never returned to a node.
 
 ## Guarantees
 
@@ -67,15 +68,17 @@ processes that share one database file.
   nothing. A superseded delivery returns `superseded` and writes nothing.
 - **Capacity.** A node's in-flight deliveries never exceed its `capacity`, and the optional
   `global_limit` is never exceeded. Draining and unavailable nodes receive no new work.
-- **Binding.** A node can lease, heartbeat, and complete only for agents bound to it. Unbinding
-  stops it at the next claim, heartbeat, or commit.
+- **Binding.** A node can lease, heartbeat, complete, and fail only for agents bound to it.
+  Unbinding stops it at the next claim, heartbeat, result, or failure. Every operation also
+  rechecks the current assignment and, when present, its exact consumed approval binding.
+- **Superseded failure.** `fail` applies the same current-delivery check as `complete`. A stale or
+  tampered failure closes only the delivery and returns `superseded`; it cannot fail the assignment
+  named by the original request id. Only a current exhausted delivery fails its assignment.
 - **Retries.** Idempotent deliveries retry with exponential backoff until `max_attempts`, then
   dead-letter. Backoff counts from when the lease expired.
 - **Non-idempotent steps are never redelivered.** Their messages get `max_attempts=1`. If the
   lease expires, the message dead-letters. The assignment then expires through the existing
   sweep and becomes an **unknown outcome**, not a second attempt.
-- **Exhausted delivery fails the step.** When a node reports a failure and no attempts remain, the
-  assignment closes as `failed` with reason `transport_exhausted`.
 
 ## Delivery semantics (claim boundary)
 
@@ -144,7 +147,7 @@ Full list in [CONFIGURATION.md](CONFIGURATION.md).
 
 | Environment | What is covered | Result |
 |---|---|---|
-| In-process, SQLite, manual clock | Dispatch atomicity, dedupe, binding, capacity, fencing, single commit, non-idempotent no-redelivery, node loss, heartbeat, superseded closure, scheduler maintenance, end-to-end completion | `tests/unit/test_distributed_dispatch.py` |
+| In-process, SQLite, manual clock | Dispatch atomicity, dedupe, node/agent binding, capacity, fencing, single commit, non-idempotent no-redelivery, node loss, heartbeat, tampered/unbound failure refusal, superseded closure, independent-store approval authorization, scheduler maintenance, end-to-end completion | `tests/unit/test_distributed_dispatch.py` |
 | Separate OS processes, one host, shared SQLite file | Crash holding an idempotent delivery (redelivered once), crash holding a non-idempotent delivery (never redelivered), concurrent nodes (each assignment committed once), slow holder past its lease (refused) | `tests/integration/test_distributed_mission_process.py` |
 | Same, under two CPU-bound processes | Repeated runs of the process tests (3 normal, 2 under load) | all passed |
 

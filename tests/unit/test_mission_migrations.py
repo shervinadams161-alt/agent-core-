@@ -64,3 +64,38 @@ def test_history_rows_cannot_be_updated_or_deleted(db: SqliteDatabase) -> None:
         conn.execute("UPDATE mission_request_events SET actor = 'forged' WHERE event_id = 'e1'")
     with pytest.raises(sqlite3.IntegrityError, match="append-only"), db.transaction() as conn:
         conn.execute("DELETE FROM mission_request_events WHERE event_id = 'e1'")
+
+
+def test_main_v21_upgrade_appends_mission2_without_losing_knowledge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A released main database keeps its knowledge rows when Mission 2 is appended."""
+    database = SqliteDatabase(tmp_path / "main-v21.db")
+    full = list(migrations.MIGRATIONS)
+    monkeypatch.setattr(migrations, "MIGRATIONS", [m for m in full if m.version <= 21])
+    try:
+        assert migrations.apply_migrations(database) == 21
+        database.execute(
+            "INSERT INTO knowledge_documents (id, owner, project, source_id, created_at) "
+            "VALUES ('doc-main', 'owner', 'project', 'source', '2026-01-01T00:00:00Z')"
+        )
+        monkeypatch.setattr(migrations, "MIGRATIONS", full)
+        assert migrations.apply_migrations(database) == 23
+        assert migrations.apply_migrations(database) == 23
+        assert (
+            database.query_one("SELECT id FROM knowledge_documents WHERE id = 'doc-main'")["id"]
+            == "doc-main"
+        )
+        assert {"binding_json", "consumption_token"} <= _columns(database, "approvals")
+        assert {"approval_id", "approval_binding_json"} <= _columns(database, "mission_requests")
+        assert (
+            database.query_one(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name='coordination_gate_contexts'"
+            )
+            is not None
+        )
+        versions = database.query_all("SELECT version FROM schema_migrations ORDER BY version")
+        assert [row["version"] for row in versions] == list(range(1, 24))
+    finally:
+        database.close()

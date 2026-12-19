@@ -144,11 +144,13 @@ sequenceDiagram
 | POST | `/v1/approvals/{id}/decision` | operator key | working (existing) |
 | GET | `/v1/approvals/{id}/history` | bearer with `tasks:read` (ownership checked) | working |
 | POST | `/v1/approvals/{id}/cancel` | operator key | working |
+| POST | `/v1/approvals/{id}/revoke` | operator key | working |
 | POST | `/v1/approvals/expire` | operator key | working |
 
-`POST /v1/supervisor/coordinate` is unchanged. It still runs steps on the local task
-runtime and has **no approval gate**: approval-gated steps are refused there. Use
-`/v1/missions` for approval-gated or external-worker work.
+`POST /v1/supervisor/coordinate` runs steps on the local canonical task runtime and now
+supports explicit `requires_approval` steps with a durable coordination gate. Repeat the
+request with the same `coordination_id` to resume after a decision. Use `/v1/missions` for
+external-worker work and its clarification/handoff routes.
 
 ## 4. Security model
 
@@ -164,8 +166,9 @@ runtime and has **no approval gate**: approval-gated steps are refused there. Us
   refused: a capability already used for the step, a hop limit (3), and the
   held-agent check.
 - **Approvals fail closed.** An approval-gated step with no gate context is refused.
-  Each approval is single-use: consumed at dispatch, and a resumed step does not consume
-  or check it again. Expired, rejected, or cancelled approvals fail the step.
+  Each approval is single-use: consumed at dispatch, and continuation of the same authorized
+  assignment does not consume or check it again. A new recipient or invocation needs a fresh
+  exact approval. Expired, rejected, cancelled, revoked, or mismatched approvals fail the step.
 - **Correlation IDs.** Worker mutations require `correlation_id` (1–128 characters of
   `A-Z a-z 0-9 . _ : -`). A retry with the same body returns the original record with
   `replayed: true`. The same ID with a different body returns `409 conflict`. The

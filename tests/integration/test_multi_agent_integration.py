@@ -225,8 +225,8 @@ def test_api_validation_and_authorization(container: Container) -> None:
         server.close()
 
 
-def test_api_rejects_unknown_step_fields_instead_of_ignoring_them(container: Container) -> None:
-    """A client's requires_approval flag must never be silently dropped."""
+def test_api_honors_requires_approval_for_coordination(container: Container) -> None:
+    """Mission 2 accepts the gate and parks with an exact approval binding."""
     _register_echo_workers(container, "api-unknown")
     server = create_server(container)
     status, body = _call(
@@ -238,13 +238,68 @@ def test_api_rejects_unknown_step_fields_instead_of_ignoring_them(container: Con
                 {
                     "step_id": "a",
                     "required_capability": "echo",
-                    "payload": {"message": "hi"},
+                    "payload": {"tool": "echo", "arguments": {"message": "hi"}},
                     "requires_approval": True,
+                    "unsupported_flag": True,
                 }
             ]
         },
     )
     assert status == 400
-    assert body["error"]["details"]["fields"] == [
-        "requires_approval"
-    ] or "requires_approval" in str(body)
+    assert body["error"]["details"]["fields"] == ["unsupported_flag"]
+
+    status, body = _call(
+        server,
+        "POST",
+        "/v1/supervisor/coordinate",
+        {
+            "steps": [
+                {
+                    "step_id": "a",
+                    "required_capability": "echo",
+                    "payload": {"tool": "echo", "arguments": {"message": "hi"}},
+                    "requires_approval": True,
+                }
+            ]
+        },
+    )
+    assert status == 409
+    assert body["results"]["a"]["error_code"] == "approval_pending"
+    approval = container.approvals.list()[0]
+    binding = approval.binding or {}
+    assert binding["step_id"] == "a"
+    assert binding["mission_id"] == body["mission_id"]
+    assert binding["agent_id"]
+    assert binding["tool"] == "echo"
+    assert binding["arguments"]["arguments"] == {"message": "hi"}
+
+    request = {
+        "coordination_id": body["coordination_id"],
+        "steps": [
+            {
+                "step_id": "a",
+                "required_capability": "echo",
+                "payload": {"tool": "echo", "arguments": {"message": "hi"}},
+                "requires_approval": True,
+            }
+        ],
+    }
+    status, decided = _call(
+        server,
+        "POST",
+        f"/v1/approvals/{approval.id}/decision",
+        {"approve": True},
+    )
+    assert status == 200, decided
+    status, resumed = _call(server, "POST", "/v1/supervisor/coordinate", request)
+    assert status == 200, resumed
+    assert resumed["succeeded"] is True
+    tasks = [
+        task
+        for task in container.tasks.list()
+        if task.metadata.get("coordination_id") == body["coordination_id"]
+        and task.metadata.get("delegated_step_id") == "a"
+    ]
+    assert len(tasks) == 1
+    assert tasks[0].status.value == "succeeded"
+    server.close()

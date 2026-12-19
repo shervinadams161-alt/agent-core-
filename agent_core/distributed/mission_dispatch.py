@@ -89,6 +89,9 @@ class DistributedMissionDispatch:
         actor: str,
         payload: dict[str, Any] | None,
         definition: dict[str, Any] | None = None,
+        approval_id: str | None = None,
+        approval_binding: dict[str, Any] | None = None,
+        consumption_token: str | None = None,
     ) -> dict[str, Any]:
         """Open the assignment and enqueue its delivery in one transaction."""
         with self._db.transaction():
@@ -99,6 +102,9 @@ class DistributedMissionDispatch:
                 actor=actor,
                 payload=payload,
                 definition=definition,
+                approval_id=approval_id,
+                approval_binding=approval_binding,
+                consumption_token=consumption_token,
             )
             if assignment["state"] == OPEN:
                 self._enqueue(mission_id, step, assignment)
@@ -172,9 +178,11 @@ class DistributedMissionDispatch:
     def heartbeat(self, node_id: str, token: str, *, message_id: str, fence: int) -> str:
         """Renew the message lease and the assignment lease together, or neither."""
         with self._db.transaction():
-            expires = self._transport.renew(message_id, node_id, token=token, fence=fence)
             body = self._body(message_id)
             self._require_binding(node_id, body)
+            if not self._is_current(body):
+                raise ConflictError("delivery is no longer current or authorized")
+            expires = self._transport.renew(message_id, node_id, token=token, fence=fence)
             self._requests.heartbeat(body["mission_id"], body["step_id"], agent_id=body["agent_id"])
         return expires
 
@@ -220,13 +228,19 @@ class DistributedMissionDispatch:
         return result
 
     def fail(self, node_id: str, token: str, *, message_id: str, fence: int, error: str) -> str:
-        """Report a failed attempt. When retries are exhausted, the assignment fails too."""
+        """Report a failed attempt without letting a stale/tampered delivery close work."""
         with self._db.transaction():
+            body = self._body(message_id)
+            self._require_binding(node_id, body)
+            if not self._is_current(body):
+                # Match completion's superseded behavior: close only the delivery,
+                # never the assignment named by an untrusted message body.
+                self._transport.complete(message_id, node_id, token=token, fence=fence)
+                return "superseded"
             result = self._transport.nack(
                 message_id, node_id, token=token, fence=fence, error=error
             )
             if result == "dead":
-                body = self._body(message_id)
                 assignment = self._requests.get(body["request_id"])
                 if assignment["state"] == OPEN and assignment["kind"] == KIND_ASSIGNMENT:
                     self._requests.close_assignment(
@@ -263,11 +277,60 @@ class DistributedMissionDispatch:
                 details={"reason": "node_not_bound", "node_id": node_id},
             )
 
-    def _is_current(self, body: dict[str, Any]) -> bool:
-        """True when this delivery's assignment is still open and is the step's latest one."""
-        assignment = self._requests.latest_assignment(body["mission_id"], body["step_id"])
-        return (
-            assignment is not None
-            and assignment["request_id"] == body["request_id"]
-            and assignment["state"] == OPEN
+    def _assignment_authorized(self, body: dict[str, Any], assignment: dict[str, Any]) -> bool:
+        definition = body.get("definition") or {}
+        gated = bool(definition.get("requires_approval")) or bool(assignment.get("approval_id"))
+        if not gated:
+            return True
+        return bool(
+            self._requests._assignment_authorization_valid(
+                assignment,
+                mission_id=body["mission_id"],
+                step_id=body["step_id"],
+                agent_id=assignment["agent_id"],
+                binding=None,
+            )
         )
+
+    def _is_current(self, body: dict[str, Any]) -> bool:
+        """True only for the latest open, authorized, unmodified assignment delivery."""
+        try:
+            mission_id = body.get("mission_id")
+            step_id = body.get("step_id")
+            request_id = body.get("request_id")
+            agent_id = body.get("agent_id")
+            if not isinstance(mission_id, str) or not mission_id:
+                return False
+            if not isinstance(step_id, str) or not step_id:
+                return False
+            if not isinstance(request_id, str) or not request_id:
+                return False
+            if not isinstance(agent_id, str) or not agent_id:
+                return False
+            assignment = self._requests.latest_assignment(mission_id, step_id)
+            if (
+                assignment is None
+                or assignment["request_id"] != request_id
+                or assignment["state"] != OPEN
+                or assignment["agent_id"] != agent_id
+                or body.get("idempotency_key") != request_id
+            ):
+                return False
+            definition = body.get("definition")
+            if not isinstance(definition, dict) or definition.get("step_id") != step_id:
+                return False
+            if not self._requests.definition_matches(mission_id, step_id, definition):
+                return False
+            if not isinstance(body.get("idempotent"), bool) or body["idempotent"] != bool(
+                definition.get("idempotent")
+            ):
+                return False
+            if not self._requests._same_json(body.get("payload"), assignment.get("payload")):
+                return False
+            lease_until = assignment.get("lease_expires_at")
+            if lease_until is not None and lease_until < self._requests._clock():
+                return False
+            return self._assignment_authorized(body, assignment)
+        except (KeyError, TypeError, ValueError):
+            # Corrupt or legacy-incomplete messages are closed, never executed.
+            return False

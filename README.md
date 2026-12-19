@@ -7,9 +7,12 @@ SQLite persistence, structured events/tracing, a versioned HTTP API, and a
 provider-agnostic model layer where **every model-generated tool call is only a
 proposal** that must pass the existing permission and approval gate.
 
-**Status: Phase 2 implemented; Phase 3 Increments 1–5 implemented.** Phase 1
-built the agent control plane (lifecycle, permissions, approvals, runtime,
-API). Phase 2 adds the model router and AI provider integration on top of it:
+**Status: Phase 2 implemented; Phase 3 Increments 1–5 implemented.** Mission 4
+consolidation findings and the exact offline verification boundary are recorded in
+[`docs/MISSION4_FINAL_REPORT.md`](docs/MISSION4_FINAL_REPORT.md); they are not a
+production-readiness claim. Phase 1 built the agent control plane (lifecycle,
+permissions, approvals, runtime, API). Phase 2 adds the model router and AI
+provider integration on top of it:
 
 - **Providers**: a `ModelProvider` interface, a deterministic offline `mock`
   provider, a real **Anthropic** provider (Messages API over stdlib HTTP, no
@@ -127,7 +130,7 @@ curl -s -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" http://127.0.0.1:8430/v
 With `AGENT_CORE_API_TOKEN` set, every non-public route requires
 `Authorization: Bearer <token>`. Without a token the server refuses to bind
 any non-loopback address. `AGENT_CORE_OPERATOR_KEY` (sent as `X-Operator-Key`)
-is required for the 28 operator-only routes (`auth=operator` in the OpenAPI
+is required for the 29 operator-only routes (`auth=operator` in the OpenAPI
 spec, each calling `require_operator`) — permission and model-config changes,
 agent shutdown, session expiry, task recovery, worker start/stop, approval
 decisions, tool enable/disable, the audit trail, token issuance, mission
@@ -306,6 +309,8 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | Document | Contents |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | module boundaries, dependency injection, data flow, provider layer |
+| [`docs/INTEGRATION_STATUS.md`](docs/INTEGRATION_STATUS.md) | current integration status and subsystem boundaries |
+| [`docs/MISSION4_FINAL_REPORT.md`](docs/MISSION4_FINAL_REPORT.md) | final consolidation audit, exact CI/test evidence, estimates, limitations, and cleanup record |
 | [`docs/API.md`](docs/API.md) | HTTP API reference (including `/v1/providers`, `/v1/models`, `/v1/models/route`, messages) |
 | [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md) | state machines and transition rules, agent initialize/shutdown/health, per-agent concurrency |
 | [`docs/TASKS.md`](docs/TASKS.md) | task creation, dispatch, per-agent concurrency, retries, approvals, recovery |
@@ -319,6 +324,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/GEMINI.md`](docs/GEMINI.md) | Google Gemini / AI Studio setup, key + model config, opt-in real tests, limits, rotation |
 | [`docs/MULTI_AGENT_ACCEPTANCE.md`](docs/MULTI_AGENT_ACCEPTANCE.md) | Mission 7 acceptance matrix: requirements mapped to code and tests, with live-provider and process-level status |
 | [`docs/MISSION1_INTEGRATION_GAP.md`](docs/MISSION1_INTEGRATION_GAP.md) | Mission 1 audit, integration gaps, implementation boundaries and verification status |
+| [`docs/MISSION2_APPROVAL_GATE_AUDIT.md`](docs/MISSION2_APPROVAL_GATE_AUDIT.md) | Mission 2 approval-gate audit, unified lifecycle invariants and acceptance matrix |
 | [`docs/MISSION6_ACCEPTANCE_MATRIX.md`](docs/MISSION6_ACCEPTANCE_MATRIX.md) | Mission 6 matrix: observability, reporting and documentation, each requirement mapped to code, route, test and status |
 | [`docs/DISTRIBUTED_TRANSPORT.md`](docs/DISTRIBUTED_TRANSPORT.md) | durable fenced transport, node bindings, and mission delivery to nodes on one host (local adapter; HTTP node surface, remote storage, and production brokers not built) |
 | [`docs/ROUTING.md`](docs/ROUTING.md) | model routing guide (selection, capabilities, fallback, explanations) |
@@ -360,6 +366,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 ### Unified Architecture & Integration Documentation
 - [Advanced Architecture](docs/ADVANCED_ARCHITECTURE.md)
 - [Integration Status](docs/INTEGRATION_STATUS.md)
+- [Mission 4 Final Report](docs/MISSION4_FINAL_REPORT.md)
 - [Reasoning Engine](docs/REASONING_ENGINE.md)
 - [Memory Architecture](docs/MEMORY_ARCHITECTURE.md)
 - [Multi-Agent Architecture](docs/MULTI_AGENT_ARCHITECTURE.md)

@@ -343,7 +343,7 @@ class RuntimeSupport:
             # wins: cancel the approval we just requested and report it.
             current = self._tasks.get(task.id)
             if current.status is TaskStatus.CANCELLED:
-                self._approvals.cancel_pending_for_task(task.id, actor="runtime")
+                self._approvals.cancel_unconsumed_for_task(task.id, actor="runtime")
             self._release_agent_after_task(current, trace_id=trace_id)
             return ExecutionReport(task=current, completed=False, tool_executions=executed)
         self._release_busy_agent(agent.id, trace_id=trace_id, reason="waiting for approval")

@@ -54,8 +54,9 @@ A step that waits for approval is not counted as a failure.
 * `POST /v1/supervisor/coordinate` runs a step graph through `coordinate_runtime`. The
   response includes `coordination_id`, per-step `state`, `error_code`, and
   `side_effects_possible`. Status is `200` when all steps succeed and `409` otherwise.
-* Step objects are validated strictly. Any field the API does not define, such as
-  `requires_approval`, is rejected with `400` and never silently ignored.
+* Step objects are validated strictly. Unknown fields are rejected with `400` and never
+  silently ignored. Explicit `requires_approval` and `allowed_handoffs` fields are supported;
+  a flagged step parks before dispatch and resumes by repeating the same `coordination_id`.
 * Each coordination is a durable mission, and its response includes `waiting_steps`.
 * `GET /v1/supervisor/roster` returns the registry snapshot.
 

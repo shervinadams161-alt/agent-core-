@@ -11,7 +11,8 @@ from typing import Any
 import pytest
 
 from agent_core.agents.service import RegisterAgentRequest
-from agent_core.bootstrap import Container
+from agent_core.bootstrap import Container, build_container
+from agent_core.config import Settings
 from agent_core.multi_agent import DelegatedStep
 from agent_core.multi_agent.durable import MissionStatus
 from agent_core.multi_agent.scheduler import MissionScheduler, SchedulerConfig
@@ -236,6 +237,17 @@ class TestShutdownAndRetention:
         scheduler.stop()
         assert not scheduler.running
         scheduler.stop()  # a second stop is harmless
+
+    def test_container_close_stops_the_scheduler(self, settings: Settings) -> None:
+        container = build_container(settings, env={})
+        scheduler = container.mission_scheduler
+        assert scheduler is not None
+        try:
+            scheduler.start()
+            assert scheduler.running
+        finally:
+            container.close()
+        assert not scheduler.running
 
     def test_prune_never_deletes_active_missions(self, sc: Container) -> None:
         mid, _ = _step_mission(sc, idempotent=True)

@@ -1113,6 +1113,36 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ON knowledge_research_claim_evidence(evidence_id)",
         ),
     ),
+    Migration(
+        version=22,
+        name="approval_binding_and_dispatch_tokens",
+        # Approvals retain their legacy task/tool/arguments fields for compatibility.  The
+        # canonical binding document adds mission/step/agent/tool/exact-argument identity for
+        # delegated work.  A consumption token is a one-time capability for a durable dispatch;
+        # it is never serialized through the public approval API.
+        sql=(
+            "ALTER TABLE approvals ADD COLUMN binding_json TEXT",
+            "ALTER TABLE approvals ADD COLUMN consumption_token TEXT",
+            "ALTER TABLE mission_requests ADD COLUMN approval_id TEXT",
+            "ALTER TABLE mission_requests ADD COLUMN approval_binding_json TEXT",
+            "CREATE INDEX idx_approvals_binding ON approvals(task_id, tool_name)",
+            "CREATE INDEX idx_mission_requests_approval ON mission_requests(approval_id)",
+        ),
+    ),
+    Migration(
+        version=23,
+        name="coordination_gate_contexts",
+        sql=(
+            """
+            CREATE TABLE IF NOT EXISTS coordination_gate_contexts (
+                coordination_id TEXT PRIMARY KEY,
+                requester_agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                task_id TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
 )
 
 

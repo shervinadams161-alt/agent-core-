@@ -28,8 +28,8 @@ Each checkpoint is an append-only row in `coordination_checkpoints`:
 | `started` | Steps whose intent was committed before dispatch |
 | `usage` | Delegations and attempts spent (restores the budget) |
 | `answers` | Clarification answers |
-| `assignments`, `approvals`, `handoffs` | Reserved. Keyed by known step ids |
-| `artifact_refs` | Reserved for per-step artifact references |
+| `assignments`, `approvals` | Current agent and approval id per step; restored on resume and keyed by known step ids |
+| `handoffs`, `artifact_refs` | Reserved for per-step handoff/artifact metadata |
 | `recovery` | `reconciliations`: step id → resolution |
 
 Limits: a mission state is at most 256 KiB (`MAX_STATE_BYTES`).
@@ -125,17 +125,20 @@ too (fail closed).
 
 * Budget: the `coordination` budget counters (`delegations`, `attempts`) are restored from
   the checkpoint. Provider ledger reservations are not released automatically; see §8.
-* Approvals: an approval is consumed at dispatch. Its id is not yet stored per step in
-  the checkpoint (`approvals` is reserved). Approval consumption and release are tested
-  in-process (`tests/unit/test_multi_agent_approval_gate.py`). A cross-process approval
-  test is **not** implemented.
+* Approvals: an approval is consumed at dispatch, and its id is restored into per-step
+  checkpoint state under `approvals`. Consumption/release has in-process coverage
+  (`tests/unit/test_multi_agent_approval_gate.py`), pending approval has a real
+  crash/restart HTTP test (`tests/integration/test_mission_http_process.py`), and the
+  checkpoint contents have a focused regression. This does not claim every possible
+  crash point or exactly-once external effect.
 
 ## 8. Stale budget reservations
 
 `BudgetLedger.quarantine_stale_reservations(older_than_seconds=…)` converts `reserved`
 rows older than the threshold to `uncertain`. An uncertain reservation **stays charged**.
-It is never released automatically, because the provider call may have completed. Nothing
-calls this sweep on a schedule yet. An operator or a scheduled job must call it.
+It is never released automatically, because the provider call may have completed. When the
+configured mission scheduler is running, each `tick()` calls this sweep when a budget ledger
+is configured; library-only users and operators can also call it explicitly.
 
 ## 9. Testing (labelled)
 
@@ -166,8 +169,10 @@ simulated regression test and the process reconciliation test fail.
 * **Storage interruption** is not simulated at the filesystem or network layer. Atomicity
   relies on SQLite transactions (WAL mode, single connection).
 * **Freshness is off by default.** Expired-checkpoint refusal exists but is opt-in.
-* **No scheduler.** `prune`, the stale-reservation sweep and recovery are all called by
-  code or by an operator. Nothing runs them automatically.
-* **No HTTP reconciliation or resume route.** Operators use the store API.
-* **Approvals are not persisted per step in a checkpoint** (see §7).
+* **Scheduler behavior depends on startup.** The CLI starts `MissionScheduler` by default;
+  library-only `SchedulerConfig` leaves retention disabled unless configured. A running
+  scheduler sweeps stale reservations each tick and prunes terminal missions every 30 ticks
+  when retention is set. There is no HTTP reconciliation or resume route; operators use the
+  store API for explicit reconciliation.
+* **Approvals are checkpointed per step** (see §7), but crash coverage is not exhaustive.
 * **Single process.** SQLite with one connection; no multi-node coordination.

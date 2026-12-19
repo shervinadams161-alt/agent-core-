@@ -247,6 +247,7 @@ class ApprovalRepository(Protocol):
         decided_at: str | None = None,
         decided_by: str | None = None,
         decision_reason: str | None = None,
+        consumption_token: str | None = None,
     ) -> bool:
         """Atomically move an approval from ``from_status`` to ``to_status``.
 
@@ -474,6 +475,8 @@ def _row_to_approval(row: sqlite3.Row) -> Approval:
         decided_by=row["decided_by"],
         decision_reason=row["decision_reason"],
         risk=row["risk"],
+        binding=json.loads(row["binding_json"]) if row["binding_json"] else None,
+        consumption_token=row["consumption_token"],
     )
 
 
@@ -1242,8 +1245,9 @@ class SqliteApprovalRepository:
                 """
                 INSERT INTO approvals (id, agent_id, task_id, session_id, tool_name, arguments,
                                        status, reason, requested_at, expires_at, decided_at,
-                                       decided_by, decision_reason, risk)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       decided_by, decision_reason, risk, binding_json,
+                                       consumption_token)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     approval.id,
@@ -1260,6 +1264,12 @@ class SqliteApprovalRepository:
                     approval.decided_by,
                     approval.decision_reason,
                     approval.risk,
+                    (
+                        json.dumps(approval.binding, sort_keys=True)
+                        if approval.binding is not None
+                        else None
+                    ),
+                    approval.consumption_token,
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -1278,12 +1288,14 @@ class SqliteApprovalRepository:
         decided_at: str | None = None,
         decided_by: str | None = None,
         decision_reason: str | None = None,
+        consumption_token: str | None = None,
     ) -> bool:
         """Atomic conditional status change (compare-and-set on ``from_status``)."""
         cursor = self._db.execute(
             """
             UPDATE approvals
-               SET status = ?, decided_at = ?, decided_by = ?, decision_reason = ?
+               SET status = ?, decided_at = ?, decided_by = ?, decision_reason = ?,
+                   consumption_token = ?
              WHERE id = ? AND status = ?
             """,
             (
@@ -1291,6 +1303,7 @@ class SqliteApprovalRepository:
                 decided_at,
                 decided_by,
                 decision_reason,
+                consumption_token,
                 approval_id,
                 from_status.value,
             ),
