@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+import logging
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,6 +16,8 @@ from .embeddings import DeterministicHashEmbedding, EmbeddingProvider, cosine_si
 from .permissions import MemoryActor
 from .retrieval import ScoredMemory
 from .service import MemoryService
+
+logger = logging.getLogger(__name__)
 
 
 class MemoryLayer(StrEnum):
@@ -244,35 +249,76 @@ class MemoryConsolidator:
         )
         self._use_embeddings = use_embeddings
         self._threshold = similarity_threshold
+        self._lock = threading.RLock()
         self._audit_log: list[dict[str, Any]] = []
+        self.last_rollback_report: dict[str, Any] | None = None
 
     def audit_history(self) -> tuple[dict[str, Any], ...]:
-        return tuple(self._audit_log)
+        with self._lock:
+            return tuple(copy.deepcopy(entry) for entry in self._audit_log)
 
     def rollback_last(self, *, actor: MemoryActor) -> int:
-        if not self._audit_log:
-            return 0
-        entry = self._audit_log.pop()
-        restored = 0
-        for snap in entry.get("removed_snapshots", ()):
-            try:
-                self._service.remember(
-                    actor=actor,
-                    agent_id=snap["agent_id"],
-                    session_id=snap.get("session_id"),
-                    scope=MemoryScope(snap["scope"]),
-                    kind=snap["kind"],
-                    key=snap.get("key"),
-                    content=snap["content"],
-                    tags=tuple(snap.get("tags", ())),
-                    importance=float(snap.get("importance", 0.5)),
-                    confidence=float(snap.get("confidence", 0.8)),
-                    data=dict(snap.get("data") or {}),
-                )
-                restored += 1
-            except Exception:
-                pass
-        return restored
+        """Restore the most recent consolidation entry without discarding un-restored items.
+
+        The audit entry is popped **only** after every snapshot in that entry is
+        confirmed restored. On partial failure, only the failed snapshots remain
+        on the entry so a subsequent retry will not duplicate already-restored
+        records.
+        """
+        with self._lock:
+            if not self._audit_log:
+                self.last_rollback_report = {
+                    "restored": 0,
+                    "failed": 0,
+                    "remaining": 0,
+                    "errors": [],
+                }
+                return 0
+            entry = self._audit_log[-1]
+            snapshots = list(entry.get("removed_snapshots", ()))
+            restored = 0
+            remaining: list[dict[str, Any]] = []
+            errors: list[dict[str, str]] = []
+            for snap in snapshots:
+                try:
+                    self._service.remember(
+                        actor=actor,
+                        agent_id=snap["agent_id"],
+                        session_id=snap.get("session_id"),
+                        scope=MemoryScope(snap["scope"]),
+                        kind=snap["kind"],
+                        key=snap.get("key"),
+                        content=snap["content"],
+                        tags=tuple(snap.get("tags", ())),
+                        importance=float(snap.get("importance", 0.5)),
+                        confidence=float(snap.get("confidence", 0.8)),
+                        data=dict(snap.get("data") or {}),
+                    )
+                    restored += 1
+                except Exception as exc:
+                    remaining.append(snap)
+                    errors.append(
+                        {
+                            "memory_id": str(snap.get("id", "")),
+                            "error_type": type(exc).__name__,
+                            "message": str(exc),
+                        }
+                    )
+                    logger.warning(
+                        "memory.consolidation_rollback_failed",
+                        extra={"memory_id": snap.get("id"), "error_type": type(exc).__name__},
+                    )
+            if remaining:
+                entry["removed_snapshots"] = remaining
+            else:
+                self._audit_log.pop()
+            self.last_rollback_report = {
+                "restored": restored,
+                "failed": len(remaining),
+                "remaining": len(remaining),
+                "errors": errors,
+            }
+            return restored
 
     def consolidate(
         self,
@@ -337,29 +383,32 @@ class MemoryConsolidator:
                 for did in dup_ids:
                     try:
                         drec = rec_by_id[did]
-                        snapshots.append(
-                            {
-                                "id": drec.id,
-                                "agent_id": drec.agent_id,
-                                "session_id": drec.session_id,
-                                "scope": drec.scope.value,
-                                "kind": drec.kind,
-                                "key": drec.key,
-                                "content": drec.content,
-                                "tags": list(drec.tags or ()),
-                                "importance": drec.importance,
-                                "confidence": drec.confidence,
-                                "data": dict(drec.data or {}),
-                            }
-                        )
+                        snapshot = {
+                            "id": drec.id,
+                            "agent_id": drec.agent_id,
+                            "session_id": drec.session_id,
+                            "scope": drec.scope.value,
+                            "kind": drec.kind,
+                            "key": drec.key,
+                            "content": drec.content,
+                            "tags": list(drec.tags or ()),
+                            "importance": drec.importance,
+                            "confidence": drec.confidence,
+                            "data": dict(drec.data or {}),
+                        }
                         self._service.delete(did, actor=actor)
+                        snapshots.append(snapshot)
                         superseded.append(did)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(
+                            "memory.consolidation_delete_failed",
+                            extra={"memory_id": did, "error_type": type(exc).__name__},
+                        )
                 if snapshots:
-                    self._audit_log.append(
-                        {"canonical_id": canon.id, "removed_snapshots": snapshots}
-                    )
+                    with self._lock:
+                        self._audit_log.append(
+                            {"canonical_id": canon.id, "removed_snapshots": snapshots}
+                        )
 
         return ConsolidationReport(
             scanned=len(ordered),

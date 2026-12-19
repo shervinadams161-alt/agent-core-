@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
+import logging
 import threading
-import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -13,7 +14,6 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ..errors import PermissionDeniedError, PlanningError, ToolNotFoundError
 from ..events.bus import EventBus
-from ..events.contracts import Event, EventType
 from ..models import TaskStatus as CanonicalTaskStatus
 from ..tasks.service import TaskService
 from .graph import DependencyGraph
@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from ..runtime.executor import SequentialRuntime
     from ..tools.registry import ToolRegistry
     from .goals import GoalManager
+
+logger = logging.getLogger(__name__)
 
 
 class TaskStatus(str, Enum):
@@ -51,6 +53,39 @@ class TaskHandle:
     _result: str | None = None
     _error: str | None = None
     attempts: int = 1
+    _active_threads: list[threading.Thread] = field(default_factory=list)
+    _timed_out_while_running: bool = False
+
+    def _register_thread(self, thread: threading.Thread) -> None:
+        with self._lock:
+            self._active_threads = [t for t in self._active_threads if t.is_alive()]
+            self._active_threads.append(thread)
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @property
+    def in_flight(self) -> bool:
+        with self._lock:
+            alive_workers = any(t.is_alive() for t in self._active_threads)
+        return alive_workers or (not self._future.done())
+
+    @property
+    def timed_out_while_running(self) -> bool:
+        with self._lock:
+            return self._timed_out_while_running
+
+    @property
+    def state_detail(self) -> str:
+        """Distinguish cancellation/timeout while a thread is still running vs. stopped."""
+        status = self.status
+        if self.in_flight:
+            if self._cancel_event.is_set():
+                return "cancellation_requested_running"
+            if status == TaskStatus.TIMED_OUT:
+                return "timed_out_running"
+        return status.value
 
     @property
     def status(self) -> TaskStatus:
@@ -70,7 +105,20 @@ class TaskHandle:
         with self._lock:
             return self._error
 
+    def wait(self, timeout: float | None = None) -> TaskStatus:
+        """Wait for the future to complete (does not kill an uncooperative daemon thread)."""
+        with contextlib.suppress(Exception):
+            self._future.result(timeout=timeout)
+        return self.status
+
     def cancel(self) -> None:
+        """Request cooperative cancellation.
+
+        Sets ``_cancel_event`` and cancels the future if not yet started. If an
+        underlying thread is still running, ``in_flight`` remains ``True`` and
+        ``state_detail`` reports ``"cancellation_requested_running"`` until it
+        exits cooperatively.
+        """
         self._cancel_event.set()
         self._future.cancel()
         with self._lock:
@@ -119,10 +167,34 @@ class PlanOrchestrator(Protocol):
 
 
 class ThreadPoolPlanOrchestrator:
-    """Bounded parallel orchestrator for executing validated reasoning plans."""
+    """Bounded parallel orchestrator for executing validated reasoning plans.
 
-    def __init__(self, config: OrchestratorConfig | None = None) -> None:
+    Timeout semantics:
+        * ``timeout is None``: uses ``config.default_timeout``.
+        * ``timeout < 0``: raises ``ValueError``.
+        * ``timeout == 0``: unbounded wait (no deadline thread spawned);
+          cooperative cancellation is still checked before start and retries.
+        * ``timeout > 0``: executes inside a daemon thread joined for at most
+          ``timeout`` seconds.
+
+    Retry / non-overlap semantics:
+        * A timed-out execution whose thread is still alive is **never**
+          automatically overlapped with a retry by default. This prevents
+          duplicate side effects on non-idempotent or uncooperative callables.
+        * Because Python cannot forcibly terminate an arbitrary thread without
+          process isolation, ``TaskHandle.in_flight`` and ``state_detail``
+          accurately report when a cancelled/timed-out thread is still running.
+          Late return values from such threads are discarded.
+    """
+
+    def __init__(
+        self,
+        config: OrchestratorConfig | None = None,
+        *,
+        events: EventBus | None = None,
+    ) -> None:
         self.config = config if config is not None else OrchestratorConfig()
+        self._events = events
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=max(1, self.config.max_workers),
             thread_name_prefix="reasoning-exec",
@@ -136,32 +208,147 @@ class ThreadPoolPlanOrchestrator:
         timeout: float | None = None,
         max_retries: int = 0,
         cancellation_event: threading.Event | None = None,
+        idempotent: bool = False,
+        allow_overlapping_retries: bool = False,
     ) -> TaskHandle:
+        effective_timeout = self.config.default_timeout if timeout is None else timeout
+        if effective_timeout < 0:
+            raise ValueError(f"timeout must be >= 0 or None, got {effective_timeout!r}")
+
         cancel = cancellation_event if cancellation_event is not None else threading.Event()
-        effective_timeout = timeout if timeout is not None else self.config.default_timeout
+        handle_box: list[TaskHandle] = []
+        handle_ready = threading.Event()
+        last_thread_box: list[threading.Thread | None] = [None]
+        step_label = name or "step"
+
+        def _invoke_with_timeout() -> str:
+            if cancel.is_set():
+                raise RuntimeError(f"task {step_label} cancelled before execution")
+            if effective_timeout == 0:
+                res = str(fn())
+                if cancel.is_set():
+                    raise RuntimeError(f"task {step_label} cancelled during execution")
+                return res
+
+            outcome: list[tuple[bool, Any]] = []
+            aborted = threading.Event()
+
+            def _target() -> None:
+                try:
+                    value = fn()
+                    if not aborted.is_set() and not cancel.is_set():
+                        outcome.append((True, value))
+                except Exception as exc:
+                    if not aborted.is_set() and not cancel.is_set():
+                        outcome.append((False, exc))
+
+            runner = threading.Thread(target=_target, daemon=True, name=f"reasoning-{step_label}")
+            last_thread_box[0] = runner
+            if handle_box:
+                handle_box[0]._register_thread(runner)
+            runner.start()
+            runner.join(timeout=effective_timeout)
+
+            if runner.is_alive():
+                aborted.set()
+                if handle_box:
+                    with handle_box[0]._lock:
+                        handle_box[0]._timed_out_while_running = True
+                logger.warning(
+                    "reasoning.task_timed_out_in_flight",
+                    extra={
+                        "step": step_label,
+                        "timeout_seconds": effective_timeout,
+                        "idempotent": idempotent,
+                    },
+                )
+                raise TimeoutError(f"task {step_label} exceeded {effective_timeout}s")
+
+            if cancel.is_set():
+                aborted.set()
+                raise RuntimeError(f"task {step_label} cancelled during execution")
+            if not outcome:
+                raise RuntimeError(f"task {step_label} exited without a result")
+            ok, value = outcome[0]
+            if not ok:
+                raise value
+            return str(value)
 
         def _run() -> str:
+            handle_ready.wait()
             last_exc: Exception | None = None
-            for _ in range(max(0, max_retries) + 1):
+            total_attempts = max(0, max_retries) + 1
+            for attempt in range(1, total_attempts + 1):
                 if cancel.is_set():
+                    logger.info(
+                        "reasoning.task_cancelled",
+                        extra={"step": step_label, "attempt": attempt},
+                    )
                     raise RuntimeError("cancelled before start")
-                start = time.monotonic()
+
+                prev_thread = last_thread_box[0]
+                if (
+                    prev_thread is not None
+                    and prev_thread.is_alive()
+                    and not (idempotent and allow_overlapping_retries)
+                ):
+                    logger.warning(
+                        "reasoning.retry_blocked_overlapping_execution",
+                        extra={
+                            "step": step_label,
+                            "attempt": attempt,
+                            "idempotent": idempotent,
+                        },
+                    )
+                    assert last_exc is not None
+                    raise last_exc
+
+                if handle_box:
+                    with handle_box[0]._lock:
+                        handle_box[0].attempts = attempt
                 try:
-                    res = fn()
-                    if (time.monotonic() - start) > effective_timeout:
-                        raise TimeoutError(f"task {name or 'step'} exceeded {effective_timeout}s")
-                    return str(res)
+                    return _invoke_with_timeout()
                 except Exception as exc:
                     last_exc = exc
+                    if isinstance(exc, TimeoutError):
+                        prev = last_thread_box[0]
+                        if (
+                            prev is not None
+                            and prev.is_alive()
+                            and not (idempotent and allow_overlapping_retries)
+                        ):
+                            logger.warning(
+                                "reasoning.retry_skipped_active_timeout",
+                                extra={
+                                    "step": step_label,
+                                    "attempt": attempt,
+                                    "total_attempts": total_attempts,
+                                    "idempotent": idempotent,
+                                },
+                            )
+                            raise
+                    if attempt < total_attempts and not cancel.is_set():
+                        logger.info(
+                            "reasoning.task_retry",
+                            extra={
+                                "step": step_label,
+                                "attempt": attempt,
+                                "next_attempt": attempt + 1,
+                                "error_type": type(exc).__name__,
+                            },
+                        )
             assert last_exc is not None
             raise last_exc
 
         fut = self._pool.submit(_run)
-        return TaskHandle(
+        handle = TaskHandle(
             task_id=f"rt_{uuid.uuid4().hex[:12]}",
             _future=fut,
             _cancel_event=cancel,
         )
+        handle_box.append(handle)
+        handle_ready.set()
+        return handle
 
     def close(self) -> None:
         self._pool.shutdown(wait=False)
@@ -308,15 +495,7 @@ class ReasoningOrchestrationBridge:
                 "plan_revision": plan.revision,
             },
         )
-        if self._events is not None:
-            self._events.emit(
-                Event(
-                    event_type=EventType.TASK_CREATED,
-                    aggregate_type="task",
-                    aggregate_id=task.id,
-                    payload={"goal_id": goal.id, "plan_id": plan.id, "steps": len(plan.tasks)},
-                )
-            )
+        # TaskService.create() already emits EventType.TASK_CREATED atomically.
         return task
 
     def execute_plan_via_runtime(

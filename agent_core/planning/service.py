@@ -1496,8 +1496,13 @@ class PlanningService:
                             trace_id=trace_id,
                         )
                         task_updated = True
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._log.warning(
+                            "planning.cancel_task_error",
+                            plan_id=plan.id,
+                            task_id=task.id,
+                            error_type=type(exc).__name__,
+                        )
             cancelled_run = replace(
                 run,
                 status=StepRunStatus.CANCELLED,

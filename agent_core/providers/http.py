@@ -237,7 +237,7 @@ class _ErrorStream:
         return self
 
     def __exit__(self, *_: object) -> None:
-        return None
+        self.close()
 
     def close(self) -> None:
         try:
