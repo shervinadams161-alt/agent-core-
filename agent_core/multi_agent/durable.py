@@ -599,6 +599,13 @@ class MissionStore:
                 conn.execute(
                     "DELETE FROM mission_gate_contexts WHERE mission_id = ?", (mission_id,)
                 )
+                # Coordinator missions use a second context table keyed by the same
+                # mission/coordination id.  Remove it too so a later mission cannot
+                # inherit an old approval owner when an id is reused.
+                conn.execute(
+                    "DELETE FROM coordination_gate_contexts WHERE coordination_id = ?",
+                    (mission_id,),
+                )
                 missions += conn.execute(
                     "DELETE FROM coordination_missions WHERE mission_id = ?", (mission_id,)
                 ).rowcount

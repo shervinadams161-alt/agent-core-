@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from ..agents.service import RegisterAgentRequest
@@ -44,9 +45,13 @@ class CoordinationGateContexts:
             if row is None:
                 if not create:
                     return None
-                agent = self._agents.register(
-                    RegisterAgentRequest(name=f"coordination-gate-{coordination_id}", activate=True)
-                )
+                # Keep the original name for new contexts.  A pruned coordination id
+                # can leave its audit agent behind; use a fresh internal owner rather
+                # than letting old pending approvals authorize the new mission.
+                name = f"coordination-gate-{coordination_id}"
+                if self._db.query_one("SELECT 1 FROM agents WHERE name = ?", (name,)) is not None:
+                    name = f"coordination-gate-{uuid.uuid4().hex}"
+                agent = self._agents.register(RegisterAgentRequest(name=name, activate=True))
                 session = self._sessions.create(agent_id=agent.id)
                 self._sessions.activate(session.id)
                 task = self._tasks.create(

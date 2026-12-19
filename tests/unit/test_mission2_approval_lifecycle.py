@@ -298,6 +298,107 @@ def test_coordinate_runtime_resumes_same_invocation(container) -> None:
     assert tasks[0].status.value == "succeeded"
 
 
+def test_coordination_cancel_closes_gate_task_and_approvals(container) -> None:
+    coordination_id = "mission2-coordination-cancel"
+    contexts = CoordinationGateContexts(
+        db=container.db,
+        agents=container.agents,
+        sessions=container.sessions,
+        tasks=container.tasks,
+        approvals=container.approvals,
+    )
+    gate = contexts.gate(coordination_id, create=True)
+    assert gate is not None
+    step = DelegatedStep(step_id="s", required_capability="deploy", requires_approval=True)
+    report = container.supervisor.coordinate(
+        [step],
+        lambda *_: "must not run",
+        coordination_id=coordination_id,
+        approval_gate=gate,
+    )
+    assert report.results["s"].error_code == "approval_pending"
+    approval = container.approvals.list(task_id=gate._task_id)[0]
+    container.approvals.decide(approval.id, approve=True, actor="operator")
+
+    container.missions.cancel(coordination_id, actor="operator")
+
+    assert container.approvals.get(approval.id).status is ApprovalStatus.CANCELLED
+    assert container.tasks.get(gate._task_id).status.value == "cancelled"
+
+
+def test_deadline_closes_approved_gate_approval(clock_container) -> None:
+    container = clock_container
+    mission_id = container.missions.create(
+        [DelegatedStep(step_id="s", required_capability="deploy", requires_approval=True)],
+        trace_id="deadline-gate-cleanup",
+        deadline_seconds=60,
+    )
+    report = container.missions.run(mission_id)
+    assert report.results["s"].error_code == "approval_pending"
+    approval = container.approvals.list()[0]
+    container.approvals.decide(approval.id, approve=True, actor="operator")
+    gate_task = container.db.query_one(
+        "SELECT task_id FROM mission_gate_contexts WHERE mission_id = ?", (mission_id,)
+    )
+    assert gate_task is not None
+
+    container.clock.advance(61)
+    container.mission_scheduler.tick(wait=True)
+
+    assert container.missions.mission(mission_id).status == "failed"
+    assert container.approvals.get(approval.id).status is ApprovalStatus.CANCELLED
+    assert container.tasks.get(gate_task["task_id"]).status.value == "cancelled"
+
+
+def test_pruned_coordination_does_not_reuse_gate_context(container) -> None:
+    coordination_id = "mission2-pruned-coordination"
+    contexts = CoordinationGateContexts(
+        db=container.db,
+        agents=container.agents,
+        sessions=container.sessions,
+        tasks=container.tasks,
+        approvals=container.approvals,
+    )
+    old_gate = contexts.gate(coordination_id, create=True)
+    assert old_gate is not None
+    step = DelegatedStep(step_id="s", required_capability="deploy", requires_approval=True)
+    container.supervisor.coordinate(
+        [step],
+        lambda *_: "must not run",
+        coordination_id=coordination_id,
+        approval_gate=old_gate,
+    )
+    old_approval = container.approvals.list(task_id=old_gate._task_id)[0]
+    container.missions.cancel(coordination_id, actor="operator")
+    container.db.execute(
+        "UPDATE coordination_missions SET updated_at = ? WHERE mission_id = ?",
+        ("2026-01-01T00:00:00Z", coordination_id),
+    )
+
+    container.mission_store.prune(updated_before="2026-02-01T00:00:00Z")
+
+    assert (
+        container.db.query_one(
+            "SELECT 1 FROM coordination_gate_contexts WHERE coordination_id = ?",
+            (coordination_id,),
+        )
+        is None
+    )
+    new_gate = contexts.gate(coordination_id, create=True)
+    assert new_gate is not None
+    assert new_gate._task_id != old_gate._task_id
+    report = container.supervisor.coordinate(
+        [step],
+        lambda *_: "must not run",
+        coordination_id=coordination_id,
+        approval_gate=new_gate,
+    )
+    assert report.results["s"].error_code == "approval_pending"
+    new_approvals = container.approvals.list(task_id=new_gate._task_id)
+    assert len(new_approvals) == 1
+    assert new_approvals[0].id != old_approval.id
+
+
 def test_handoff_requires_approval_for_new_recipient(container) -> None:
     first = container.agents.register(
         RegisterAgentRequest(name="mission2-handoff-a", capabilities={"deploy"})

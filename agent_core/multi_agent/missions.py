@@ -577,41 +577,49 @@ class MissionService:
         self._dag_mirror = mirror
 
     def reconcile_dag(self, mission_id: str) -> None:
-        """Repair a linked plan mirror without advancing a terminal mission."""
+        """Close terminal gate state and repair a linked plan mirror, if present."""
         mission = self._missions.get(mission_id)
+        if mission.status in MissionStatus.TERMINAL:
+            self._cancel_gate_task(mission_id)
         if not isinstance(mission.state.get("dag"), Mapping):
             return
-        if mission.status in (MissionStatus.CANCELLED, MissionStatus.FAILED):
-            self._cancel_gate_task(mission_id)
         if self._dag_mirror is not None:
             self._dag_mirror(mission_id)
 
     def _cancel_gate_task(self, mission_id: str) -> None:
-        """Close approvals attached to a DAG mission's supervisor gate context."""
-        row = self._db.query_one(
-            "SELECT task_id FROM mission_gate_contexts WHERE mission_id = ?", (mission_id,)
+        """Close every unconsumed approval owned by a mission's gate contexts.
+
+        Durable external missions use ``mission_gate_contexts``.  The coordinator
+        route instead stores the same requester/session/task identity in
+        ``coordination_gate_contexts``.  Both tables can describe one mission, so
+        clean up each distinct task rather than accidentally leaving an approved
+        coordinator approval usable after its mission has ended.
+        """
+        rows = self._db.query_all(
+            "SELECT task_id FROM mission_gate_contexts WHERE mission_id = ? "
+            "UNION SELECT task_id FROM coordination_gate_contexts WHERE coordination_id = ?",
+            (mission_id, mission_id),
         )
-        if row is None:
-            return
-        task_id = str(row["task_id"])
-        self._approvals.cancel_unconsumed_for_task(task_id, actor="system")
-        try:
-            task = self._tasks.get(task_id)
-        except NotFoundError:
-            return
-        if task.status not in (
-            TaskStatus.SUCCEEDED,
-            TaskStatus.FAILED,
-            TaskStatus.CANCELLED,
-            TaskStatus.TIMED_OUT,
-        ):
-            with suppress(ConflictError):
-                # A concurrent worker/runtime transition is already authoritative.
-                self._tasks.cancel(
-                    task_id,
-                    reason=f"mission {mission_id} ended",
-                    actor="system",
-                )
+        for row in rows:
+            task_id = str(row["task_id"])
+            self._approvals.cancel_unconsumed_for_task(task_id, actor="system")
+            try:
+                task = self._tasks.get(task_id)
+            except NotFoundError:
+                continue
+            if task.status not in (
+                TaskStatus.SUCCEEDED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+                TaskStatus.TIMED_OUT,
+            ):
+                with suppress(ConflictError):
+                    # A concurrent worker/runtime transition is already authoritative.
+                    self._tasks.cancel(
+                        task_id,
+                        reason=f"mission {mission_id} ended",
+                        actor="system",
+                    )
 
     @property
     def distributed(self) -> Any | None:
@@ -734,9 +742,13 @@ class MissionService:
 
     def _create_gate_context(self, mission_id: str) -> None:
         """Approval-gated steps need a requester, session, and task to attach approvals to."""
-        agent = self._agents.register(
-            RegisterAgentRequest(name=f"mission-gate-{mission_id}", activate=True)
-        )
+        # Keep the original name for new contexts.  Retention can leave an audit
+        # agent behind; use a fresh internal owner if a reused mission id collides
+        # with it, so old pending approvals cannot authorize the new mission.
+        name = f"mission-gate-{mission_id}"
+        if self._db.query_one("SELECT 1 FROM agents WHERE name = ?", (name,)) is not None:
+            name = f"mission-gate-{uuid.uuid4().hex}"
+        agent = self._agents.register(RegisterAgentRequest(name=name, activate=True))
         session = self._sessions.create(agent_id=agent.id)
         self._sessions.activate(session.id)
         task = self._tasks.create(
@@ -816,7 +828,9 @@ class MissionService:
             report = self._run(mission_id, deadline_seconds=deadline_seconds, executor=executor)
             self._settle(mission_id)
             mission = self._missions.get(mission_id)
-            if executor is None and isinstance(mission.state.get("dag"), Mapping):
+            if mission.status in MissionStatus.TERMINAL or (
+                executor is None and isinstance(mission.state.get("dag"), Mapping)
+            ):
                 self.reconcile_dag(mission_id)
         self.publish(mission_id)
         return report
