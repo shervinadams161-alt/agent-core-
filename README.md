@@ -130,7 +130,9 @@ curl -s -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" http://127.0.0.1:8430/v
 With `AGENT_CORE_API_TOKEN` set, every non-public route requires
 `Authorization: Bearer <token>`. Without a token the server refuses to bind
 any non-loopback address. `AGENT_CORE_OPERATOR_KEY` (sent as `X-Operator-Key`)
+
 is required for the 35 operator-only routes (`auth=operator` in the OpenAPI
+
 spec, each calling `require_operator`) — permission and model-config changes,
 agent shutdown, session expiry, task recovery, worker start/stop, approval
 decisions, tool enable/disable, the audit trail, token issuance, mission
@@ -384,6 +386,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 - [Workflow Execution & Recovery](docs/WORKFLOW_EXECUTION.md)
 - [Final Integration and Verification Report](docs/FINAL_INTEGRATION_AND_VERIFICATION_REPORT.md)
 - [Priority 1 and 2 Porting and Integration Report](docs/PRIORITY_1_2_PORTING_AND_INTEGRATION_REPORT.md)
+
 - [Final Priority 1 and 2 Completion Report](docs/FINAL_PRIORITY_1_2_COMPLETION_REPORT.md)
 - [Distributed Node Transport Port Report](docs/DISTRIBUTED_NODE_TRANSPORT_PORT_REPORT.md)
 - [Observability Export Port Report](docs/OBSERVABILITY_EXPORT_PORT_REPORT.md)

@@ -81,10 +81,12 @@ class TestRouteTable:
             ("GET", "/v1/audit"),
             ("POST", "/v1/tokens"),
             ("POST", "/v1/tokens/revoke"),
+
             ("POST", "/v1/reasoning/sessions/{session_id}/approve"),
             ("POST", "/v1/nodes/register"),
             ("POST", "/v1/nodes/capacity"),
             ("GET", "/v1/nodes/health"),
+
             ("GET", "/v1/tokens/revocations"),
             ("POST", "/v1/missions"),
             ("GET", "/v1/missions/{mission_id}"),
