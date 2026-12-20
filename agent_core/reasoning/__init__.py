@@ -12,6 +12,7 @@ from agent_core.reasoning.advanced import (
     ModelBackedPlanningStrategy,
     ResourceBudget,
 )
+from agent_core.reasoning.completion import CompletionEvaluator
 from agent_core.reasoning.config import ReasoningConfig
 from agent_core.reasoning.decisions import DecisionEngine
 from agent_core.reasoning.evaluation import Evaluator, SelfEvaluator
@@ -23,6 +24,24 @@ from agent_core.reasoning.execution import (
 )
 from agent_core.reasoning.goals import GoalManager
 from agent_core.reasoning.graph import DependencyGraph
+from agent_core.reasoning.lifecycle import ReasoningDecisionModel, ReasoningLifecycleEngine
+from agent_core.reasoning.lifecycle_models import (
+    VALID_REASONING_TRANSITIONS,
+    ClarificationCategory,
+    ClarificationRequest,
+    CompletionVerdict,
+    EvidenceItem,
+    NormalizedToolResult,
+    ReasoningAction,
+    ReasoningOutcome,
+    ReasoningPlan,
+    ReasoningSession,
+    ReasoningState,
+    ReasoningStep,
+    ToolCallProposal,
+    validate_reasoning_transition,
+)
+from agent_core.reasoning.model_adapter import ModelRouterDecisionModel
 from agent_core.reasoning.models import (
     DecisionRecord,
     EvaluationCriteria,
@@ -40,9 +59,17 @@ from agent_core.reasoning.models import (
 )
 from agent_core.reasoning.planning import PlanningEngine, PlanningRequest, PlanningStrategy
 from agent_core.reasoning.runner import GoalRunner, GoalRunResult
+from agent_core.reasoning.service import ReasoningLifecycleService
+from agent_core.reasoning.session_store import SqliteReasoningSessionStore
 from agent_core.reasoning.strategies import DeterministicPlanningStrategy, ScriptedPlanningStrategy
+from agent_core.reasoning.tool_feedback import ToolFeedbackExecutor
 
 __all__ = [
+    "VALID_REASONING_TRANSITIONS",
+    "ClarificationCategory",
+    "ClarificationRequest",
+    "CompletionEvaluator",
+    "CompletionVerdict",
     "ConfidenceAssessment",
     "ConfidenceTracker",
     "DecisionEngine",
@@ -52,6 +79,7 @@ __all__ = [
     "EvaluationCriteria",
     "EvaluationResult",
     "Evaluator",
+    "EvidenceItem",
     "ExecutionStatus",
     "Goal",
     "GoalManager",
@@ -60,6 +88,8 @@ __all__ = [
     "GoalStatus",
     "HierarchicalGoalPlanner",
     "ModelBackedPlanningStrategy",
+    "ModelRouterDecisionModel",
+    "NormalizedToolResult",
     "Plan",
     "PlanExecutionResult",
     "PlanExecutor",
@@ -69,13 +99,26 @@ __all__ = [
     "PlanningEngine",
     "PlanningRequest",
     "PlanningStrategy",
+    "ReasoningAction",
     "ReasoningConfig",
+    "ReasoningDecisionModel",
+    "ReasoningLifecycleEngine",
+    "ReasoningLifecycleService",
+    "ReasoningOutcome",
+    "ReasoningPlan",
+    "ReasoningSession",
+    "ReasoningState",
+    "ReasoningStep",
     "ResourceBudget",
     "ScriptedPlanningStrategy",
     "SelfEvaluator",
+    "SqliteReasoningSessionStore",
     "TaskContext",
     "TaskHandler",
     "TaskOutcome",
     "TaskRunStatus",
     "TaskSpec",
+    "ToolCallProposal",
+    "ToolFeedbackExecutor",
+    "validate_reasoning_transition",
 ]
