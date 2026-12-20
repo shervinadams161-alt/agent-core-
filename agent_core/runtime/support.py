@@ -272,10 +272,16 @@ class RuntimeSupport:
         An operator may have suspended the agent while the task ran; that
         state is left untouched.  A missing or non-busy agent is a no-op.
         """
-        agent = self._uow.agents.get(agent_id)
-        if agent is None or agent.status is not AgentStatus.BUSY:
-            return
-        self._set_agent_status(agent.id, AgentStatus.READY, trace_id=trace_id, reason=reason)
+        # The sibling-task check and the BUSY -> READY compare-and-set must share
+        # one UoW transaction. Otherwise another task can finish/claim between
+        # the count and status write, releasing an agent that is still executing.
+        with self._uow.transaction():
+            agent = self._uow.agents.get(agent_id)
+            if agent is None or agent.status is not AgentStatus.BUSY:
+                return
+            if self._uow.tasks.count_running(agent_id):
+                return
+            self._set_agent_status(agent.id, AgentStatus.READY, trace_id=trace_id, reason=reason)
 
     def _set_agent_status(
         self, agent_id: str, target: AgentStatus, *, trace_id: str, reason: str
