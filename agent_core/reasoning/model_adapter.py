@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from agent_core.errors import BudgetExceededError, ProviderTimeoutError, ValidationError
+from agent_core.errors import (
+    BudgetExceededError,
+    ProviderError,
+    ProviderTimeoutError,
+    ValidationError,
+)
 from agent_core.providers.base import ModelMessage, ModelRequest, ModelRequirements
+from agent_core.reasoning._validators import SecretRedactor
 from agent_core.reasoning.lifecycle_models import (
     ClarificationCategory,
     ClarificationRequest,
@@ -29,6 +36,67 @@ if TYPE_CHECKING:
 
 _MAX_PROMPT_CHARS = 24_000
 _ALLOWED_ACTION_KINDS = frozenset({"tool_call", "respond", "clarify", "replan", "fail", "block"})
+_SAFE_UPSTREAM_CODE_RE = re.compile(r"^[A-Z][A-Z_]{0,31}$")
+
+
+def _system_prompt(mode: str) -> str:
+    """Return a mode-specific, explicit JSON contract for the reasoning model."""
+    common = (
+        "You are the Agent Core reasoning engine. Return exactly one JSON object and no prose "
+        "or chain-of-thought. Do not include Markdown fences."
+    )
+    if mode == "plan":
+        return (
+            f"{common} The required plan JSON schema is: "
+            '{"steps":[{"step_id":"string","description":"string",'
+            '"action_type":"tool|analyze|synthesize|clarify",'
+            '"tool_name":"string|null","arguments":{},"dependencies":["string"],'
+            '"preconditions":["string"],"postconditions":["string"],'
+            '"expected_outcome":"string","is_required":true,"fallback_step_id":"string|null"}],'
+            '"rationale":"string"}. The top-level "steps" array is required and non-empty; '
+            'each step requires non-empty "step_id" and "description". Other listed step '
+            'fields are optional. Do not return a "kind" field in plan mode.'
+        )
+    return (
+        f"{common} The required decide JSON schema has required string field "
+        '"kind", whose allowed values are exactly '
+        "['block', 'clarify', 'fail', 'replan', 'respond', 'tool_call']. "
+        'For kind="tool_call", include "tool_call":{"tool_name":"string",'
+        '"arguments":{}}. For kind="respond", include non-empty string "response". '
+        'For kind="clarify", include "clarification":{"question":"string"}. '
+        'For kind="replan", include "plan_revision":{"steps":[{"step_id":"string",'
+        '"description":"string"}]}, with non-empty steps and each step requiring '
+        'step_id and description. For kind="block" or kind="fail", include a string '
+        '"error" or "rationale". Optional common fields are "rationale":"string", '
+        '"confidence":number, "assumptions":["string"], and '
+        '"constraints_checked":["string"].'
+    )
+
+
+def _safe_provider_error(exc: ProviderError) -> ProviderError:
+    """Copy a provider failure with only redacted message and safe upstream metadata."""
+    details = exc.details if isinstance(exc.details, dict) else {}
+    raw_status = details.get("upstream_status")
+    status = raw_status if type(raw_status) is int and 100 <= raw_status <= 599 else None
+    raw_code = details.get("upstream_code")
+    code: str | None = None
+    if isinstance(raw_code, str):
+        candidate = SecretRedactor.redact(raw_code).strip().upper()
+        if _SAFE_UPSTREAM_CODE_RE.fullmatch(candidate):
+            code = candidate
+    # Provider message/cause fields can contain arbitrary upstream text. Surface only
+    # normalized error class plus allowlisted structured metadata, never raw text.
+    summary = f"{exc.code} ({exc.classification})"
+    if status is not None:
+        summary += f" upstream_status={status}"
+    if code is not None:
+        summary += f" upstream_code={code}"
+    return type(exc)(
+        summary,
+        provider=exc.provider,
+        upstream_status=status,
+        upstream_code=code,
+    )
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
@@ -222,8 +290,9 @@ def _parse_action(data: Mapping[str, Any], session: ReasoningSession) -> Reasoni
 class ModelRouterDecisionModel:
     """Routes reasoning planning and step decisions through canonical :class:`ModelRouter`.
 
-    Integrates directly with canonical :class:`BudgetLedger` for admission checks,
-    reservation, commit (honestly handling unknown pricing / missing usage), and release.
+    Uses the canonical :class:`BudgetLedger` for admission. When the router owns that
+    same ledger, it is the sole reservation and settlement owner; otherwise this adapter
+    retains a local reservation for compatibility with simpler router implementations.
     """
 
     def __init__(
@@ -294,6 +363,10 @@ class ModelRouterDecisionModel:
                 scope_list.append(f"{kind}:{val.strip()}")
         scopes = tuple(scope_list)
         reservation_id = f"rsv_rsn_{uuid.uuid4().hex[:12]}"
+        router_owns_budget = (
+            self._budget is not None
+            and getattr(self._router, "budget_ledger", None) is self._budget
+        )
         reserved = False
 
         if self._budget is not None:
@@ -303,25 +376,22 @@ class ModelRouterDecisionModel:
                     "Budget limit exceeded before reasoning model call",
                     details=dict(exceeded),
                 )
-            est_tokens = self._estimated_input_tokens + self._max_output_tokens
-            self._budget.reserve(
-                reservation_id,
-                tokens=est_tokens,
-                cost_usd=Decimal("0"),
-                cost_known=False,
-                input_tokens=self._estimated_input_tokens,
-                output_tokens=self._max_output_tokens,
-                scopes=scopes,
-                provider=self._provider,
-                model=self._model,
-            )
-            reserved = True
+            if not router_owns_budget:
+                est_tokens = self._estimated_input_tokens + self._max_output_tokens
+                self._budget.reserve(
+                    reservation_id,
+                    tokens=est_tokens,
+                    cost_usd=Decimal("0"),
+                    cost_known=False,
+                    input_tokens=self._estimated_input_tokens,
+                    output_tokens=self._max_output_tokens,
+                    scopes=scopes,
+                    provider=self._provider,
+                    model=self._model,
+                )
+                reserved = True
 
-        system_prompt = (
-            "You are the Agent Core reasoning engine. Return strictly one JSON object "
-            "representing a plan (mode='plan') or next action (mode='decide'). "
-            "Never emit prose or chain-of-thought."
-        )
+        system_prompt = _system_prompt(mode)
         req = ModelRequest(
             request_id=f"mrq_{uuid.uuid4().hex[:12]}",
             messages=(ModelMessage(role="user", content=self._build_prompt(session, mode=mode)),),
@@ -343,16 +413,24 @@ class ModelRouterDecisionModel:
         try:
             routed = self._router.generate(req)
             resp = routed.response
-        except (TimeoutError, ProviderTimeoutError):
+        except TimeoutError:
             if reserved and self._budget is not None:
                 self._budget.mark_uncertain(reservation_id)
             raise
+        except ProviderError as exc:
+            if reserved and self._budget is not None:
+                if isinstance(exc, ProviderTimeoutError):
+                    self._budget.mark_uncertain(reservation_id)
+                else:
+                    self._budget.release(reservation_id)
+            raise _safe_provider_error(exc) from exc
         except Exception as exc:
             if reserved and self._budget is not None:
                 self._budget.release(reservation_id)
-            raise RuntimeError(f"provider_error:{type(exc).__name__}:{exc}") from exc
+            safe_message = SecretRedactor.redact(str(exc) or type(exc).__name__)
+            raise RuntimeError(f"provider_error:{type(exc).__name__}:{safe_message}") from exc
 
-        if reserved and self._budget is not None:
+        if reserved and self._budget is not None and not router_owns_budget:
             usage = getattr(resp, "usage", None)
             in_tok = int(getattr(usage, "input_tokens", 0) or 0) if usage is not None else 0
             out_tok = int(getattr(usage, "output_tokens", 0) or 0) if usage is not None else 0

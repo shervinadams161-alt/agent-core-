@@ -44,6 +44,7 @@ from ..errors import (
     ProviderError,
     ProviderInvalidResponseError,
     ProviderStreamError,
+    ProviderTimeoutError,
     UnsupportedCapabilityError,
 )
 from ..observability.logging import JsonLogger, get_logger
@@ -420,6 +421,11 @@ class ModelRouter:
     @property
     def retry_policy(self) -> RetryPolicy:
         return self._retry_policy
+
+    @property
+    def budget_ledger(self) -> BudgetLedger | None:
+        """The ledger that owns routed-call reservations, when configured."""
+        return self._budget_ledger
 
     @property
     def defaults(self) -> tuple[str | None, str | None]:
@@ -857,8 +863,11 @@ class ModelRouter:
                     )
             except ProviderError as exc:
                 lat_ms = (time.perf_counter() - t_start) * 1000.0
+                will_fallback = index < len(ordered) - 1 and exc.fallback_eligible
                 if self._budget_ledger is not None:
-                    if provider_succeeded:
+                    if provider_succeeded or (
+                        isinstance(exc, ProviderTimeoutError) and not will_fallback
+                    ):
                         self._budget_ledger.mark_uncertain(res_id)
                     else:
                         self._budget_ledger.release(res_id)
