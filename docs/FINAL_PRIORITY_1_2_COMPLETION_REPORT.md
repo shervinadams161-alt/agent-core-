@@ -3,7 +3,8 @@
 **Repository:** `shervinadams161-alt/agent-core-`  
 **Main baseline:** `0467ea318c493819a016f52af8788a07d4b50cc6` (confirmed from `origin/main`)  
 **Current branch:** `arena/b206179e-agent-core` (Arena-bound open-PR branch)  
-**Current local HEAD:** integration commit set listed below, plus this report update (exact final SHA will be recorded from `git rev-parse HEAD`). 
+**Integrated PR head:** `1b7739bb2bca252dfc7dd0b32f8d5a209374de81`  
+**Post-merge main:** `f362de3ef4c4014a1c6381341d355f94ef9ec960` (merge commit for PR #14).
 **Archive:** `agent-core-priority2-core.zip`, Drive file `1o60Dgw6NszLjJI5MKoHIpvKcdHt2zQtv`, extracted source HEAD `a030bd5aab9f4e28b41c851cf67a55d58248058d` on `feat/priority-2-orchestration-core`.
 
 ## Archive verification
@@ -30,7 +31,7 @@ Downloaded through the Google Drive connector. Observed size: **5,327,222 bytes*
 - `152754b` — merge of the published PR #14 branch history for reconciliation
 - `da8f688` — formatting correction after merge conflict resolution
 
-The branch is still Arena-bound. No new branch was created, and no commit was placed on `main`.
+The branch was Arena-bound; no new branch was created. PR #14 was merged via GitHub after all checks passed; no direct commit was pushed to `main`.
 
 ## Local validation
 
@@ -48,9 +49,9 @@ One early post-merge Ruff check identified `tests/unit/test_openapi.py` needing 
 
 PR #14 URL: https://github.com/shervinadams161-alt/agent-core-/pull/14
 
-The PR was open when inspected. Historical checks on its old published head were green. The current integrated local commits have not yet been pushed, so there is no current-head GitHub CI result. **No merge has occurred.** This report does not claim the integration is landed or that required GitHub CI has passed on the integrated head.
+PR #14 was updated to reflect the integration, pushed at head `1b7739bb2bca252dfc7dd0b32f8d5a209374de81`, and merged to `main` at `f362de3ef4c4014a1c6381341d355f94ef9ec960` on 2026-12-20. Current-head CI run `50615662538` passed all seven checks: dependency surface/secrets, format/lint, integration Python 3.11, Mypy, unit tests Python 3.11 and 3.12, and vertical-slice E2E. The local full suite also passed. The post-merge `origin/main` fetch verified the merge commit as its HEAD. No direct commit was pushed to `main`; merge used `gh pr merge 14 --merge`.
 
-The branch itself is fixed by the Arena session to `arena/b206179e-agent-core`; a separate branch cannot be created from this session. The appropriate PR target remains `main`, and the existing open PR is the only available PR to update from this branch. Any merge must wait for current-head required CI and branch protections.
+The Arena session fixed the working branch to `arena/b206179e-agent-core`, so a separate branch was not created. PR #14 was the existing PR updated to represent the integrated scope.
 
 ## Limitations / follow-up
 
