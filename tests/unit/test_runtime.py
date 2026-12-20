@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from agent_core.agents.service import RegisterAgentRequest
-from agent_core.bootstrap import Container
+from agent_core.bootstrap import Container, build_container
+from agent_core.config import Settings
 from agent_core.errors import (
     ApprovalExpiredError,
     ConflictError,
@@ -22,6 +26,7 @@ from agent_core.models import (
     SessionStatus,
     TaskStatus,
 )
+from agent_core.tools.base import ToolContext, ToolResult, ToolSpec
 
 
 def _setup(container: Container, *, allowed: set[str] | None = None, max_calls: int = 10):
@@ -42,6 +47,87 @@ def _task(container: Container, agent_id: str, session_id: str, task_input: dict
     return container.tasks.create(
         agent_id=agent_id, session_id=session_id, title=title, input=task_input
     )
+
+
+def test_agent_stays_busy_until_last_concurrent_task_finishes(tmp_path: Path) -> None:
+    container = build_container(
+        Settings(db_path=tmp_path / "parallel-agent.db", agent_max_concurrent_tasks=2), env={}
+    )
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    release_first = threading.Event()
+    release_second = threading.Event()
+
+    class BlockingTool:
+        spec = ToolSpec(
+            name="blocking_parallel",
+            description="Blocks independently controlled task calls for concurrency tests.",
+            input_schema={
+                "type": "object",
+                "properties": {"slot": {"type": "string"}},
+                "required": ["slot"],
+            },
+        )
+
+        def execute(self, arguments: Any, _context: ToolContext) -> ToolResult:
+            slot = arguments["slot"]
+            if slot == "first":
+                first_entered.set()
+                if not release_first.wait(timeout=5):
+                    raise TimeoutError("test did not release first task")
+            else:
+                second_entered.set()
+                if not release_second.wait(timeout=5):
+                    raise TimeoutError("test did not release second task")
+            return ToolResult.success({"slot": slot})
+
+    try:
+        container.registry.register(BlockingTool())
+        agent = container.agents.register(
+            RegisterAgentRequest(
+                name="parallel-release-agent", allowed_tools=frozenset({"blocking_parallel"})
+            )
+        )
+        session = container.sessions.create(agent_id=agent.id, title="parallel release")
+        session = container.sessions.activate(session.id)
+        first = _task(
+            container,
+            agent.id,
+            session.id,
+            {"tool": "blocking_parallel", "arguments": {"slot": "first"}},
+            title="first parallel task",
+        )
+        second = _task(
+            container,
+            agent.id,
+            session.id,
+            {"tool": "blocking_parallel", "arguments": {"slot": "second"}},
+            title="second parallel task",
+        )
+        container.tasks.enqueue(first.id)
+        container.tasks.enqueue(second.id)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first_future = pool.submit(container.runtime.execute, first.id)
+            second_future = pool.submit(container.runtime.execute, second.id)
+            try:
+                assert first_entered.wait(timeout=5)
+                assert second_entered.wait(timeout=5)
+                release_first.set()
+                first_report = first_future.result(timeout=5)
+                assert first_report.task.status is TaskStatus.SUCCEEDED
+                assert container.agents.get(agent.id).status is AgentStatus.BUSY
+            finally:
+                release_first.set()
+                release_second.set()
+            second_report = second_future.result(timeout=5)
+
+        assert second_report.task.status is TaskStatus.SUCCEEDED
+        assert container.agents.get(agent.id).status is AgentStatus.READY
+    finally:
+        release_first.set()
+        release_second.set()
+        container.close()
 
 
 class TestTaskLifecycle:
@@ -632,9 +718,6 @@ class TestApprovalFlow:
 class TestUnexpectedRuntimeErrors:
     def test_exploding_tool_fails_task_without_wedging(self, container: Container) -> None:
         from collections.abc import Mapping
-        from typing import Any
-
-        from agent_core.tools.base import ToolContext, ToolResult, ToolSpec
 
         class ExplodingTool:
             spec = ToolSpec(
