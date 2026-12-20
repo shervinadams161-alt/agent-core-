@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..errors import PermissionDeniedError
+from .revocation import RevocationStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,13 +31,20 @@ class AgentIdentity:
 class TokenAuthority:
     """Issues and verifies HMAC-SHA256 scoped per-agent tokens with revocation support."""
 
-    def __init__(self, signing_key: str, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        signing_key: str,
+        *,
+        clock: Callable[[], float] = time.time,
+        revocation_store: RevocationStore | None = None,
+    ) -> None:
         if not signing_key or len(signing_key) < 8:
             raise ValueError("signing_key must be at least 8 characters")
         self._key = signing_key.encode("utf-8")
         self._clock = clock
         self._lock = threading.RLock()
         self._revoked_jtis: set[str] = set()
+        self._revocation_store = revocation_store
 
     def issue(
         self,
@@ -65,16 +73,42 @@ class TokenAuthority:
         sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
         return f"{body}.{sig_b64}"
 
-    def revoke(self, token_or_jti: str) -> None:
+    @property
+    def revocation_store(self) -> RevocationStore | None:
+        return self._revocation_store
+
+    def revoke(
+        self,
+        token_or_jti: str,
+        *,
+        reason: str = "",
+        actor: str = "",
+        token_family: str | None = None,
+    ) -> bool:
         jti = token_or_jti
+        expires_at = None
         if "." in token_or_jti:
             identity = self.verify(token_or_jti)
             jti = identity.token_id
-        if jti:
-            with self._lock:
-                self._revoked_jtis.add(jti)
+            expires_at = identity.expires_at
+        if not jti:
+            raise ValueError("token_or_jti must be non-empty")
+        if self._revocation_store is not None:
+            return self._revocation_store.revoke(
+                jti,
+                expires_at=expires_at,
+                reason=reason,
+                actor=actor,
+                token_family=token_family,
+            )
+        with self._lock:
+            was_revoked = jti in self._revoked_jtis
+            self._revoked_jtis.add(jti)
+            return not was_revoked
 
     def is_revoked(self, jti: str) -> bool:
+        if self._revocation_store is not None and self._revocation_store.is_revoked(jti):
+            return True
         with self._lock:
             return jti in self._revoked_jtis
 

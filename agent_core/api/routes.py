@@ -56,6 +56,7 @@ from ..observability.metrics import PROMETHEUS_CONTENT_TYPE
 from ..permissions.authorization import enforce_agent_ownership
 from ..tasks.service import TaskHistory
 from .knowledge import register_knowledge_routes
+from .nodes import register_node_routes
 from .openapi import build_openapi_document, endpoint_inventory
 from .pagination import (
     DEFAULT_PAGE_LIMIT,
@@ -65,6 +66,7 @@ from .pagination import (
     paginate,
     parse_page,
 )
+from .reasoning import register_reasoning_routes
 from .router import Request, Response, Router
 
 if TYPE_CHECKING:
@@ -1577,6 +1579,41 @@ def build_router(container: Container) -> Router:
             status=201,
         )
 
+    def revoke_token(request: Request) -> Response:
+        require_operator(container, request)
+        authority = _require_service(container.token_authority, "token_authority")
+        body = request.json()
+        token_ref = _body_str(body, "token_or_jti") or _body_str(body, "jti")
+        if not token_ref:
+            raise ValidationError("token_or_jti is required", details={"field": "token_or_jti"})
+        reason = _body_str(body, "reason", default="operator_revoked") or "operator_revoked"
+        family = _body_str(body, "token_family")
+        inserted = authority.revoke(
+            token_ref,
+            reason=reason[:500],
+            actor="operator",
+            token_family=family,
+        )
+        return json_response({"revoked": True, "already_revoked": not inserted, "persistent": True})
+
+    def list_token_revocations(request: Request) -> Response:
+        require_operator(container, request)
+        authority = _require_service(container.token_authority, "token_authority")
+        store = authority.revocation_store
+        if store is None:
+            return json_response({"revocations": [], "persistent": False})
+        try:
+            limit = int(request.query_one("limit") or "100")
+            offset = int(request.query_one("offset") or "0")
+        except ValueError as exc:
+            raise ValidationError("limit and offset must be integers") from exc
+        return json_response(
+            {
+                "revocations": store.list_revocations(limit=limit, offset=offset),
+                "persistent": True,
+            }
+        )
+
     def create_goal(request: Request) -> Response:
         goal_manager = _require_service(container.goal_manager, "goal_manager")
         body = request.json()
@@ -2658,6 +2695,8 @@ def build_router(container: Container) -> Router:
         )
 
     router.add("POST", "/v1/tokens", issue_token)
+    router.add("POST", "/v1/tokens/revoke", revoke_token)
+    router.add("GET", "/v1/tokens/revocations", list_token_revocations)
     router.add("POST", "/v1/goals", create_goal)
     router.add("GET", "/v1/goals", list_goals)
     router.add("POST", "/v1/goals/{goal_id}/plan", plan_goal)
@@ -3031,6 +3070,21 @@ def build_router(container: Container) -> Router:
         owned_agent=_owned_agent,
         require_service=_require_service,
         trace_id=_trace_id,
+    )
+    register_reasoning_routes(
+        router,
+        container,
+        owned_agent=_owned_agent,
+        require_service=_require_service,
+        require_operator=require_operator,
+        trace_id=_trace_id,
+        paged=_paged,
+    )
+    register_node_routes(
+        router,
+        container,
+        require_service=_require_service,
+        require_operator=require_operator,
     )
     return router
 

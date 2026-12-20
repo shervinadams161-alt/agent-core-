@@ -29,12 +29,14 @@ import json
 import threading
 import time
 import traceback
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from .. import __version__
 from ..errors import AgentCoreError, AuthenticationError, ValidationError
+from ..events.contracts import Event, EventType
 from ..observability.context import (
     REQUEST_ID_HEADER,
     bind_request_id,
@@ -42,6 +44,7 @@ from ..observability.context import (
     reset_request_id,
     validate_request_id,
 )
+from ..observability.tracing import Span
 from ..permissions.authorization import AuthorizationPolicy
 from .openapi import spec_for
 from .router import Request, Response, Router, _MethodNotAllowed, parse_query
@@ -168,6 +171,46 @@ class ApiServer:
                 method=method,
                 route=route,
             )
+        duration = time.perf_counter() - started
+        if response.status in {401, 403}:
+            event_type = (
+                EventType.AUTHENTICATION_FAILED
+                if response.status == 401
+                else EventType.AUTHORIZATION_DENIED
+            )
+            with suppress(Exception):
+                self.container.events.emit(
+                    Event(
+                        event_type=event_type,
+                        aggregate_type="api_request",
+                        aggregate_id=request_id,
+                        payload={
+                            "method": request.method.upper(),
+                            "route": route,
+                            "status": response.status,
+                        },
+                        trace_id=request_id,
+                    )
+                )
+        # Do not trace the trace-pagination endpoint itself: that would mutate the
+        # collection while it is being paged and make reads non-repeatable.
+        if route != "/v1/traces":
+            # Tracing is a best-effort side channel and must never fail the request.
+            with suppress(Exception):
+                self.container.tracer.record(
+                    Span(
+                        trace_id=request_id,
+                        span_id=self.container.tracer.next_span_id(),
+                        name="http.server.request",
+                        started_at=time.time() - duration,
+                        duration_ms=duration * 1000.0,
+                        attributes={
+                            "http.request.method": request.method.upper(),
+                            "http.route": route,
+                            "http.response.status_code": response.status,
+                        },
+                    )
+                )
         return response
 
     def _dispatch(self, request: Request) -> tuple[Response, str]:

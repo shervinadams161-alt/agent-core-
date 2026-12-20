@@ -13,8 +13,9 @@ import sys
 import tempfile
 import traceback
 import types
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 
 class SkipTest(Exception):
@@ -29,8 +30,11 @@ class _ExcInfo:
 
 
 @contextlib.contextmanager
-def _raises(expected: type[BaseException] | tuple[type[BaseException], ...], match: str | None = None):
+def _raises(
+    expected: type[BaseException] | tuple[type[BaseException], ...], match: str | None = None
+):
     import re
+
     info = _ExcInfo()
     try:
         yield info
@@ -66,7 +70,11 @@ class _MonkeyPatch:
         existed = name in os.environ
         old = os.environ.get(name)
         os.environ[name] = value
-        self._undo.append(lambda: os.environ.__setitem__(name, old) if existed and old is not None else os.environ.pop(name, None))
+        self._undo.append(
+            lambda: os.environ.__setitem__(name, old)
+            if existed and old is not None
+            else os.environ.pop(name, None)
+        )
 
     def delenv(self, name: str, raising: bool = True) -> None:
         if name not in os.environ:
@@ -88,11 +96,14 @@ class _Capsys:
 
     def readouterr(self) -> Any:
         from collections import namedtuple
+
         Cap = namedtuple("Capture", ["out", "err"])
         o = self._out.getvalue()
         e = self._err.getvalue()
-        self._out.seek(0); self._out.truncate(0)
-        self._err.seek(0); self._err.truncate(0)
+        self._out.seek(0)
+        self._out.truncate(0)
+        self._err.seek(0)
+        self._err.truncate(0)
         return Cap(o, e)
 
 
@@ -107,6 +118,7 @@ def _install_pytest_shim() -> dict[str, Callable[..., Any]]:
             fn._fixture_params = kwargs.get("params")  # type: ignore[attr-defined]
             fn._fixture_autouse = bool(kwargs.get("autouse", False))  # type: ignore[attr-defined]
             return fn
+
         if func is not None and callable(func):
             return deco(func)
         return deco
@@ -116,16 +128,19 @@ def _install_pytest_shim() -> dict[str, Callable[..., Any]]:
             class _SkipDeco:
                 def __init__(self, c: bool, r: str) -> None:
                     self._skip_reason = (r or "skipif") if c else None
+
                 def __call__(self, fn: Any) -> Any:
                     if self._skip_reason:
                         fn._skip_reason = self._skip_reason
                     return fn
+
             return _SkipDeco(cond, reason)
 
         def skip(self, reason: str = ""):
             def deco(fn: Any) -> Any:
                 fn._skip_reason = reason or "skip"
                 return fn
+
             return deco
 
         def parametrize(self, argnames: str | list[str], argvalues: list[Any], ids: Any = None):
@@ -134,13 +149,16 @@ def _install_pytest_shim() -> dict[str, Callable[..., Any]]:
                 existing.append((argnames, argvalues))
                 fn._parametrize = existing
                 return fn
+
             return deco
 
         def __getattr__(self, name: str) -> Any:
             def deco(*args: Any, **kwargs: Any):
                 def inner(fn: Any) -> Any:
                     return fn
+
                 return inner
+
             return deco
 
     def skip(reason: str = "") -> None:
@@ -152,10 +170,11 @@ def _install_pytest_shim() -> dict[str, Callable[..., Any]]:
     def approx(val: float, rel: float = 1e-6, abs: float = 1e-12) -> Any:
         class _Approx:
             def __eq__(self, other: object) -> bool:
-                if not isinstance(other, (int, float)):
+                if not isinstance(other, int | float):
                     return False
                 tol = max(abs, rel * max(abs_f(val), abs_f(other)))
                 return abs_f(val - other) <= tol
+
         abs_f = __builtins__["abs"] if isinstance(__builtins__, dict) else __builtins__.abs
         return _Approx()
 
@@ -206,11 +225,11 @@ def _resolve_fixture(
     if inspect.isgeneratorfunction(fn):
         gen = fn(**kwargs)
         val = next(gen)
+
         def _cleanup() -> None:
-            try:
+            with contextlib.suppress(StopIteration):
                 next(gen)
-            except StopIteration:
-                pass
+
         exit_stack.callback(_cleanup)
     else:
         val = fn(**kwargs)
@@ -240,8 +259,7 @@ def main() -> int:
         _load_module(conftest, root)
 
     test_files = sorted(
-        p for p in (root / "tests").rglob("test_*.py")
-        if "real_gemini" not in p.parts
+        p for p in (root / "tests").rglob("test_*.py") if "real_gemini" not in p.parts
     )
 
     passed = 0
@@ -255,10 +273,10 @@ def main() -> int:
         mod_skip = getattr(mod, "pytestmark", None)
         mod_skip_reason = None
         if mod_skip is not None:
-            marks = mod_skip if isinstance(mod_skip, (list, tuple)) else [mod_skip]
+            marks = mod_skip if isinstance(mod_skip, list | tuple) else [mod_skip]
             for m in marks:
                 if getattr(m, "_skip_reason", None):
-                    mod_skip_reason = getattr(m, "_skip_reason")
+                    mod_skip_reason = m._skip_reason
         # Collect module-level fixtures
         for attr_name in dir(mod):
             obj = getattr(mod, attr_name)
@@ -280,26 +298,39 @@ def main() -> int:
                         cls_fixtures[mname] = getattr(inst, mname)
                 for mname in dir(inst):
                     if mname.startswith("test_") and callable(getattr(inst, mname)):
-                        cases.append((f"{tf.relative_to(root)}::{attr_name}::{mname}", getattr(inst, mname), obj, cls_fixtures))
+                        cases.append(
+                            (
+                                f"{tf.relative_to(root)}::{attr_name}::{mname}",
+                                getattr(inst, mname),
+                                obj,
+                                cls_fixtures,
+                            )
+                        )
 
         for name, fn, cls, case_fixtures in cases:
             if mod_skip_reason:
                 skipped += 1
                 continue
-            skip_reason = getattr(fn, "_skip_reason", None) or (getattr(cls, "_skip_reason", None) if cls else None)
+            skip_reason = getattr(fn, "_skip_reason", None) or (
+                getattr(cls, "_skip_reason", None) if cls else None
+            )
             if skip_reason:
                 skipped += 1
                 continue
 
             param_sets: list[dict[str, Any]] = [{}]
             for argnames, argvalues in reversed(getattr(fn, "_parametrize", [])):
-                names = [a.strip() for a in argnames.split(",")] if isinstance(argnames, str) else list(argnames)
+                names = (
+                    [a.strip() for a in argnames.split(",")]
+                    if isinstance(argnames, str)
+                    else list(argnames)
+                )
                 new_sets: list[dict[str, Any]] = []
                 for ps in param_sets:
                     for val in argvalues:
                         vals = val if len(names) > 1 else (val,)
                         merged = dict(ps)
-                        for k, v in zip(names, vals):
+                        for k, v in zip(names, vals, strict=False):
                             merged[k] = v
                         new_sets.append(merged)
                 param_sets = new_sets
@@ -324,23 +355,32 @@ def main() -> int:
                     for fcombo in param_fixture_combos:
                         with contextlib.ExitStack() as stack:
                             cache: dict[str, Any] = {}
+
                             class _Req:
                                 def __init__(self, pv: Any = None) -> None:
                                     self.param = pv
+
                             if fcombo:
                                 cache["_request_obj"] = _Req(next(iter(fcombo.values())))
                             else:
                                 cache["_request_obj"] = _Req(None)
                             kwargs = {}
                             for af_name, af_fn in case_fixtures.items():
-                                if getattr(af_fn, '_fixture_autouse', False):
-                                    _resolve_fixture(af_name, case_fixtures, cache, stack, tmp_dir, mp, capsys)
+                                if getattr(af_fn, "_fixture_autouse", False):
+                                    _resolve_fixture(
+                                        af_name, case_fixtures, cache, stack, tmp_dir, mp, capsys
+                                    )
                             for p in sig.parameters:
                                 if p in pset:
                                     kwargs[p] = pset[p]
                                 else:
-                                    kwargs[p] = _resolve_fixture(p, case_fixtures, cache, stack, tmp_dir, mp, capsys)
-                            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                                    kwargs[p] = _resolve_fixture(
+                                        p, case_fixtures, cache, stack, tmp_dir, mp, capsys
+                                    )
+                            with (
+                                contextlib.redirect_stdout(out_buf),
+                                contextlib.redirect_stderr(err_buf),
+                            ):
                                 fn(**kwargs)
                         passed += 1
                 except SkipTest:

@@ -10,7 +10,7 @@ served at `GET /v1/docs`.
 |---|---|
 | `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
-| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `POST /v1/approvals/{id}/revoke`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
+| `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `POST /v1/approvals/{id}/revoke`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/tokens/revoke`, `GET /v1/tokens/revocations`, `POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
 If no token is configured the server refuses to bind any non-loopback address
 (`ConfigError`). Tokens are compared in constant time and never logged or
@@ -744,6 +744,45 @@ one approval exactly one succeeds and the others receive `409 conflict`.
 An approved but unconsumed approval may instead be revoked with the operator-only
 `POST /v1/approvals/{approval_id}/revoke` route.
 
+## Durable reasoning sessions
+
+- `POST /v1/reasoning/sessions`
+- `GET /v1/reasoning/sessions`
+- `GET /v1/reasoning/sessions/{session_id}`
+- `POST /v1/reasoning/sessions/{session_id}/continue`
+- `POST /v1/reasoning/sessions/{session_id}/clarify`
+- `POST /v1/reasoning/sessions/{session_id}/approve`
+- `POST /v1/reasoning/sessions/{session_id}/cancel`
+- `POST /v1/reasoning/sessions/{session_id}/recover`
+- `GET /v1/reasoning/sessions/{session_id}/tools`
+- `GET /v1/reasoning/sessions/{session_id}/iterations`
+- `GET /v1/reasoning/sessions/{session_id}/events`
+- `GET /v1/reasoning/sessions/{session_id}/budget`
+- `GET /v1/reasoning/sessions/{session_id}/progress`
+
+## Distributed worker nodes
+
+Distributed mission dispatch is enabled with `AGENT_CORE_DISTRIBUTED_DISPATCH_ENABLED=true`.
+Node credentials are separate from agent bearer tokens and are supplied in `X-Node-Token`;
+registration, capacity changes, and health inspection require the operator key. Operators
+register a node with `node_id`, a high-entropy `token`, `capacity`, and optional `agent_ids`.
+Agent bindings are enforced when claiming canonical mission work. Worker operations also
+require a valid API bearer token with the `missions:write` scope and the node credential.
+
+- `POST /v1/nodes/register` — operator-only node registration/credential rotation.
+- `POST /v1/nodes/heartbeat` — authenticated node liveness.
+- `POST /v1/nodes/capacity` — operator-only capacity/state update.
+- `POST /v1/nodes/dispatch` — lease work from the canonical mission queue (or an explicit generic queue).
+- `POST /v1/nodes/ack` and `POST /v1/nodes/lease/renew` — renew current fenced lease.
+- `POST /v1/nodes/complete` — complete work; canonical mission queue results are committed through `DistributedMissionDispatch` and persistent mission assignment state.
+- `POST /v1/nodes/fail` — nack work, retry with backoff, or dead-letter on exhaustion.
+- `POST /v1/nodes/disconnect` — authenticated drain; stops new leases.
+- `GET /v1/nodes/health` — operator-only queue and dead-letter health.
+
+Transport delivery is **at-least-once**, with idempotency keys and fencing for safe
+result commits. A local SQLite transport or in-memory test broker is not evidence of
+production multi-host readiness; no external broker or multi-host deployment is verified.
+
 ## Providers and models
 
 ### `GET /v1/providers`
@@ -1274,6 +1313,8 @@ operator key for operator access.
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/v1/tokens` | Operator | Issue a scoped HMAC-SHA256 agent token |
+| `POST` | `/v1/tokens/revoke` | Operator | Revoke a token or JTI; persistent installations store only a SHA-256 digest |
+| `GET` | `/v1/tokens/revocations` | Operator | List redacted revocation audit entries |
 | `POST` | `/v1/goals` | Bearer | Create a reasoning goal |
 | `GET` | `/v1/goals` | Bearer | List reasoning goals (paginated) |
 | `POST` | `/v1/goals/{goal_id}/plan` | Bearer | Generate and optionally execute a reasoning plan |
