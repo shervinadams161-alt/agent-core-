@@ -1,0 +1,68 @@
+# Full interactive desktop + browser + coding workspace for SELF Agent Core (v2).
+# Keeps the lightweight API Dockerfile untouched.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    DISPLAY=:99 \
+    NOVNC_PORT=6080 \
+    VNC_PORT=5900 \
+    HOME=/home/agent \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    AGENT_CORE_DB_PATH=/data/workspace_data/agent_core.db \
+    AGENT_CORE_API_HOST=0.0.0.0 \
+    AGENT_CORE_API_PORT=8430 \
+    AGENT_CORE_WORKSPACE_DIR=/data/workspace_data
+
+# Install coding tools + virtual display / VNC / noVNC desktop stack
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git \
+        curl \
+        ca-certificates \
+        nodejs \
+        npm \
+        xvfb \
+        fluxbox \
+        x11vnc \
+        novnc \
+        websockify \
+        tini \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root runtime user and writable persistent directories
+RUN groupadd --system agent && useradd --system --gid agent --create-home --home-dir /home/agent agent \
+    && mkdir -p \
+        /app \
+        /ms-playwright \
+        /data/workspace_data/browser_profile \
+        /data/workspace_data/projects \
+        /data/workspace_data/artifacts \
+    && chown -R agent:agent /app /ms-playwright /data/workspace_data /home/agent
+
+WORKDIR /app
+
+# Install core requirements + Playwright & Chromium with system dependencies
+COPY --chown=agent:agent requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt playwright \
+    && playwright install --with-deps chromium \
+    && chown -R agent:agent /ms-playwright
+
+# Copy repository code and desktop launcher (no hardcoded secrets)
+COPY --chown=agent:agent agent_core ./agent_core
+COPY --chown=agent:agent pyproject.toml ./
+COPY --chown=agent:agent scripts/start_workspace_desktop.sh /app/scripts/start_workspace_desktop.sh
+RUN chmod +x /app/scripts/start_workspace_desktop.sh
+
+USER agent
+
+VOLUME ["/data/workspace_data"]
+
+EXPOSE 8430 6080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python3 -c "import os, urllib.request; port = os.environ.get('NOVNC_PORT', '6080'); urllib.request.urlopen(f'http://127.0.0.1:{port}/vnc.html', timeout=3)" || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["/app/scripts/start_workspace_desktop.sh"]

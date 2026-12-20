@@ -1,0 +1,41 @@
+# Separate full-workspace Compose stack (does NOT replace lightweight docker-compose.yml).
+services:
+  agent-core-workspace:
+    build:
+      context: .
+      dockerfile: Dockerfile.workspace
+    image: agent-core-full-workspace:v2
+    container_name: agent-core-workspace
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "127.0.0.1:${NOVNC_PORT:-6080}:6080"
+      - "127.0.0.1:${AGENT_CORE_API_PORT:-8430}:8430"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DISPLAY: ":99"
+      NOVNC_PORT: "${NOVNC_PORT:-6080}"
+      VNC_PORT: "${VNC_PORT:-5900}"
+      VNC_PASSWORD: "${VNC_PASSWORD:-}"
+      AGENT_CORE_DB_PATH: /data/workspace_data/agent_core.db
+      AGENT_CORE_API_HOST: 0.0.0.0
+      AGENT_CORE_API_PORT: "${AGENT_CORE_API_PORT:-8430}"
+      AGENT_CORE_WORKSPACE_DIR: /data/workspace_data
+    volumes:
+      - ./workspace_data:/data/workspace_data
+    cpus: "${AGENT_CORE_CPUS:-4.0}"
+    mem_limit: "${AGENT_CORE_MEM_LIMIT:-4g}"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python3 -c \"import os, urllib.request; p = os.environ.get('NOVNC_PORT', '6080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/vnc.html', timeout=3)\"",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
