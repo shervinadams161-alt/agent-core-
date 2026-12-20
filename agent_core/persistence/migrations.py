@@ -1143,6 +1143,56 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=24,
+        name="reasoning_sessions",
+        sql=(
+            """
+            CREATE TABLE IF NOT EXISTS reasoning_sessions (
+                session_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                conversation_session_id TEXT,
+                state TEXT NOT NULL,
+                outcome TEXT,
+                iteration INTEGER NOT NULL DEFAULT 0,
+                revision INTEGER NOT NULL DEFAULT 1,
+                active_attempt_id TEXT,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                deadline_at REAL,
+                snapshot_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                completed_at REAL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_reasoning_sessions_task ON reasoning_sessions(task_id)",
+            (
+                "CREATE INDEX IF NOT EXISTS idx_reasoning_sessions_agent "
+                "ON reasoning_sessions(agent_id)"
+            ),
+            "CREATE INDEX IF NOT EXISTS idx_reasoning_sessions_state ON reasoning_sessions(state)",
+        ),
+    ),
+    Migration(
+        version=25,
+        name="revoked_tokens",
+        sql=(
+            """
+            CREATE TABLE IF NOT EXISTS revoked_tokens (
+                token_hash TEXT PRIMARY KEY,
+                token_family TEXT,
+                revoked_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                reason TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_revoked_tokens_family ON revoked_tokens(token_family)",
+        ),
+    ),
 )
 
 

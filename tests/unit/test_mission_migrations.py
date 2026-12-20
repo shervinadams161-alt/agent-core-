@@ -80,14 +80,16 @@ def test_main_v21_upgrade_appends_mission2_without_losing_knowledge(
             "VALUES ('doc-main', 'owner', 'project', 'source', '2026-01-01T00:00:00Z')"
         )
         monkeypatch.setattr(migrations, "MIGRATIONS", full)
-        assert migrations.apply_migrations(database) == 23
-        assert migrations.apply_migrations(database) == 23
+        assert migrations.apply_migrations(database) == 25
+        assert migrations.apply_migrations(database) == 25
         assert (
             database.query_one("SELECT id FROM knowledge_documents WHERE id = 'doc-main'")["id"]
             == "doc-main"
         )
         assert {"binding_json", "consumption_token"} <= _columns(database, "approvals")
         assert {"approval_id", "approval_binding_json"} <= _columns(database, "mission_requests")
+        assert {"token_hash", "revoked_at", "expires_at"} <= _columns(database, "revoked_tokens")
+        assert {"session_id", "snapshot_json"} <= _columns(database, "reasoning_sessions")
         assert (
             database.query_one(
                 "SELECT name FROM sqlite_master "
@@ -96,6 +98,6 @@ def test_main_v21_upgrade_appends_mission2_without_losing_knowledge(
             is not None
         )
         versions = database.query_all("SELECT version FROM schema_migrations ORDER BY version")
-        assert [row["version"] for row in versions] == list(range(1, 24))
+        assert [row["version"] for row in versions] == list(range(1, 26))
     finally:
         database.close()
