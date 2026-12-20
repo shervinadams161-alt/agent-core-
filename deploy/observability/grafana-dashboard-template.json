@@ -1,0 +1,55 @@
+{
+  "title": "Agent Core Priority 2 Orchestration & SLO Overview (Template)",
+  "uid": "agent-core-p2-template",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "tags": ["agent-core", "priority-2", "template-not-live"],
+  "description": "Structurally validated Grafana dashboard template for Agent Core bounded-cardinality mission metrics and SLO burn rates. Not connected to a live Grafana instance.",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Mission Transitions by Status",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (to) (rate(agent_core_mission_transitions_total[5m]))",
+          "legendFormat": "{{to}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Scheduler Events",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (event) (rate(agent_core_scheduler_events_total[5m]))",
+          "legendFormat": "{{event}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Mission Dispatch Outcomes",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(agent_core_mission_dispatch_total[5m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Mission Retries by Reason",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (reason) (rate(agent_core_mission_retries_total[5m]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    }
+  ]
+}

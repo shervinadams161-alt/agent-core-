@@ -87,6 +87,12 @@ class Tracer:
         self._lock = threading.Lock()
         self._spans: deque[Span] = deque(maxlen=max_spans)
         self._span_seq = 0
+        self._export_callback: Any = None
+
+    def set_export_callback(self, callback: Any) -> None:
+        """Install a best-effort observer; callback failures never affect execution."""
+        with self._lock:
+            self._export_callback = callback
 
     def start_trace(self, trace_id: str | None = None) -> TraceContext:
         return TraceContext(self, trace_id or new_trace_id())
@@ -99,6 +105,13 @@ class Tracer:
     def record(self, span: Span) -> None:
         with self._lock:
             self._spans.append(span)
+            callback = self._export_callback
+        if callback is not None:
+            try:
+                callback(span)
+            except Exception:
+                # Export is an optional side channel and must not break execution.
+                return
 
     def spans_for(self, trace_id: str) -> list[Span]:
         with self._lock:

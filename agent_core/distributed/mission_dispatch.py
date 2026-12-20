@@ -79,6 +79,11 @@ class DistributedMissionDispatch:
     def transport(self) -> SqlTransport:
         return self._transport
 
+    @property
+    def queue(self) -> str:
+        """Canonical mission-assignment queue used by scheduler and node API."""
+        return self._queue
+
     # ------------------------------------------------------------------ dispatch
     def open_assignment(
         self,

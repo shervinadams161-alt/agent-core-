@@ -1,0 +1,35 @@
+# Structurally validated OpenTelemetry Collector configuration template.
+# NOTE: Template only — NOT live-started or connected to a running collector.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  batch:
+    timeout: 5s
+    send_batch_size: 256
+  attributes/redact:
+    actions:
+      - key: authorization
+        action: delete
+      - key: prompt
+        action: delete
+
+exporters:
+  logging:
+    loglevel: warn
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [attributes/redact, batch]
+      exporters: [logging]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [logging]
