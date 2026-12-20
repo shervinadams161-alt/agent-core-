@@ -16,6 +16,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .agents.lifecycle import AgentLifecycleService
 from .agents.service import AgentService
@@ -39,11 +40,18 @@ from .multi_agent import AgentMessageBus, CapabilityRegistry, MissionStore, Supe
 from .multi_agent.artifacts import ArtifactStore
 from .multi_agent.conversations import ConversationStore
 from .multi_agent.missions import MissionService
+from .multi_agent.reasoning_bridge import MissionReasoningCoordinator
 from .multi_agent.requests import MissionRequestStore
 from .multi_agent.scheduler import MissionScheduler, SchedulerConfig
 from .multi_agent.shared_memory import SharedMemoryHub, namespace_read_gate
 from .observability.diagnostics import Diagnostics
 from .observability.evaluation import SystemEvaluator
+from .observability.export import (
+    ObservabilityExportPipeline,
+    TelemetryExporter,
+    format_audit_export,
+    format_otlp_span,
+)
 from .observability.logging import JsonLogger, LogLevel, configure_logging, new_logger
 from .observability.metrics import MetricsRegistry
 from .observability.ratelimit import FixedWindowRateLimiter
@@ -51,6 +59,7 @@ from .observability.redaction import register_secrets
 from .observability.statistics import PersistedStatistics
 from .observability.tracing import Tracer
 from .permissions.identity import TokenAuthority
+from .permissions.revocation import SqliteRevocationStore
 from .persistence.database import SqliteDatabase
 from .persistence.memory_store import SqliteMemoryStore
 from .persistence.migrations import apply_migrations
@@ -81,7 +90,17 @@ from .providers.intelligence import (
 from .providers.mock import MockProvider
 from .providers.registry import ProviderRegistry
 from .providers.router import FallbackPolicy, ModelRouter
-from .reasoning import GoalManager, GoalRunner, PlanningEngine, ReasoningConfig
+from .reasoning import (
+    GoalManager,
+    GoalRunner,
+    ModelRouterDecisionModel,
+    PlanningEngine,
+    ReasoningConfig,
+    ReasoningLifecycleEngine,
+    ReasoningLifecycleService,
+    SqliteReasoningSessionStore,
+    ToolFeedbackExecutor,
+)
 from .reasoning.bridge import ReasoningOrchestrationBridge, ThreadPoolPlanOrchestrator
 from .runtime.executor import SequentialRuntime
 from .runtime.model_executor import ModelTaskOptions, ModelTaskRunner
@@ -135,6 +154,7 @@ class Container:
     # ---- Phase 3 Increments 4-5: observability and agent lifecycle ----
     agent_lifecycle: AgentLifecycleService | None = None
     metrics: MetricsRegistry | None = None
+    observability_pipeline: ObservabilityExportPipeline | None = None
     statistics: PersistedStatistics | None = None
     rate_limiter: FixedWindowRateLimiter | None = None
     diagnostics: Diagnostics | None = None
@@ -143,6 +163,11 @@ class Container:
     planning_engine: PlanningEngine | None = None
     goal_runner: GoalRunner | None = None
     reasoning_bridge: ReasoningOrchestrationBridge | None = None
+    reasoning_session_store: SqliteReasoningSessionStore | None = None
+    reasoning_tool_executor: ToolFeedbackExecutor | None = None
+    reasoning_lifecycle: ReasoningLifecycleEngine | None = None
+    reasoning_model: ModelRouterDecisionModel | None = None
+    reasoning_service: ReasoningLifecycleService | None = None
     plan_orchestrator: ThreadPoolPlanOrchestrator | None = None
     hybrid_memory: HybridMemoryRetriever | None = None
     memory_consolidator: MemoryConsolidator | None = None
@@ -157,6 +182,7 @@ class Container:
     # ---- Mission 5: external-worker missions, durable requests, and approvals ----
     mission_requests: MissionRequestStore | None = None
     missions: MissionService | None = None
+    mission_reasoning: MissionReasoningCoordinator | None = None
     #: Background advancement of missions (None when the scheduler is not constructed).
     mission_scheduler: MissionScheduler | None = None
     #: The one durable mission store; the scheduler and the service share it.
@@ -187,6 +213,8 @@ class Container:
             self.worker.stop()  # never close the database under a running loop
         if self.plan_orchestrator is not None:
             self.plan_orchestrator.close()
+        if self.observability_pipeline is not None:
+            self.observability_pipeline.shutdown()
         self.uow.close()
 
 
@@ -373,6 +401,7 @@ def build_container(
     router: ModelRouter | None = None,
     context_builder: ModelContextBuilder | None = None,
     memory_store: MemoryStore | None = None,
+    telemetry_exporter: TelemetryExporter | None = None,
 ) -> Container:
     settings = settings or Settings.from_env(env)
     settings.validate()
@@ -547,6 +576,44 @@ def build_container(
     )
     queue = TaskQueue(tasks, clock=clock)
     metrics = MetricsRegistry(clock=clock)
+    observability_pipeline = None
+    if telemetry_exporter is not None:
+        observability_pipeline = ObservabilityExportPipeline(
+            telemetry_exporter,
+            service_name="agent-core",
+        )
+
+        def _export_event(record: Any) -> None:
+            try:
+                observability_pipeline.enqueue_event(
+                    format_audit_export(
+                        category=record.aggregate_type,
+                        action=record.event_type,
+                        timestamp_unix=record.occurred_at.timestamp(),
+                        trace_id=record.trace_id,
+                        attributes=record.payload,
+                    )
+                )
+            except Exception:
+                # Persistence and core event subscribers are independent from exporter health.
+                return
+
+        events.subscribe(_export_event)
+
+        def _export_span(span: Any) -> None:
+            observability_pipeline.enqueue_span(
+                format_otlp_span(
+                    trace_id=span.trace_id,
+                    span_id=span.span_id,
+                    name=span.name,
+                    started_at_unix=span.started_at,
+                    duration_ms=span.duration_ms,
+                    attributes=span.attributes,
+                )
+            )
+
+        tracer.set_export_callback(_export_span)
+        observability_pipeline.start(metrics_provider=metrics.snapshot)
     statistics = PersistedStatistics(db)
     rate_limiter = (
         FixedWindowRateLimiter(settings.api_rate_limit_per_minute)
@@ -742,6 +809,48 @@ def build_container(
     goal_manager = GoalManager()
     planning_engine = PlanningEngine(ReasoningConfig())
     plan_orchestrator = ThreadPoolPlanOrchestrator()
+    reasoning_session_store = SqliteReasoningSessionStore(db)
+    reasoning_tool_executor = ToolFeedbackExecutor(
+        tool_registry,
+        agent_service=agents,
+        idempotency_store=tool_idempotency,
+        approval_service=approvals,
+        events=events,
+    )
+    reasoning_lifecycle = ReasoningLifecycleEngine(
+        reasoning_session_store,
+        reasoning_tool_executor,
+        events=events,
+        budget_ledger=budget_ledger,
+        memory_service=memories,
+    )
+    reasoning_model = (
+        ModelRouterDecisionModel(
+            model_router,
+            budget_ledger=budget_ledger,
+            default_timeout_seconds=settings.model_timeout_seconds,
+        )
+        if model_router is not None
+        else None
+    )
+    reasoning_service = ReasoningLifecycleService(
+        reasoning_session_store,
+        reasoning_lifecycle,
+        default_model=reasoning_model,
+        approvals=approvals,
+        budget_ledger=budget_ledger,
+        uow=uow,
+    )
+    mission_reasoning = (
+        MissionReasoningCoordinator(
+            missions,
+            reasoning_service,
+            budget_ledger=budget_ledger,
+            events=events,
+        )
+        if missions is not None
+        else None
+    )
     return Container(
         settings=settings,
         db=db,
@@ -783,6 +892,7 @@ def build_container(
             stuck_after_seconds=settings.diagnostics_stuck_task_seconds,
         ),
         metrics=metrics,
+        observability_pipeline=observability_pipeline,
         statistics=statistics,
         rate_limiter=rate_limiter,
         diagnostics=Diagnostics(
@@ -803,6 +913,11 @@ def build_container(
         reasoning_bridge=ReasoningOrchestrationBridge(
             tasks, events=events, tool_registry=tool_registry, agent_service=agents
         ),
+        reasoning_session_store=reasoning_session_store,
+        reasoning_tool_executor=reasoning_tool_executor,
+        reasoning_lifecycle=reasoning_lifecycle,
+        reasoning_model=reasoning_model,
+        reasoning_service=reasoning_service,
         hybrid_memory=hybrid_memory,
         memory_consolidator=memory_consolidator,
         knowledge_index=knowledge_index,
@@ -814,6 +929,7 @@ def build_container(
         supervisor=supervisor,
         mission_requests=mission_requests,
         missions=missions,
+        mission_reasoning=mission_reasoning,
         mission_scheduler=mission_scheduler,
         mission_store=mission_store,
         workflow_store=workflow_store,
@@ -828,7 +944,10 @@ def build_container(
         tool_idempotency=tool_idempotency,
         tool_health=tool_health,
         token_authority=(
-            TokenAuthority(settings.token_signing_secret)
+            TokenAuthority(
+                settings.token_signing_secret,
+                revocation_store=SqliteRevocationStore(db, clock=lambda: clock.now().timestamp()),
+            )
             if settings.token_signing_secret
             else (
                 None

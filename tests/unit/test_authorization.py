@@ -22,6 +22,8 @@ from typing import Any
 import pytest
 
 from agent_core.api import knowledge as knowledge_module
+from agent_core.api import nodes as nodes_module
+from agent_core.api import reasoning as reasoning_module
 from agent_core.api import routes as routes_module
 from agent_core.api.openapi import ROUTES
 from agent_core.api.router import Request
@@ -69,7 +71,12 @@ class TestRouteTable:
     def test_operator_metadata_matches_the_handlers(self) -> None:
         # Knowledge handlers live in their own route module; inspect each module
         # rather than assuming every route is registered in routes.py.
-        sections = [inspect.getsource(routes_module), inspect.getsource(knowledge_module)]
+        sections = [
+            inspect.getsource(routes_module),
+            inspect.getsource(knowledge_module),
+            inspect.getsource(nodes_module),
+            inspect.getsource(reasoning_module),
+        ]
         handler_calls = []
         for source in sections:
             tree = ast.parse(source)
