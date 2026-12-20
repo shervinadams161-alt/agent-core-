@@ -2,12 +2,12 @@
 """Deterministic performance benchmarks for the unified Agent Core subsystems."""
 
 from __future__ import annotations
-from agent_core.agents.service import RegisterAgentRequest
 
 import tempfile
 import time
 from pathlib import Path
 
+from agent_core.agents.service import RegisterAgentRequest
 from agent_core.bootstrap import build_container
 from agent_core.config import Settings
 from agent_core.memory.permissions import MemoryActor
@@ -15,7 +15,6 @@ from agent_core.models import MemoryScope
 from agent_core.multi_agent import AgentProfile, AgentRole, DelegatedStep
 from agent_core.permissions.identity import TokenAuthority
 from agent_core.reasoning import DeterministicPlanningStrategy, PlanningContext
-from agent_core.reasoning.planning import PlanningRequest
 from agent_core.workflow import WorkflowSpec, WorkflowStep
 
 
@@ -38,7 +37,9 @@ def main() -> None:
             t0 = time.perf_counter()
             for _ in range(100):
                 c.planning_engine.plan(
-                    goal, DeterministicPlanningStrategy(), PlanningContext(),
+                    goal,
+                    DeterministicPlanningStrategy(),
+                    PlanningContext(),
                 )
             plan_ms = (time.perf_counter() - t0) * 1000
 
@@ -58,14 +59,28 @@ def main() -> None:
             mem_write_ms = (time.perf_counter() - t0) * 1000
             t0 = time.perf_counter()
             for _ in range(20):
-                c.hybrid_memory.search(actor=actor, agent_id=agent.id, query="SQLite WAL checkpoint", limit=10)
+                c.hybrid_memory.search(
+                    actor=actor, agent_id=agent.id, query="SQLite WAL checkpoint", limit=10
+                )
             mem_search_ms = (time.perf_counter() - t0) * 1000
 
             # 3. WorkflowEngine 10-step parallel DAG (20 runs)
             steps = [WorkflowStep(step_id="root", action=lambda _: "ok")]
             for i in range(8):
-                steps.append(WorkflowStep(step_id=f"w{i}", action=lambda out, i=i: f"{out['root']}:{i}", depends_on=("root",)))
-            steps.append(WorkflowStep(step_id="join", action=lambda out: len(out), depends_on=tuple(f"w{i}" for i in range(8))))
+                steps.append(
+                    WorkflowStep(
+                        step_id=f"w{i}",
+                        action=lambda out, i=i: f"{out['root']}:{i}",
+                        depends_on=("root",),
+                    )
+                )
+            steps.append(
+                WorkflowStep(
+                    step_id="join",
+                    action=lambda out: len(out),
+                    depends_on=tuple(f"w{i}" for i in range(8)),
+                )
+            )
             wf = WorkflowSpec(workflow_id="bench_wf", steps=tuple(steps))
             t0 = time.perf_counter()
             for _ in range(20):
@@ -74,9 +89,13 @@ def main() -> None:
 
             # 4. Supervisor coordination (20 runs x 3 steps)
             c.capability_registry.register(
-                AgentProfile(agent_id="sup-w1", role=AgentRole.EXECUTOR, capabilities=frozenset({"compute"}))
+                AgentProfile(
+                    agent_id="sup-w1", role=AgentRole.EXECUTOR, capabilities=frozenset({"compute"})
+                )
             )
-            dsteps = [DelegatedStep(step_id=f"d{i}", required_capability="compute") for i in range(3)]
+            dsteps = [
+                DelegatedStep(step_id=f"d{i}", required_capability="compute") for i in range(3)
+            ]
             t0 = time.perf_counter()
             for _ in range(20):
                 c.supervisor.coordinate(dsteps, lambda p, sid, pl: f"{sid}:ok")
