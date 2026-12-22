@@ -9,8 +9,8 @@ services:
     restart: unless-stopped
     shm_size: "1gb"
     ports:
-      - "127.0.0.1:${NOVNC_PORT:-6080}:6080"
-      - "127.0.0.1:${AGENT_CORE_API_PORT:-8430}:8430"
+      - "127.0.0.1:${NOVNC_PORT:-6080}:${NOVNC_PORT:-6080}"
+      - "127.0.0.1:${AGENT_CORE_API_PORT:-8430}:${AGENT_CORE_API_PORT:-8430}"
     env_file:
       - path: .env
         required: false
@@ -19,6 +19,8 @@ services:
       NOVNC_PORT: "${NOVNC_PORT:-6080}"
       VNC_PORT: "${VNC_PORT:-5900}"
       VNC_PASSWORD: "${VNC_PASSWORD:-}"
+      # The API needs AGENT_CORE_API_TOKEN (set it in .env); START_API=false is desktop-only.
+      START_API: "${START_API:-true}"
       AGENT_CORE_DB_PATH: /data/workspace_data/agent_core.db
       AGENT_CORE_API_HOST: 0.0.0.0
       AGENT_CORE_API_PORT: "${AGENT_CORE_API_PORT:-8430}"
