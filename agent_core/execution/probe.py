@@ -31,7 +31,9 @@ def parse_proc_meminfo(content: str) -> tuple[float | None, float | None]:
     return total_mb, free_mb
 
 
-def _probe_linux_memory(meminfo_path: Path = Path("/proc/meminfo")) -> tuple[float | None, float | None]:
+def _probe_linux_memory(
+    meminfo_path: Path = Path("/proc/meminfo"),
+) -> tuple[float | None, float | None]:
     try:
         if meminfo_path.exists():
             return parse_proc_meminfo(meminfo_path.read_text(encoding="utf-8", errors="ignore"))

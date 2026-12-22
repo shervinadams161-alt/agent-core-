@@ -66,12 +66,16 @@ class BrowserConfig:
         object.__setattr__(
             self,
             "allowed_domains",
-            tuple(str(d).strip().lower().lstrip(".") for d in self.allowed_domains if str(d).strip()),
+            tuple(
+                str(d).strip().lower().lstrip(".") for d in self.allowed_domains if str(d).strip()
+            ),
         )
         object.__setattr__(
             self,
             "blocked_schemes",
-            tuple(str(s).strip().lower().rstrip(":") for s in self.blocked_schemes if str(s).strip()),
+            tuple(
+                str(s).strip().lower().rstrip(":") for s in self.blocked_schemes if str(s).strip()
+            ),
         )
 
     def validate(self) -> None:
@@ -163,9 +167,10 @@ class BrowserSessionManager:
         host = (parsed.hostname or "").lower()
         if not host:
             return False, "URL must include a hostname"
-        if self._config.allowed_domains:
-            if not any(host == d or host.endswith(f".{d}") for d in self._config.allowed_domains):
-                return False, f"domain '{host}' is not in allowed_domains"
+        if self._config.allowed_domains and not any(
+            host == d or host.endswith(f".{d}") for d in self._config.allowed_domains
+        ):
+            return False, f"domain '{host}' is not in allowed_domains"
         return True, ""
 
     def open_url(self, url: str) -> BrowserActionResult:
@@ -232,7 +237,9 @@ class BrowserSessionManager:
             message="filled",
         )
 
-    def wait_for_selector(self, selector: str, *, timeout_ms: int | None = None) -> BrowserActionResult:
+    def wait_for_selector(
+        self, selector: str, *, timeout_ms: int | None = None
+    ) -> BrowserActionResult:
         page = self._ensure_page()
         page.wait_for_selector(selector, timeout=timeout_ms or self._config.timeout_ms)
         return BrowserActionResult(
@@ -261,7 +268,11 @@ class BrowserSessionManager:
     def request_human_takeover(self, reason: str) -> BrowserActionResult:
         """Pause automation and expose the noVNC URL for manual login/2FA/CAPTCHA."""
         url = getattr(self._page, "url", None) if self._page is not None else None
-        title = self._page.title() if (self._page is not None and hasattr(self._page, "title")) else None
+        title = (
+            self._page.title()
+            if (self._page is not None and hasattr(self._page, "title"))
+            else None
+        )
         return BrowserActionResult(
             action="request_human_takeover",
             ok=True,

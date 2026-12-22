@@ -8,11 +8,11 @@ import re
 import subprocess
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .interface import BackendKind, ExecutionRequest, ExecutionResult
+from .interface import BackendKind, ExecutionRequest, ExecutionResult, ExecutionStatus
 
 DEFAULT_SAFE_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -118,14 +118,13 @@ class LocalSandboxBackend:
                 cmd,
                 cwd=str(job_dir),
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 timeout=request.timeout_seconds,
                 check=False,
             )
             stdout, out_trunc = _truncate_bytes(proc.stdout or b"", self._max_output_bytes)
             stderr, err_trunc = _truncate_bytes(proc.stderr or b"", self._max_output_bytes)
-            status = "succeeded" if proc.returncode == 0 else "failed"
+            status: ExecutionStatus = "succeeded" if proc.returncode == 0 else "failed"
             return ExecutionResult(
                 job_id=request.job_id,
                 backend="local",
@@ -138,8 +137,12 @@ class LocalSandboxBackend:
                 message="completed" if status == "succeeded" else f"exit code {proc.returncode}",
             )
         except subprocess.TimeoutExpired as exc:
-            out_bytes = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8")
-            err_bytes = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8")
+            out_bytes = (
+                exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8")
+            )
+            err_bytes = (
+                exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8")
+            )
             stdout, out_trunc = _truncate_bytes(out_bytes, self._max_output_bytes)
             stderr, err_trunc = _truncate_bytes(err_bytes, self._max_output_bytes)
             return ExecutionResult(
@@ -202,7 +205,7 @@ class ColabBackend:
 
         manifest: dict[str, Any] = {
             "schema_version": 1,
-            "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            "created_at_utc": datetime.now(UTC).isoformat(),
             **request.to_manifest_dict(),
             "script_filename": script_path_name,
         }

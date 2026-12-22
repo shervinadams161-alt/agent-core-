@@ -72,7 +72,11 @@ class TestLocalSandboxBackend(unittest.TestCase):
             fail_res = backend.execute(
                 ExecutionRequest(
                     job_id="fail-job",
-                    command=(sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(3)"),
+                    command=(
+                        sys.executable,
+                        "-c",
+                        "import sys; sys.stderr.write('boom'); sys.exit(3)",
+                    ),
                 )
             )
             self.assertFalse(fail_res.ok)
@@ -169,7 +173,9 @@ class TestColabBackend(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             seen_paths: list[pathlib.Path] = []
 
-            def fake_dispatch(bundle_path: pathlib.Path, request: ExecutionRequest) -> ExecutionResult:
+            def fake_dispatch(
+                bundle_path: pathlib.Path, request: ExecutionRequest
+            ) -> ExecutionResult:
                 seen_paths.append(bundle_path)
                 return ExecutionResult(
                     job_id=request.job_id,

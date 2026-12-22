@@ -133,7 +133,9 @@ class TestBrowserSessionManager(unittest.TestCase):
             self.assertEqual(fill_res.data["value"], "[REDACTED]")
             self.assertNotIn("super-secret-pw", str(fill_res.to_dict()))
             # Underlying page still received the real value
-            self.assertEqual(bundles[0].page.filled[-1], ("input[type=password]", "super-secret-pw"))
+            self.assertEqual(
+                bundles[0].page.filled[-1], ("input[type=password]", "super-secret-pw")
+            )
 
             # Screenshot
             shot_res = mgr.screenshot(shot)
