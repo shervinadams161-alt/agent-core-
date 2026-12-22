@@ -321,6 +321,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/TOOLS.md`](docs/TOOLS.md) | tool contract, the permission/approval gate, registry and enable state, built-ins, memory tools, extensions |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | security model, trust boundaries, proposal gating, secret handling |
 | [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | known limitations and missing functionality (implemented vs planned) |
+| [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md) | Full Workspace v2: execution backends, Chromium/noVNC desktop, coding tools, Compose quickstart |
 | [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | local setup, tests, CI, conventions |
 | [`docs/PROVIDERS.md`](docs/PROVIDERS.md) | provider integration guide (mock + Anthropic + Gemini, adding a provider) |
 | [`docs/GEMINI.md`](docs/GEMINI.md) | Google Gemini / AI Studio setup, key + model config, opt-in real tests, limits, rotation |
