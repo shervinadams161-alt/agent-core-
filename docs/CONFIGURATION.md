@@ -374,3 +374,19 @@ consensus is claimed: the response reports `decision_status: not_evaluated`,
 returns its worker results unchanged, but no decision is produced. Nothing is marked as
 validated or accepted. Invalid policy values are rejected with `validation_error` (HTTP 400) before any
 worker runs, and a configuration error fails at startup.
+
+## Runtime wiring: model pacing, persona and workspace tools (`Settings`)
+
+Everything here is optional and off by default. The settings are read by
+`agent_core/runtime_wiring.py` and exposed on the `Container`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGENT_CORE_RATE_LIMIT_ENABLED` | `false` | Boolean; pace model calls per `(provider, model)` and back off after a 429/503. Separate from the HTTP API limit, `AGENT_CORE_API_RATE_LIMIT_PER_MINUTE` |
+| `AGENT_CORE_RATE_LIMIT_MIN_INTERVAL_SECONDS` | `0` | Minimum seconds between calls to one model. Must not exceed 30, the limiter's maximum interval; negative values count as `0` |
+| `GEMINI_API_KEYS` | unset | Secret. Comma-separated keys for `Container.gemini_key_pool`; falls back to `GEMINI_API_KEY`. No provider draws from the pool yet, so the Gemini provider still needs `GEMINI_API_KEY` |
+| `AGENT_CORE_PERSONA_FILE` | unset | Path to a persona JSON file, loaded at startup |
+| `AGENT_CORE_ADAPTIVE_MEMORY_PATH` | unset | JSON file that stores adaptive preferences. With a persona and no path they are kept in memory only |
+| `AGENT_CORE_WORKSPACE_ROOT` | `var/workspace` | Directory used by the workspace tools and the execution router |
+| `AGENT_CORE_BROWSER_PROFILE_DIR` | unset | Chromium profile directory. Unset means the browser tools return `browser_unavailable` |
+| `AGENT_CORE_ENABLE_WORKSPACE_TOOLS` | `false` | Boolean; register the 10 workspace and browser tools. `workspace_shell` and every browser action except `browser_state` need operator approval |

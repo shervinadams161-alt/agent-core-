@@ -21,6 +21,7 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -140,6 +141,15 @@ class Settings:
     planning_max_plan_tokens: int = 0
     planning_max_plan_cost_usd: float | None = None
     planning_max_plan_seconds: float | None = None
+    # ---- Maturity Phase 1: optional runtime wiring (all safe defaults) ----
+    rate_limit_enabled: bool = False
+    rate_limit_min_interval_seconds: float = 0.0
+    gemini_api_keys: tuple[str, ...] = ()
+    persona_config_path: Path | None = None
+    adaptive_memory_path: Path | None = None
+    workspace_root: Path = Path("var/workspace")
+    browser_profile_dir: Path | None = None
+    enable_workspace_tools: bool = False
 
     def _validate_mission_scheduling(self) -> None:
         from .errors import ConfigError
@@ -371,6 +381,47 @@ class Settings:
             planning_max_plan_tokens=_int("AGENT_CORE_PLANNING_MAX_PLAN_TOKENS", "0"),
             planning_max_plan_cost_usd=_optional_float("AGENT_CORE_PLANNING_MAX_PLAN_COST_USD"),
             planning_max_plan_seconds=_optional_float("AGENT_CORE_PLANNING_MAX_PLAN_SECONDS"),
+            rate_limit_enabled=_parse_bool(
+                source.get("AGENT_CORE_RATE_LIMIT_ENABLED"),
+                default=False,
+                name="AGENT_CORE_RATE_LIMIT_ENABLED",
+            ),
+            rate_limit_min_interval_seconds=_float(
+                "AGENT_CORE_RATE_LIMIT_MIN_INTERVAL_SECONDS", "0"
+            ),
+            gemini_api_keys=(
+                _parse_list(source.get("GEMINI_API_KEYS"))
+                or (
+                    (source["GEMINI_API_KEY"].strip(),)
+                    if source.get("GEMINI_API_KEY", "").strip()
+                    else ()
+                )
+            ),
+            persona_config_path=(
+                Path(source["AGENT_CORE_PERSONA_FILE"].strip())
+                if source.get("AGENT_CORE_PERSONA_FILE", "").strip()
+                else None
+            ),
+            adaptive_memory_path=(
+                Path(source["AGENT_CORE_ADAPTIVE_MEMORY_PATH"].strip())
+                if source.get("AGENT_CORE_ADAPTIVE_MEMORY_PATH", "").strip()
+                else None
+            ),
+            workspace_root=(
+                Path(source["AGENT_CORE_WORKSPACE_ROOT"].strip())
+                if source.get("AGENT_CORE_WORKSPACE_ROOT", "").strip()
+                else Path("var/workspace")
+            ),
+            browser_profile_dir=(
+                Path(source["AGENT_CORE_BROWSER_PROFILE_DIR"].strip())
+                if source.get("AGENT_CORE_BROWSER_PROFILE_DIR", "").strip()
+                else None
+            ),
+            enable_workspace_tools=_parse_bool(
+                source.get("AGENT_CORE_ENABLE_WORKSPACE_TOOLS"),
+                default=False,
+                name="AGENT_CORE_ENABLE_WORKSPACE_TOOLS",
+            ),
         )
         settings.validate()
         return settings
