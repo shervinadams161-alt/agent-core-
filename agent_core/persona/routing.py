@@ -9,7 +9,7 @@ from types import MappingProxyType
 DEFAULT_FAST_FLASH_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite",)
 DEFAULT_DEEP_MODELS: tuple[str, ...] = (
     "gemini-4-hydrogen",
-    "gemini-4-helium",
+    "gemini-4-carbon",
     "gemini-3.5-flash-lite",
 )
 DEFAULT_GENERAL_MODELS: tuple[str, ...] = (

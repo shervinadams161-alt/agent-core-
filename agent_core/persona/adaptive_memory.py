@@ -11,8 +11,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import tempfile
 import threading
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -56,6 +58,9 @@ _LIST_KEYS: frozenset[str] = frozenset({"interaction_notes", "user_habits"})
 _DEFAULT_MAX_LIST_ITEMS = 25
 _DEFAULT_MAX_NOTE_CHARS = 240
 _DEFAULT_MAX_PREF_CHARS = 160
+
+# Heading syntax used by the system prompt (``=== TITLE ===``) and by Markdown (``# Title``).
+_HEADING_MARKERS = re.compile(r"={3,}|(?<!\S)#{1,6}(?=\s|$)")
 
 
 class PersonaBoundaryError(AgentCoreError):
@@ -142,6 +147,35 @@ class _UserBucket:
         self.history.append(self.to_payload())
         if len(self.history) > max_history:
             del self.history[: len(self.history) - max_history]
+
+
+def sanitize_hint_text(value: str) -> str:
+    """Flatten user-influenced text to one line with no heading markers.
+
+    Every Unicode line break collapses to a space and other control characters are
+    dropped, so a stored value cannot start a new line in the system prompt.
+    """
+    flat = " ".join(str(value).split())
+    visible = "".join(ch for ch in flat if unicodedata.category(ch) != "Cc")
+    return " ".join(_HEADING_MARKERS.sub(" ", visible).split())
+
+
+def render_hint_lines(snapshot: AdaptiveBehaviorSnapshot) -> list[str]:
+    """Render a snapshot as prompt lines, one sanitized value per line."""
+    lines: list[str] = []
+    for key in sorted(snapshot.preferences):
+        value = sanitize_hint_text(snapshot.preferences[key])
+        if value:
+            lines.append(f"- {sanitize_hint_text(key)}: {value}")
+    for title, items in (
+        ("observed_habits", snapshot.user_habits),
+        ("interaction_notes", snapshot.interaction_notes),
+    ):
+        cleaned = [text for text in map(sanitize_hint_text, items) if text]
+        if cleaned:
+            lines.append(f"- {title}:")
+            lines.extend(f"  * {text}" for text in cleaned)
+    return lines
 
 
 class AdaptiveBehaviorStore:
@@ -281,22 +315,7 @@ class AdaptiveBehaviorStore:
 
     def render_prompt_hints(self, user_id: str = "default") -> str:
         """Render soft, non-authoritative preference hints for prompt assembly."""
-        snap = self.snapshot(user_id)
-        lines: list[str] = []
-        if snap.preferences:
-            for key in sorted(snap.preferences):
-                val = snap.preferences[key]
-                if val:
-                    lines.append(f"- {key}: {val}")
-        if snap.user_habits:
-            lines.append("- observed_habits:")
-            for habit in snap.user_habits:
-                lines.append(f"  * {habit}")
-        if snap.interaction_notes:
-            lines.append("- interaction_notes:")
-            for note in snap.interaction_notes:
-                lines.append(f"  * {note}")
-        return "\n".join(lines)
+        return "\n".join(render_hint_lines(self.snapshot(user_id)))
 
     def rollback(self, user_id: str = "default") -> AdaptiveBehaviorSnapshot:
         """Restore the previous adaptive state for ``user_id`` if history exists."""

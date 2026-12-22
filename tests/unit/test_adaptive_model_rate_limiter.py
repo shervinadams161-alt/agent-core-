@@ -306,6 +306,57 @@ class TestModelRouterIntegration(unittest.TestCase):
         self.assertEqual(snap["requests_acquired"], 3)
         self.assertEqual(snap["success_streak"], 2)
 
+    def _generate_with_script(
+        self, script: list[MockScriptEntry]
+    ) -> tuple[dict[str, object], Exception | None]:
+        """Run one routed call and return the limiter snapshot and any error raised."""
+        clock = _FakeClock()
+        limiter = AdaptiveModelRateLimiter(
+            RateLimitPolicy(enabled=True, min_interval_seconds=0.5, max_interval_seconds=60.0),
+            clock=clock,
+            sleeper=clock.sleep,
+        )
+        registry = ProviderRegistry()
+        registry.register(
+            MockProvider(name="mock", script=script),
+            ProviderConfig(name="mock", kind="mock", default_model="mock-fast"),
+        )
+        router = ModelRouter(
+            registry,
+            default_provider="mock",
+            default_model="mock-fast",
+            sleep=clock.sleep,
+            rate_limiter=limiter,
+        )
+        raised: Exception | None = None
+        try:
+            router.generate(
+                ModelRequest(request_id="req", messages=(ModelMessage(role="user", content="hi"),))
+            )
+        except ProviderRateLimitError as exc:
+            raised = exc
+        return limiter.snapshot()["mock/mock-fast"], raised
+
+    def test_throttle_followed_by_successful_retry_still_backs_off(self) -> None:
+        for error in (ProviderRateLimitError("429"), ProviderUnavailableError("503")):
+            with self.subTest(error=type(error).__name__):
+                snap, raised = self._generate_with_script(
+                    [MockScriptEntry(error=error), MockScriptEntry(content="ok")]
+                )
+                self.assertIsNone(raised)
+                self.assertEqual(snap["requests_acquired"], 2)
+                self.assertEqual(snap["throttled_count"], 1)
+                self.assertEqual(snap["current_interval_seconds"], 1.0)  # doubled from 0.5
+                self.assertEqual(snap["success_streak"], 1)
+
+    def test_exhausted_retries_record_each_failure_once(self) -> None:
+        snap, raised = self._generate_with_script(
+            [MockScriptEntry(error=ProviderRateLimitError("429")) for _ in range(10)]
+        )
+        self.assertIsNotNone(raised)
+        self.assertGreater(snap["requests_acquired"], 1)
+        self.assertEqual(snap["throttled_count"], snap["requests_acquired"])
+
 
 if __name__ == "__main__":
     unittest.main()
