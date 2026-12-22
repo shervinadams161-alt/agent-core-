@@ -797,6 +797,10 @@ class ModelRouter:
                     error_code=getattr(exc, "code", None),
                     classification=getattr(exc, "classification", None),
                 )
+                # Only failures that will be retried arrive here; the final failure is
+                # recorded by the ProviderError handler below, so each one counts once.
+                if self._rate_limiter is not None:
+                    self._rate_limiter.record_error(c.provider, c.model, exc)
 
             span_cm = (
                 trace.span(

@@ -13,10 +13,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from .adaptive_memory import AdaptiveBehaviorSnapshot
+from .adaptive_memory import AdaptiveBehaviorSnapshot, render_hint_lines
 
 DEFAULT_ROLE_LABELS: Mapping[str, str] = MappingProxyType(
     {
@@ -168,20 +167,7 @@ class CorePersona:
                 sections.append(f"- {guide}")
 
         if adaptive_context is not None:
-            hint_lines: list[str] = []
-            if adaptive_context.preferences:
-                for key in sorted(adaptive_context.preferences):
-                    val = adaptive_context.preferences[key]
-                    if val:
-                        hint_lines.append(f"- {key}: {val}")
-            if adaptive_context.user_habits:
-                hint_lines.append("- observed_habits:")
-                for habit in adaptive_context.user_habits:
-                    hint_lines.append(f"  * {habit}")
-            if adaptive_context.interaction_notes:
-                hint_lines.append("- interaction_notes:")
-                for note in adaptive_context.interaction_notes:
-                    hint_lines.append(f"  * {note}")
+            hint_lines = render_hint_lines(adaptive_context)
             if hint_lines:
                 sections.append("")
                 sections.append("=== SOFT ADAPTIVE PREFERENCES (NON-AUTHORITATIVE) ===")
