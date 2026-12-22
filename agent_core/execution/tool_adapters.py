@@ -82,7 +82,11 @@ class _GitStatusTool:
         rel = str(arguments.get("repo_path", ".")).strip() or "."
         try:
             target = resolve_workspace_path(self._root, rel)
-            res = git_status(target, short=bool(arguments.get("short", True)))
+            res = git_status(
+                target,
+                short=bool(arguments.get("short", True)),
+                workspace_root=self._root,
+            )
             return (
                 ToolResult.success(res.to_dict())
                 if res.ok
@@ -115,7 +119,11 @@ class _GitDiffTool:
         rel = str(arguments.get("repo_path", ".")).strip() or "."
         try:
             target = resolve_workspace_path(self._root, rel)
-            res = git_diff(target, staged=bool(arguments.get("staged", False)))
+            res = git_diff(
+                target,
+                staged=bool(arguments.get("staged", False)),
+                workspace_root=self._root,
+            )
             return (
                 ToolResult.success(res.to_dict())
                 if res.ok

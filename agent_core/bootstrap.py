@@ -224,6 +224,11 @@ class Container:
             self.plan_orchestrator.close()
         if self.observability_pipeline is not None:
             self.observability_pipeline.shutdown()
+        if self.browser_manager is not None and self.browser_manager.is_open:
+            try:
+                self.browser_manager.close()
+            except Exception as exc:  # a browser failure must not keep the database open
+                self.logger.warning("browser_close_failed", error_type=type(exc).__name__)
         self.uow.close()
 
 
