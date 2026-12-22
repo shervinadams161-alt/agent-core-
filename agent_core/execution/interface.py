@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -89,7 +89,9 @@ class ExecutionRequest:
             raise ValueError("timeout_seconds must be > 0")
         object.__setattr__(self, "job_id", self.job_id.strip())
         object.__setattr__(self, "command", tuple(str(x) for x in self.command))
-        object.__setattr__(self, "env", MappingProxyType({str(k): str(v) for k, v in self.env.items()}))
+        object.__setattr__(
+            self, "env", MappingProxyType({str(k): str(v) for k, v in self.env.items()})
+        )
         object.__setattr__(self, "allowed_env_keys", tuple(str(k) for k in self.allowed_env_keys))
         object.__setattr__(
             self,
