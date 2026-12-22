@@ -71,6 +71,7 @@ from .intelligence import (
     scope_key,
     to_decimal,
 )
+from .rate_limiter import AdaptiveModelRateLimiter
 from .registry import ProviderRegistry
 from .retry import run_with_retries
 
@@ -399,6 +400,7 @@ class ModelRouter:
         budget_ledger: BudgetLedger | None = None,
         performance_tracker: ProviderPerformanceTracker | None = None,
         pricing_catalog: PricingCatalog | None = None,
+        rate_limiter: AdaptiveModelRateLimiter | None = None,
     ) -> None:
         self._registry = registry
         self._default_provider = default_provider
@@ -412,6 +414,7 @@ class ModelRouter:
         self._budget_ledger = budget_ledger
         self._performance_tracker = performance_tracker
         self._pricing = pricing_catalog or PricingCatalog()
+        self._rate_limiter = rate_limiter
 
     # -- configuration accessors ---------------------------------------------
     @property
@@ -421,6 +424,11 @@ class ModelRouter:
     @property
     def retry_policy(self) -> RetryPolicy:
         return self._retry_policy
+
+    @property
+    def rate_limiter(self) -> AdaptiveModelRateLimiter | None:
+        """Optional per-model AIMD rate limiter wired into the router."""
+        return self._rate_limiter
 
     @property
     def budget_ledger(self) -> BudgetLedger | None:
@@ -769,8 +777,11 @@ class ModelRouter:
                 p: ModelProvider = provider,
                 r: ModelRequest = pinned,
                 counter: dict[str, int] = attempts_used,
+                c: CandidateEvaluation = candidate,
             ) -> ModelResponse:
                 counter["n"] += 1
+                if self._rate_limiter is not None:
+                    self._rate_limiter.acquire(c.provider, c.model)
                 return p.generate(r)
 
             def on_retry(
@@ -836,6 +847,8 @@ class ModelRouter:
                     )
                 provider_succeeded = True
                 lat_ms = (time.perf_counter() - t_start) * 1000.0
+                if self._rate_limiter is not None:
+                    self._rate_limiter.record_success(candidate.provider, candidate.model)
                 if self._circuit_breaker is not None:
                     self._circuit_breaker.record_success(candidate.provider)
                 if self._performance_tracker is not None:
@@ -871,6 +884,8 @@ class ModelRouter:
                         self._budget_ledger.mark_uncertain(res_id)
                     else:
                         self._budget_ledger.release(res_id)
+                if self._rate_limiter is not None:
+                    self._rate_limiter.record_error(candidate.provider, candidate.model, exc)
                 if self._circuit_breaker is not None:
                     self._circuit_breaker.record_failure(candidate.provider)
                 if self._performance_tracker is not None:
@@ -1034,6 +1049,8 @@ class ModelRouter:
                         )
                         self._log_budget_warnings(request, warnings)
                     stream_started = True
+                    if self._rate_limiter is not None:
+                        self._rate_limiter.acquire(candidate.provider, candidate.model)
                     for chunk in provider.stream(pinned):
                         if chunk.done:
                             final = chunk.response
@@ -1071,6 +1088,8 @@ class ModelRouter:
                             **settled.commit_kwargs(request, candidate.provider, candidate.model),
                         )
                     release_on_exit = False
+                    if self._rate_limiter is not None:
+                        self._rate_limiter.record_success(candidate.provider, candidate.model)
                     self._registry.record_success(candidate.provider, latency_ms=final.latency_ms)
                     self._log.info(
                         "router.provider_success",
@@ -1131,6 +1150,8 @@ class ModelRouter:
                     )
                     raise
                 except ProviderError as exc:
+                    if self._rate_limiter is not None:
+                        self._rate_limiter.record_error(candidate.provider, candidate.model, exc)
                     if self._budget_ledger is not None:
                         if emitted:
                             self._budget_ledger.mark_uncertain(request.request_id)
