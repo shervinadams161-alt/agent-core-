@@ -46,6 +46,7 @@ from .config import (
 from .gemini import DEFAULT_GEMINI_MODELS, GeminiProvider
 from .http import HttpResponse, HttpTransport, UrllibTransport
 from .mock import MockProvider, MockScriptEntry
+from .rate_limiter import AdaptiveModelRateLimiter, KeyCooldownPool, RateLimitPolicy
 from .registry import ProviderRegistry
 from .retry import RetryOutcome, run_with_retries
 from .router import (
@@ -61,12 +62,14 @@ __all__ = [
     "DEFAULT_ANTHROPIC_MODELS",
     "DEFAULT_GEMINI_MODELS",
     "SUPPORTED_PROVIDER_KINDS",
+    "AdaptiveModelRateLimiter",
     "AnthropicProvider",
     "CandidateEvaluation",
     "FallbackPolicy",
     "GeminiProvider",
     "HttpResponse",
     "HttpTransport",
+    "KeyCooldownPool",
     "MockProvider",
     "MockScriptEntry",
     "ModelCapabilities",
@@ -81,6 +84,7 @@ __all__ = [
     "ProviderConfig",
     "ProviderHealth",
     "ProviderRegistry",
+    "RateLimitPolicy",
     "RetryOutcome",
     "RetryPolicy",
     "RoutedResult",
