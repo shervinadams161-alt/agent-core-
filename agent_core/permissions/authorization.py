@@ -156,6 +156,8 @@ class AuthorizationPolicy:
             "POST",
             "/v1/agents/{agent_id}/knowledge/research/{plan_id}/questions/{question_id}/status",
         ): "knowledge:write",
+        # Chat (Control Panel synchronous turn; static bearer or this scope)
+        ("POST", "/v1/chat"): "chat:write",
         # Observability / Tools / Providers
         ("GET", "/v1/evaluation/report"): "observability:read",
         ("GET", "/v1/events"): "observability:read",

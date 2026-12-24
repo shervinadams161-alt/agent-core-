@@ -8,7 +8,7 @@ served at `GET /v1/docs`.
 
 | Surface | Requirement |
 |---|---|
-| `GET /`, `GET /v1/health`, `GET /v1/version` | public (no token) |
+| `GET /`, `GET /ui/agent-core-control-panel-fa.html`, `GET /v1/health`, `GET /v1/version` | public (no token) |
 | everything else | `Authorization: Bearer <AGENT_CORE_API_TOKEN>` when a token is configured |
 | `PUT /v1/agents/{id}/permissions`, `PUT /v1/agents/{id}/model-config`, `POST /v1/agents/{id}/shutdown`, `POST /v1/sessions/expire`, `POST /v1/tasks/recover`, `POST /v1/worker/start`, `POST /v1/worker/stop`, `POST /v1/approvals/{id}/decision`, `POST /v1/approvals/{id}/revoke`, `PATCH /v1/tools/{name}`, `GET /v1/audit`, `POST /v1/tokens`, `POST /v1/tokens/revoke`, `GET /v1/tokens/revocations`, `POST /v1/supervisor/coordinate`, `GET /v1/supervisor/roster`, `POST /v1/budget/reset` | **also** `X-Operator-Key: <AGENT_CORE_OPERATOR_KEY>`; disabled (401) when the operator key is unset |
 
@@ -137,6 +137,16 @@ The OpenAPI 3.1 document generated from the declarative route table
 (`agent_core/api/openapi.py`) — the same table the router is built from, so
 the document and the served routes cannot drift. The two non-inventoried
 routes are `GET /` (landing page) and `GET /v1/docs` (the inventory itself).
+
+### `GET /ui/agent-core-control-panel-fa.html`
+
+The static Control Panel UI prototype (`ui/agent-core-control-panel-fa.html`
+at the repository root), served same-origin by the API server like the
+landing page. The file contains no data and no credentials; every data
+endpoint it calls still requires the bearer token (and `X-Operator-Key` on
+operator routes), and no CORS headers are added. See
+[`CONTROL_PANEL.md`](CONTROL_PANEL.md) for how to open it, which controls are
+wired to the live API, and which remain preview-only.
 
 ### `GET /v1/metrics`
 
@@ -823,6 +833,45 @@ No compatible provider → `409 no_compatible_provider`; a model exists but lack
 a required capability → `409 unsupported_capability`; both include
 `details.candidates[]` with explicit `reasons` (e.g.
 `missing_capability:streaming`). Invalid boolean/token fields → `400`.
+
+### `POST /v1/chat` — synchronous chat reply (Control Panel)
+
+Bearer required (the static `AGENT_CORE_API_TOKEN`, or a scoped agent token
+with the `chat:write` scope); never public, and no CORS headers are added.
+One synchronous user turn through the model router — the peer
+`/v1/conversations` routes stay agent-to-agent only.
+
+Body: `{"message": string (required, non-empty, max 8000 characters),
+"model"?: string (max 128 characters), "conversation_id"?: string
+(1–128 chars of A-Z a-z 0-9 . _ : -), "system_hint"?: string
+(max 1000 characters)}`. Unknown fields are rejected; empty, oversized or
+wrongly-typed fields → `400 validation_error`. An explicit `model` wins;
+otherwise the persona chat policy primary (`gemini-3.5-flash-lite` when a
+registered provider exposes it) is used, falling back to the router's
+configured default. The system prompt is the locked server persona from
+`agent_core/persona/` when one is configured; `system_hint` is appended as a
+soft preference that cannot override it. The call is stateless:
+`conversation_id` is echoed (or generated as `chat_…`) and no transcript is
+persisted server-side.
+
+→ `200 {"reply": string, "model": string, "provider": string,
+"conversation_id": string, "latency_ms": number,
+"tokens": {"input_tokens": int, "output_tokens": int,
+"cached_input_tokens": int, "total_tokens": int}, "request_id": string}`
+
+Errors are the standard `{"error": {"code", "message", "details"}}` envelope
+with redacted messages (no upstream text, credentials or stack traces):
+`401 unauthorized` without/with an invalid bearer token; `400` for invalid
+input and for `provider_not_configured` when the selected provider has no
+server-side credentials configured (set `GEMINI_API_KEY` on the server);
+`409 no_compatible_provider` for an unknown model; `429
+provider_rate_limited` (with `details.retry_after_seconds` when the provider
+supplied one) or `budget_exceeded`; `503 provider_unavailable`,
+`provider_timeout`, `provider_authentication_failed` or `circuit_open`;
+`502` for other provider failures. A successful or failed turn records a
+`model.response_received` / `model.request_failed` event (aggregate type
+`chat`) carrying provider, model and token counts only — never message or
+reply content.
 
 ## Tools, Events, Traces
 

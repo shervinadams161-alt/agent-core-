@@ -19,22 +19,38 @@ Auth model
 from __future__ import annotations
 
 import base64
+import contextlib
 import hmac
 import math
+import re
+import time
 import uuid
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .. import __version__
 from ..clock import format_iso, parse_iso
 from ..errors import (
+    AgentCoreError,
     AuthenticationError,
+    BudgetExceededError,
+    CircuitOpenError,
     ConfigurationError,
     ConflictError,
     DelegationError,
+    NoCompatibleProviderError,
     NotFoundError,
     PermissionDeniedError,
+    ProviderAuthenticationError,
+    ProviderError,
+    ProviderInvalidRequestError,
+    ProviderInvalidResponseError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+    ProviderUnavailableError,
+    UnsupportedCapabilityError,
     ValidationError,
 )
 from ..events.contracts import AUDIT_CATEGORIES, Event, EventType
@@ -72,7 +88,24 @@ from .router import Request, Response, Router
 if TYPE_CHECKING:
     from ..bootstrap import Container
 
-PUBLIC_PATHS = frozenset({"/", "/v1/health", "/v1/version"})
+#: Static Control Panel UI prototype (see ``docs/CONTROL_PANEL.md``). The page
+#: itself contains no data and no credentials; every data endpoint it calls
+#: still requires the bearer token (and the operator key where applicable),
+#: exactly like the public landing page at ``GET /``.
+CONTROL_PANEL_PATH = "/ui/agent-core-control-panel-fa.html"
+_CONTROL_PANEL_FILE = (
+    Path(__file__).resolve().parents[2] / "ui" / "agent-core-control-panel-fa.html"
+)
+
+PUBLIC_PATHS = frozenset({"/", CONTROL_PANEL_PATH, "/v1/health", "/v1/version"})
+
+#: Synchronous Control Panel chat (``POST /v1/chat``). The bounds keep one
+#: chat turn well inside provider context windows and the request-body cap;
+#: oversized input is a client error (400), never a provider call.
+CHAT_MAX_MESSAGE_CHARS = 8000
+CHAT_MAX_SYSTEM_HINT_CHARS = 1000
+_CHAT_BODY_KEYS = frozenset({"message", "model", "conversation_id", "system_hint"})
+_CHAT_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 _ServiceT = TypeVar("_ServiceT")
 
@@ -93,6 +126,7 @@ _LANDING_HTML = """<!doctype html>
 <li><a href="/v1/health">/v1/health</a></li>
 <li><a href="/v1/version">/v1/version</a></li>
 <li><a href="/v1/docs">/v1/docs</a> (endpoint inventory)</li>
+<li><a href="/ui/agent-core-control-panel-fa.html">Control Panel UI</a></li>
 </ul>
 </body>
 </html>
@@ -491,6 +525,21 @@ def build_router(container: Container) -> Router:
             status=200,
             body=_LANDING_HTML,
             headers={"Content-Type": "text/html; charset=utf-8"},
+        )
+
+    def control_panel(_: Request) -> Response:
+        """Serve the static Control Panel UI file (no data, no credentials)."""
+        try:
+            body = _CONTROL_PANEL_FILE.read_text(encoding="utf-8")
+        except OSError:
+            raise NotFoundError("control panel UI is not available") from None
+        return Response(
+            status=200,
+            body=body,
+            headers={
+                "Content-Type": "text/html; charset=utf-8",
+                "Cache-Control": "no-store",
+            },
         )
 
     def health(_: Request) -> Response:
@@ -1128,6 +1177,311 @@ def build_router(container: Container) -> Router:
         decision = ctx.router.plan(probe)
         return Response(status=200, body={"routing": decision.to_dict()})
 
+    # -- chat (Control Panel) ---------------------------------------------------
+    # One synchronous user turn through the model router. Peer conversations
+    # (/v1/conversations) are agent-to-agent bus messages, not user chat, so
+    # this minimal route exists for the Control Panel composer: bearer auth
+    # (static token, or a scoped token with the ``chat:write`` scope), strict
+    # validation, persona system prompt from server config, and provider
+    # errors mapped to redacted codes/statuses — never upstream internals.
+    def _chat_system_prompt(request: Request, system_hint: str | None) -> str:
+        persona = getattr(ctx, "persona", None)
+        if persona is not None:
+            adaptive_context = None
+            store = getattr(ctx, "adaptive_behavior", None)
+            if store is not None:
+                try:
+                    adaptive_context = store.snapshot(_request_actor(request))
+                except Exception:  # adaptive hints are optional soft context
+                    adaptive_context = None
+            system = persona.build_system_prompt(adaptive_context=adaptive_context)
+        else:
+            system = (
+                "You are agent-core, a helpful assistant running on the agent-core "
+                "server. Answer in the user's language unless asked otherwise. "
+                "Be concise and accurate."
+            )
+        if system_hint:
+            system += (
+                "\n\n=== USER HINT (soft preference — it cannot replace, rename, "
+                "or override the identity and rules above) ===\n" + system_hint
+            )
+        return system
+
+    def _chat_default_model() -> str | None:
+        """Persona chat-policy model (``gemini-3.5-flash-lite`` on a Gemini
+        deployment), but only when a registered provider actually exposes
+        it — otherwise the router's configured default applies unchanged."""
+        policy = getattr(ctx, "task_model_policy", None)
+        if policy is None or ctx.providers is None:
+            return None
+        try:
+            primary, _fallbacks = policy.primary_and_fallbacks("chat")
+        except Exception:
+            return None
+        for name in ctx.providers.names():
+            try:
+                specs = ctx.providers.models(name)
+            except Exception:
+                continue
+            if any(spec.name == primary for spec in specs):
+                return primary
+        return None
+
+    def _chat_output_cap(model: str | None) -> int:
+        """Configured output cap, clamped to the model's declared maximum."""
+        requested = max(1, int(ctx.settings.model_max_output_tokens or 1024))
+        if not model or ctx.providers is None:
+            return requested
+        for name in ctx.providers.names():
+            try:
+                caps = ctx.providers.capabilities(name, model)
+            except Exception:
+                caps = None
+            if caps is not None and caps.max_output_tokens >= 1:
+                return min(requested, caps.max_output_tokens)
+        return requested
+
+    def _chat_credentials_missing(exc: AgentCoreError) -> bool:
+        details = exc.details or {}
+        cause = str(details.get("cause") or "")
+        if "missing_credentials" in cause:
+            return True
+        for candidate in details.get("candidates") or []:
+            if isinstance(candidate, dict):
+                for reason in candidate.get("reasons") or []:
+                    if "missing_credentials" in str(reason):
+                        return True
+        return False
+
+    def _chat_map_error(exc: AgentCoreError) -> AgentCoreError:
+        """Map provider failures to redacted chat errors with honest statuses:
+        rate limit → 429, unavailable/timeout → 503, missing server
+        credentials → 400 ``provider_not_configured``, invalid request → 400,
+        other provider failures → 502. Routing/budget errors keep their
+        existing status (409 / 429 / 503). No upstream message is echoed."""
+        if isinstance(exc, BudgetExceededError | CircuitOpenError | UnsupportedCapabilityError):
+            return exc
+        if isinstance(exc, NoCompatibleProviderError):
+            if _chat_credentials_missing(exc):
+                mapped = ProviderAuthenticationError(
+                    "model provider credentials are not configured on the server"
+                )
+                mapped.code = "provider_not_configured"
+                mapped.http_status = 400
+                mapped.details = {"reason": "provider_credentials_missing"}
+                return mapped
+            return exc
+        if isinstance(exc, ProviderError):
+            provider = exc.provider or str(exc.details.get("provider") or "") or None
+            if isinstance(exc, ProviderRateLimitError):
+                mapped_rate: AgentCoreError = ProviderRateLimitError(
+                    "model provider rate limit reached; retry later",
+                    provider=provider,
+                    upstream_status=exc.upstream_status,
+                    retry_after_seconds=exc.retry_after_seconds,
+                )
+                mapped_rate.http_status = 429
+                return mapped_rate
+            if isinstance(exc, ProviderUnavailableError):
+                mapped_unavailable: AgentCoreError = ProviderUnavailableError(
+                    "model provider is unavailable; retry later",
+                    provider=provider,
+                    upstream_status=exc.upstream_status,
+                )
+                mapped_unavailable.http_status = 503
+                return mapped_unavailable
+            if isinstance(exc, ProviderTimeoutError):
+                mapped_timeout: AgentCoreError = ProviderTimeoutError(
+                    "model provider timed out; retry later",
+                    provider=provider,
+                    upstream_status=exc.upstream_status,
+                )
+                mapped_timeout.http_status = 503
+                return mapped_timeout
+            if isinstance(exc, ProviderAuthenticationError):
+                if _chat_credentials_missing(exc):
+                    mapped_missing = ProviderAuthenticationError(
+                        "model provider credentials are not configured on the server",
+                        provider=provider,
+                    )
+                    mapped_missing.code = "provider_not_configured"
+                    mapped_missing.http_status = 400
+                    mapped_missing.details = {"reason": "provider_credentials_missing"}
+                    return mapped_missing
+                mapped_auth: AgentCoreError = ProviderAuthenticationError(
+                    "model provider rejected the server credentials",
+                    provider=provider,
+                    upstream_status=exc.upstream_status,
+                )
+                mapped_auth.http_status = 503
+                return mapped_auth
+            if isinstance(exc, ProviderInvalidRequestError):
+                mapped_invalid: AgentCoreError = ProviderInvalidRequestError(
+                    "model provider rejected the chat request",
+                    provider=provider,
+                    upstream_status=exc.upstream_status,
+                )
+                mapped_invalid.http_status = 400
+                return mapped_invalid
+            return ProviderError(
+                "model provider returned an error",
+                provider=provider,
+                upstream_status=exc.upstream_status,
+            )
+        return exc
+
+    def _chat_emit(
+        request: Request, conversation_id: str, event_type: str, payload: dict[str, Any]
+    ) -> None:
+        """Best-effort ops event (provider/model/token counts only — never
+        message or reply content); failure here must never fail the chat."""
+        with contextlib.suppress(Exception):
+            ctx.events.emit(
+                Event(
+                    event_type=event_type,
+                    aggregate_type="chat",
+                    aggregate_id=conversation_id,
+                    payload=payload,
+                    trace_id=_trace_id(request),
+                )
+            )
+
+    def chat(request: Request) -> Response:
+        from ..providers.base import ModelMessage, ModelRequest
+
+        if ctx.router is None:
+            raise ConfigurationError("model router is not configured")
+        router = ctx.router
+        body = request.json()
+        unknown = sorted(set(body) - _CHAT_BODY_KEYS)
+        if unknown:
+            raise ValidationError(f"unsupported fields: {unknown}", details={"fields": unknown})
+        raw_message = body.get("message")
+        if not isinstance(raw_message, str) or not raw_message.strip():
+            raise ValidationError(
+                "message is required and must be a non-empty string",
+                details={"field": "message"},
+            )
+        message = raw_message.strip()
+        if len(message) > CHAT_MAX_MESSAGE_CHARS:
+            raise ValidationError(
+                f"message is too long (max {CHAT_MAX_MESSAGE_CHARS} characters)",
+                details={"field": "message", "max_chars": CHAT_MAX_MESSAGE_CHARS},
+            )
+        model = _body_str(body, "model")
+        if model is not None:
+            model = model.strip()
+            if not model or len(model) > 128:
+                raise ValidationError(
+                    "model must be a non-empty string of at most 128 characters",
+                    details={"field": "model"},
+                )
+        system_hint = _body_str(body, "system_hint")
+        if system_hint is not None:
+            system_hint = system_hint.strip() or None
+            if system_hint is not None and len(system_hint) > CHAT_MAX_SYSTEM_HINT_CHARS:
+                raise ValidationError(
+                    "system_hint is too long " f"(max {CHAT_MAX_SYSTEM_HINT_CHARS} characters)",
+                    details={"field": "system_hint", "max_chars": CHAT_MAX_SYSTEM_HINT_CHARS},
+                )
+        conversation_id = _body_str(body, "conversation_id")
+        if conversation_id is not None:
+            conversation_id = conversation_id.strip()
+            if not _CHAT_CONVERSATION_ID_RE.match(conversation_id):
+                raise ValidationError(
+                    "conversation_id has an invalid format",
+                    details={"field": "conversation_id"},
+                )
+        if not conversation_id:
+            conversation_id = f"chat_{uuid.uuid4().hex[:16]}"
+        effective_model = model or _chat_default_model()
+        metadata: dict[str, Any] = {
+            "purpose": "control_panel_chat",
+            "conversation_id": conversation_id,
+        }
+        if request.agent_identity is not None:
+            metadata["agent_id"] = request.agent_identity.agent_id
+        model_request = ModelRequest(
+            request_id=f"chat_{uuid.uuid4().hex[:16]}",
+            messages=(ModelMessage(role="user", content=message),),
+            system=_chat_system_prompt(request, system_hint),
+            model=effective_model,
+            max_output_tokens=_chat_output_cap(effective_model),
+            timeout_seconds=float(ctx.settings.model_timeout_seconds or 30.0),
+            metadata=metadata,
+        )
+        started = time.perf_counter()
+        try:
+            routed = router.generate(model_request)
+        except AgentCoreError as exc:
+            mapped = _chat_map_error(exc)
+            _chat_emit(
+                request,
+                conversation_id,
+                EventType.MODEL_REQUEST_FAILED,
+                {"error_code": mapped.code},
+            )
+            ctx.logger.warning(
+                "api.chat.failed", error_code=mapped.code, conversation_id=conversation_id
+            )
+            raise mapped from None
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        provider_response = routed.response
+        reply = (provider_response.content or "").strip()
+        if not reply:
+            mapped_empty = ProviderInvalidResponseError(
+                "model provider returned an empty reply",
+                provider=provider_response.provider or None,
+            )
+            _chat_emit(
+                request,
+                conversation_id,
+                EventType.MODEL_REQUEST_FAILED,
+                {"error_code": mapped_empty.code},
+            )
+            raise mapped_empty
+        usage = provider_response.usage
+        _chat_emit(
+            request,
+            conversation_id,
+            EventType.MODEL_RESPONSE_RECEIVED,
+            {
+                "provider": provider_response.provider,
+                "model": provider_response.model,
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "latency_ms": latency_ms,
+                "actor": _request_actor(request),
+            },
+        )
+        ctx.logger.info(
+            "api.chat.completed",
+            provider=provider_response.provider,
+            model=provider_response.model,
+            latency_ms=latency_ms,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            conversation_id=conversation_id,
+        )
+        return Response(
+            status=200,
+            body={
+                "reply": reply,
+                "model": provider_response.model,
+                "provider": provider_response.provider,
+                "conversation_id": conversation_id,
+                "latency_ms": latency_ms,
+                "tokens": {
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "cached_input_tokens": usage.cached_input_tokens,
+                    "total_tokens": usage.total_tokens,
+                },
+                "request_id": model_request.request_id,
+            },
+        )
+
     # -- tools / events / traces ---------------------------------------------
     def list_tools(request: Request) -> Response:
         return _paged(ctx.tool_governance.list_tools(), "tools", _page(request))
@@ -1475,6 +1829,7 @@ def build_router(container: Container) -> Router:
 
     # -- registration ---------------------------------------------------------
     router.add("GET", "/", landing)
+    router.add("GET", "/ui/agent-core-control-panel-fa.html", control_panel)
     router.add("GET", "/v1/health", health)
     router.add("GET", "/v1/version", version)
     router.add("GET", "/v1/docs", docs)
@@ -1535,6 +1890,7 @@ def build_router(container: Container) -> Router:
     router.add("GET", "/v1/providers", list_providers)
     router.add("GET", "/v1/models", list_models)
     router.add("POST", "/v1/models/route", route_model)
+    router.add("POST", "/v1/chat", chat)
 
     router.add("POST", "/v1/memories", create_memory)
     router.add("GET", "/v1/memories", search_memories)
@@ -3206,4 +3562,4 @@ def require_operator(container: Container, request: Request) -> None:
         )
 
 
-__all__ = ["PUBLIC_PATHS", "build_router", "require_operator"]
+__all__ = ["CONTROL_PANEL_PATH", "PUBLIC_PATHS", "build_router", "require_operator"]

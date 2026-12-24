@@ -145,6 +145,14 @@ ROUTES: tuple[RouteSpec, ...] = (
         auth="public",
         response_content_type="text/html; charset=utf-8",
     ),
+    _route(
+        "GET",
+        "/ui/agent-core-control-panel-fa.html",
+        "Control Panel UI (static prototype)",
+        "meta",
+        auth="public",
+        response_content_type="text/html; charset=utf-8",
+    ),
     _route("GET", "/v1/health", "public liveness check", "meta", auth="public", success=(200, 503)),
     _route("GET", "/v1/version", "public version info", "meta", auth="public"),
     _route("GET", "/v1/docs", "endpoint inventory", "meta"),
@@ -501,6 +509,38 @@ ROUTES: tuple[RouteSpec, ...] = (
             B("min_output_tokens", "integer"),
             B("max_output_tokens", "integer"),
         ),
+    ),
+    _route(
+        "POST",
+        "/v1/chat",
+        "synchronous chat reply via the model router (Control Panel)",
+        "chat",
+        body=(
+            B(
+                "message",
+                "string",
+                "User message (required, non-empty, max 8000 characters).",
+                required=True,
+            ),
+            B(
+                "model",
+                "string",
+                "Optional model name; defaults to the persona chat policy "
+                "(gemini-3.5-flash-lite when exposed) or the router default.",
+            ),
+            B(
+                "conversation_id",
+                "string",
+                "Optional client conversation identifier, echoed in the response.",
+            ),
+            B(
+                "system_hint",
+                "string",
+                "Optional soft hint appended after the server persona prompt "
+                "(max 1000 characters; cannot override the locked persona).",
+            ),
+        ),
+        success=(200,),
     ),
     # -- memories -----------------------------------------------------------
     _route(

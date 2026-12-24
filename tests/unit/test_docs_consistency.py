@@ -292,6 +292,6 @@ class TestOperatorRouteCountClaims:
     def test_multi_agent_acceptance_states_the_source_derived_non_public_count(self) -> None:
         from agent_core.api.openapi import ROUTES
 
-        public = {"/", "/v1/health", "/v1/version"}
+        public = {"/", "/ui/agent-core-control-panel-fa.html", "/v1/health", "/v1/version"}
         non_public = sum(1 for route in ROUTES if route.path not in public)
         assert f"All {non_public} non-public routes" in _read("MULTI_AGENT_ACCEPTANCE.md")
