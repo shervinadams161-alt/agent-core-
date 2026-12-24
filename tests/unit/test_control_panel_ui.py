@@ -131,6 +131,34 @@ class TestUiAsset:
         # The old preview-only placeholder explanation must be gone.
         assert "گفت‌وگوی زنده به توکن اختصاصی عامل نیاز دارد" not in html
 
+    def test_connect_clears_inputs_only_after_config_succeeds(self) -> None:
+        html = _ui_html()
+        connect_start = html.index("async function connect()")
+        connect_end = html.index("function fmtClock()", connect_start)
+        connect_fn = html[connect_start:connect_end]
+        config_at = connect_fn.index('await api("/v1/config")')
+        clear_token_at = connect_fn.index('if (tokenEl) tokenEl.value = "";')
+        clear_operator_at = connect_fn.index('if (operatorEl) operatorEl.value = "";')
+        # Inputs are cleared only after the 200 from /v1/config, so a failed
+        # first attempt leaves the typed values in place for an instant retry.
+        assert config_at < clear_token_at
+        assert config_at < clear_operator_at
+        assert connect_fn.count('tokenEl.value = ""') == 1
+        # Empty-token connect is an explicit inline error, not a silent return.
+        assert "توکنی وارد نشده است" in connect_fn
+
+    def test_chat_picks_up_a_pending_token_input(self) -> None:
+        html = _ui_html()
+        chat_start = html.index("window.acLiveChat = async function")
+        chat_end = html.index("window.acDisconnect", chat_start)
+        chat_fn = html[chat_start:chat_end]
+        # Pasting a token and sending straight from Chat must connect first.
+        assert 'byId("apiTokenInput")' in chat_fn
+        assert "await connect()" in chat_fn
+        # Credentials still never touch browser storage.
+        assert "localStorage" not in html
+        assert "sessionStorage" not in html
+
     def test_chat_no_token_and_loading_states_exist(self) -> None:
         html = _ui_html()
         # No-token sends must say the message was not sent and point to settings.

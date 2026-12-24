@@ -3415,14 +3415,18 @@
       async function connect() {
         var tokenEl = byId("apiTokenInput");
         var operatorEl = byId("operatorKeyInput");
-        bearerToken = tokenEl ? tokenEl.value.trim() : "";
-        operatorKey = operatorEl ? operatorEl.value.trim() : "";
-        if (tokenEl) tokenEl.value = "";
-        if (operatorEl) operatorEl.value = "";
-        if (!bearerToken) {
+        var pendingToken = tokenEl ? tokenEl.value.trim() : "";
+        var pendingOperator = operatorEl ? operatorEl.value.trim() : "";
+        var candidateToken = pendingToken || bearerToken;
+        var candidateOperator = pendingOperator || operatorKey;
+        if (!candidateToken) {
           toast("ابتدا توکن دسترسی API را وارد کنید");
-          return;
+          setLiveLine("خطا: توکنی وارد نشده است — در «تنظیمات ← کلیدهای API» توکن را وارد و «اتصال» را بزنید.");
+          if (tokenEl) tokenEl.focus();
+          return false;
         }
+        bearerToken = candidateToken;
+        operatorKey = candidateOperator;
         setLiveLine("در حال اتصال به " + apiBase + " …");
         try {
           var cfg = await api("/v1/config");
@@ -3432,14 +3436,19 @@
             + (model.default_model || "—") + " (" + (model.default_provider || "—") + ")"
           );
           toast("اتصال زنده برقرار شد");
+          // Only after the server accepted the token are the inputs cleared
+          // (they then live only in page memory). On failure below the typed
+          // values stay in the inputs so «اتصال» can be retried immediately.
+          if (tokenEl) tokenEl.value = "";
+          if (operatorEl) operatorEl.value = "";
         } catch (e) {
           bearerToken = "";
           operatorKey = "";
           chatConversationId = "";
           setChatMode(false);
-          setLiveLine("اتصال ناموفق: " + e.message);
+          setLiveLine("اتصال ناموفق: " + e.message + " — مقدار واردشده پاک نشد؛ اصلاح کنید و دوباره «اتصال» را بزنید.");
           toast("اتصال ناموفق — جزئیات در بخش تنظیمات");
-          return;
+          return false;
         }
         setChatMode(true);
         await runCollector("ارائه‌دهندگان", loadProviders);
@@ -3448,6 +3457,7 @@
         await runCollector("تأییدیه‌ها", loadApprovals);
         await runCollector("رویدادها", loadEvents);
         await runCollector("گزارش بودجه", loadBudget);
+        return true;
       }
 
       function fmtClock() {
@@ -3519,17 +3529,40 @@
         var input = byId("chatInput");
         var sendBtn = byId("sendChatBtn");
         if (chatInFlight) return;
-        if (!bearerToken) {
-          appendChatBubble(
-            "assistant",
-            "agent-core · " + fmtClock(),
-            "برای ارسال پیام زنده ابتدا در «تنظیمات ← کلیدهای API» توکن دسترسی را وارد و «اتصال» را بزنید. پیام شما ارسال نشد و در کادر پیام باقی ماند."
-          );
-          toast("برای گفت‌وگوی زنده ابتدا در تنظیمات ← کلیدهای API متصل شوید");
-          if (input) input.focus();
-          return;
-        }
         chatInFlight = true;
+        if (!bearerToken) {
+          var tokenEl = byId("apiTokenInput");
+          var pendingToken = tokenEl ? tokenEl.value.trim() : "";
+          if (pendingToken) {
+            // Token pasted but «اتصال» not pressed yet: connect first (this
+            // validates against GET /v1/config and syncs chat mode), then
+            // fall through and send this same message.
+            bearerToken = pendingToken;
+            var operatorEl = byId("operatorKeyInput");
+            if (operatorEl) operatorKey = operatorEl.value.trim();
+            var connected = await connect();
+            if (!connected || !bearerToken) {
+              chatInFlight = false;
+              appendChatBubble(
+                "assistant",
+                "agent-core · " + fmtClock(),
+                "اتصال با توکن واردشده برقرار نشد؛ پیام ارسال نشد و در کادر پیام باقی ماند. جزئیات در «تنظیمات ← کلیدهای API» است — توکن را اصلاح و دوباره تلاش کنید."
+              );
+              if (input) input.focus();
+              return;
+            }
+          } else {
+            chatInFlight = false;
+            appendChatBubble(
+              "assistant",
+              "agent-core · " + fmtClock(),
+              "برای ارسال پیام زنده ابتدا در «تنظیمات ← کلیدهای API» توکن دسترسی را وارد و «اتصال» را بزنید. پیام شما ارسال نشد و در کادر پیام باقی ماند."
+            );
+            toast("برای گفت‌وگوی زنده ابتدا در تنظیمات ← کلیدهای API متصل شوید");
+            if (input) input.focus();
+            return;
+          }
+        }
         if (input) { input.value = ""; input.disabled = true; }
         if (sendBtn) sendBtn.disabled = true;
         appendChatBubble("user", "شما · " + fmtClock(), text);
