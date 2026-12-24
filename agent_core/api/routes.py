@@ -24,6 +24,7 @@ import math
 import uuid
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .. import __version__
@@ -72,7 +73,16 @@ from .router import Request, Response, Router
 if TYPE_CHECKING:
     from ..bootstrap import Container
 
-PUBLIC_PATHS = frozenset({"/", "/v1/health", "/v1/version"})
+#: Static Control Panel UI prototype (see ``docs/CONTROL_PANEL.md``). The page
+#: itself contains no data and no credentials; every data endpoint it calls
+#: still requires the bearer token (and the operator key where applicable),
+#: exactly like the public landing page at ``GET /``.
+CONTROL_PANEL_PATH = "/ui/agent-core-control-panel-fa.html"
+_CONTROL_PANEL_FILE = (
+    Path(__file__).resolve().parents[2] / "ui" / "agent-core-control-panel-fa.html"
+)
+
+PUBLIC_PATHS = frozenset({"/", CONTROL_PANEL_PATH, "/v1/health", "/v1/version"})
 
 _ServiceT = TypeVar("_ServiceT")
 
@@ -93,6 +103,7 @@ _LANDING_HTML = """<!doctype html>
 <li><a href="/v1/health">/v1/health</a></li>
 <li><a href="/v1/version">/v1/version</a></li>
 <li><a href="/v1/docs">/v1/docs</a> (endpoint inventory)</li>
+<li><a href="/ui/agent-core-control-panel-fa.html">Control Panel UI</a></li>
 </ul>
 </body>
 </html>
@@ -491,6 +502,21 @@ def build_router(container: Container) -> Router:
             status=200,
             body=_LANDING_HTML,
             headers={"Content-Type": "text/html; charset=utf-8"},
+        )
+
+    def control_panel(_: Request) -> Response:
+        """Serve the static Control Panel UI file (no data, no credentials)."""
+        try:
+            body = _CONTROL_PANEL_FILE.read_text(encoding="utf-8")
+        except OSError:
+            raise NotFoundError("control panel UI is not available") from None
+        return Response(
+            status=200,
+            body=body,
+            headers={
+                "Content-Type": "text/html; charset=utf-8",
+                "Cache-Control": "no-store",
+            },
         )
 
     def health(_: Request) -> Response:
@@ -1475,6 +1501,7 @@ def build_router(container: Container) -> Router:
 
     # -- registration ---------------------------------------------------------
     router.add("GET", "/", landing)
+    router.add("GET", "/ui/agent-core-control-panel-fa.html", control_panel)
     router.add("GET", "/v1/health", health)
     router.add("GET", "/v1/version", version)
     router.add("GET", "/v1/docs", docs)
@@ -3206,4 +3233,4 @@ def require_operator(container: Container, request: Request) -> None:
         )
 
 
-__all__ = ["PUBLIC_PATHS", "build_router", "require_operator"]
+__all__ = ["CONTROL_PANEL_PATH", "PUBLIC_PATHS", "build_router", "require_operator"]

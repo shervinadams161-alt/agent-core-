@@ -1,0 +1,3520 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agent-core — پیش‌نمونه پنل کنترل دسکتاپ</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Vazirmatn:wght@400;500;600;700&amp;display=swap" rel="stylesheet" />
+  <meta name="referrer" content="no-referrer" />
+  <style>
+    :root {
+      /* Surfaces (Warm Dark Mode ONLY - No pure #000000) */
+      --bg-canvas: #0E1115;
+      --bg-app: #12151A;
+      --bg-nav: #181C22;
+      --bg-card: #1F242C;
+      --bg-card-hover: #252B35;
+      --bg-input: #161A20;
+      --border: #2B313B;
+      --border-subtle: #232831;
+
+      /* Typography */
+      --text-primary: #E3E7ED;
+      --text-secondary: #9AA4B2;
+      --text-muted: #6E7887;
+
+      /* Muted Accents */
+      --accent-teal: #4FA8A0;
+      --accent-teal-bg: rgba(79, 168, 160, 0.14);
+      --accent-green: #5CB88A;
+      --accent-green-bg: rgba(92, 184, 138, 0.14);
+      --accent-amber: #D4A359;
+      --accent-amber-bg: rgba(212, 163, 89, 0.14);
+      --accent-coral: #D47272;
+      --accent-coral-bg: rgba(212, 114, 114, 0.14);
+      --accent-violet: #9B8AD4;
+      --accent-violet-bg: rgba(155, 138, 212, 0.14);
+
+      /* Diff */
+      --diff-add-bg: #1F332B;
+      --diff-add-text: #8AD4AE;
+      --diff-del-bg: #332224;
+      --diff-del-text: #E29494;
+
+      /* Radii & Spacing */
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --radius-lg: 10px;
+      --radius-pill: 999px;
+
+      /* Fonts */
+      --font-ui: 'Vazirmatn', 'Inter', Tahoma, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      /* Layout */
+      --rail-w: 64px;
+      --topbar-h: 48px;
+      --meta-h: 46px;
+    }
+
+    html[dir="ltr"] {
+      --font-ui: 'Inter', 'Vazirmatn', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      height: 100%;
+      width: 100%;
+      min-height: 100%;
+      background: #12151A;
+      color: var(--text-primary);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    button, input, select, textarea {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      background: none;
+      border: none;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+    }
+
+    .ltr {
+      direction: ltr;
+      unicode-bidi: isolate;
+      text-align: left;
+    }
+
+    .mono-ltr {
+      font-family: var(--font-mono);
+      direction: ltr;
+      unicode-bidi: isolate;
+    }
+
+    /* Subtle scrollbars */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #2E3540;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #3B4452;
+    }
+
+    /* Outer Meta Switcher */
+    .meta-bar {
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      min-height: var(--meta-h);
+      background: #14181E;
+      border-bottom: 1px solid var(--border);
+      padding: 6px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .meta-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .meta-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 12.5px;
+      color: var(--text-primary);
+    }
+
+    .meta-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      direction: ltr;
+      unicode-bidi: isolate;
+    }
+
+    .meta-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+      background: var(--bg-input);
+      padding: 3px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+    }
+
+    .meta-tab {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      padding: 4px 9px;
+      border-radius: var(--radius-sm);
+      transition: background 0.15s ease, color 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .meta-tab:hover {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.03);
+    }
+
+    .meta-tab.active {
+      background: var(--bg-card);
+      color: var(--text-primary);
+      box-shadow: inset 0 0 0 1px var(--border);
+    }
+
+    .meta-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .meta-btn {
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .meta-btn:hover {
+      color: var(--text-primary);
+      border-color: #3C4554;
+      background: var(--bg-card-hover);
+    }
+
+    .meta-btn-teal {
+      border-color: rgba(79, 168, 160, 0.45);
+      background: var(--accent-teal-bg);
+      color: #8FD4CD;
+    }
+
+    .meta-btn-teal:hover {
+      background: rgba(79, 168, 160, 0.22);
+      border-color: var(--accent-teal);
+      color: var(--text-primary);
+    }
+
+    /* Frame Stage */
+    .stage {
+      padding: 16px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      min-height: calc(100vh - var(--meta-h));
+    }
+
+    .frame-wrapper {
+      width: 100%;
+      max-width: 1440px;
+      min-height: 760px;
+      height: max(760px, calc(100vh - var(--meta-h) - 32px));
+      background: var(--bg-app);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 24px 60px rgba(8, 10, 14, 0.55);
+    }
+
+    /* Persistent App Shell */
+    .app-topbar {
+      height: var(--topbar-h);
+      min-height: var(--topbar-h);
+      background: var(--bg-nav);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-inline-end: 14px;
+      padding-inline-start: 0;
+      gap: 10px;
+      z-index: 30;
+    }
+
+    .topbar-brand-cell {
+      width: var(--rail-w);
+      min-width: var(--rail-w);
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-inline-end: 1px solid var(--border);
+    }
+
+    .brand-mark {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--accent-teal-bg);
+      border: 1px solid rgba(79, 168, 160, 0.4);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--accent-teal);
+    }
+
+    .status-pills {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding: 4px 0;
+    }
+    .status-pills::-webkit-scrollbar { display: none; }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: all 0.15s ease;
+    }
+
+    .status-pill strong {
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+
+    .status-pill.interactive:hover {
+      border-color: #3E4756;
+      background: var(--bg-card);
+    }
+
+    .status-pill.compute-colab {
+      background: var(--accent-violet-bg);
+      border-color: rgba(155, 138, 212, 0.4);
+      color: #C7BCEB;
+    }
+
+    .dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .dot-green { background: var(--accent-green); }
+    .dot-teal { background: var(--accent-teal); }
+    .dot-amber { background: var(--accent-amber); }
+    .dot-coral { background: var(--accent-coral); }
+    .dot-violet { background: var(--accent-violet); }
+    .dot-muted { background: var(--text-muted); }
+
+    .mini-progress {
+      width: 38px;
+      height: 4px;
+      background: #282F39;
+      border-radius: 99px;
+      overflow: hidden;
+      display: inline-block;
+    }
+    .mini-progress-fill {
+      height: 100%;
+      background: var(--accent-teal);
+      border-radius: 99px;
+    }
+
+    /* Key dropdown wrapper */
+    .dropdown-wrap {
+      position: relative;
+      flex-shrink: 0;
+    }
+
+    .dropdown-menu {
+      position: absolute;
+      top: calc(100% + 6px);
+      inset-inline-end: 0;
+      width: 270px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 6px;
+      box-shadow: 0 12px 32px rgba(8, 10, 14, 0.65);
+      z-index: 80;
+      display: none;
+    }
+
+    .dropdown-menu.open {
+      display: block;
+    }
+
+    .dropdown-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 9px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      color: var(--text-secondary);
+      text-align: start;
+      transition: background 0.12s ease;
+    }
+    .dropdown-item:hover {
+      background: var(--bg-card-hover);
+      color: var(--text-primary);
+    }
+    .dropdown-item.selected {
+      background: var(--accent-teal-bg);
+      color: var(--text-primary);
+    }
+
+    .pause-all-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 11px;
+      border-radius: var(--radius-md);
+      border: 1px solid rgba(212, 114, 114, 0.55);
+      background: var(--accent-coral-bg);
+      color: #E8A1A1;
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: all 0.15s ease;
+    }
+    .pause-all-btn:hover {
+      background: rgba(212, 114, 114, 0.24);
+      border-color: var(--accent-coral);
+    }
+    .pause-all-btn.is-paused {
+      background: rgba(92, 184, 138, 0.16);
+      border-color: rgba(92, 184, 138, 0.55);
+      color: #8FD6B2;
+    }
+
+    /* Emergency Banner */
+    .paused-banner {
+      display: none;
+      background: rgba(212, 114, 114, 0.12);
+      border-bottom: 1px solid rgba(212, 114, 114, 0.35);
+      padding: 7px 16px;
+      font-size: 12px;
+      color: #E6AEAE;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .paused-banner.show {
+      display: flex;
+    }
+
+    /* Body Grid: Rail + Main */
+    .app-body {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .nav-rail {
+      width: var(--rail-w);
+      min-width: var(--rail-w);
+      background: var(--bg-nav);
+      border-inline-end: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 0;
+      z-index: 20;
+    }
+
+    .rail-group {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+    }
+
+    .rail-btn {
+      position: relative;
+      width: 42px;
+      height: 42px;
+      border-radius: 9px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .rail-btn:hover {
+      background: var(--bg-card);
+      color: var(--text-primary);
+    }
+
+    .rail-btn.active {
+      background: var(--accent-teal-bg);
+      color: var(--accent-teal);
+    }
+
+    .rail-btn.active::before {
+      content: "";
+      position: absolute;
+      inset-inline-start: -11px;
+      top: 10px;
+      bottom: 10px;
+      width: 2.5px;
+      border-radius: 2px;
+      background: var(--accent-teal);
+    }
+
+    .rail-btn[data-tooltip]:hover::after {
+      content: attr(data-tooltip);
+      position: absolute;
+      inset-inline-start: 52px;
+      top: 50%;
+      transform: translateY(-50%);
+      background: #242A34;
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+      padding: 5px 9px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      pointer-events: none;
+      z-index: 90;
+      box-shadow: 0 6px 18px rgba(8, 10, 14, 0.55);
+    }
+
+    .main-area {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      background: var(--bg-app);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .screen {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+    }
+    .screen.active {
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Common UI Primitives */
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .chip-green { background: var(--accent-green-bg); color: #87CFA8; border-color: rgba(92,184,138,0.28); }
+    .chip-teal { background: var(--accent-teal-bg); color: #86CCC5; border-color: rgba(79,168,160,0.28); }
+    .chip-amber { background: var(--accent-amber-bg); color: #E2BE82; border-color: rgba(212,163,89,0.28); }
+    .chip-coral { background: var(--accent-coral-bg); color: #E59B9B; border-color: rgba(212,114,114,0.28); }
+    .chip-violet { background: var(--accent-violet-bg); color: #C2B6E6; border-color: rgba(155,138,212,0.28); }
+    .chip-muted { background: #232832; color: var(--text-secondary); border-color: var(--border); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: var(--radius-md);
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      transition: all 0.14s ease;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--bg-card-hover); border-color: #3D4655; }
+    .btn-sm { padding: 4px 10px; font-size: 11.5px; border-radius: var(--radius-sm); }
+    .btn-teal {
+      background: var(--accent-teal);
+      border-color: var(--accent-teal);
+      color: #10151A;
+      font-weight: 600;
+    }
+    .btn-teal:hover { background: #5AB4AC; border-color: #5AB4AC; }
+    .btn-green {
+      background: var(--accent-green-bg);
+      border-color: rgba(92,184,138,0.5);
+      color: #8CD6AF;
+    }
+    .btn-green:hover { background: rgba(92,184,138,0.24); }
+    .btn-amber-outline {
+      background: var(--accent-amber-bg);
+      border-color: rgba(212,163,89,0.55);
+      color: #E8C589;
+    }
+    .btn-amber-outline:hover { background: rgba(212,163,89,0.22); }
+    .btn-coral {
+      background: var(--accent-coral-bg);
+      border-color: rgba(212,114,114,0.45);
+      color: #E59B9B;
+    }
+    .btn-coral:hover { background: rgba(212,114,114,0.22); }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 14px 16px;
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 3px;
+      gap: 2px;
+    }
+    .seg-btn {
+      padding: 5px 11px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.14s ease;
+      white-space: nowrap;
+    }
+    .seg-btn:hover { color: var(--text-primary); }
+    .seg-btn.active {
+      background: var(--bg-card);
+      color: var(--text-primary);
+      box-shadow: inset 0 0 0 1px var(--border);
+    }
+
+    .input {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 7px 11px;
+      font-size: 12.5px;
+      color: var(--text-primary);
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .input:focus {
+      border-color: rgba(79, 168, 160, 0.7);
+    }
+    .input:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .toggle {
+      position: relative;
+      width: 34px;
+      height: 19px;
+      border-radius: 99px;
+      background: #2C333F;
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: background 0.16s ease, border-color 0.16s ease;
+      flex-shrink: 0;
+    }
+    .toggle::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      inset-inline-start: 2px;
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: var(--text-secondary);
+      transition: transform 0.16s ease, background 0.16s ease;
+    }
+    .toggle.on {
+      background: var(--accent-teal-bg);
+      border-color: var(--accent-teal);
+    }
+    .toggle.on::after {
+      transform: translateX(-15px);
+      background: var(--accent-teal);
+    }
+    html[dir="ltr"] .toggle.on::after {
+      transform: translateX(15px);
+    }
+
+    /* SCREEN 1: Command Center */
+    .split-layout {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .cc-left {
+      width: 45%;
+      min-width: 360px;
+      border-inline-end: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--bg-app);
+    }
+
+    .cc-right {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: #14181E;
+    }
+
+    .pane-header {
+      height: 48px;
+      min-height: 48px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--bg-nav);
+    }
+
+    .chat-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .msg-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .msg-row.user { align-items: flex-end; }
+    .msg-row.assistant { align-items: flex-start; }
+
+    .msg-meta {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      padding: 0 4px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .bubble {
+      max-width: 88%;
+      padding: 10px 13px;
+      border-radius: 10px;
+      font-size: 12.8px;
+      line-height: 1.6;
+    }
+    .bubble-user {
+      background: #232A35;
+      border: 1px solid #323B49;
+      color: var(--text-primary);
+      border-end-end-radius: 4px;
+    }
+    .bubble-assistant {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+      border-end-start-radius: 4px;
+    }
+
+    .step-card {
+      width: 100%;
+      background: #191E25;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 9px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .step-card-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+    .spinner-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent-teal);
+      flex-shrink: 0;
+      animation: pulse 1.6s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 0.45; transform: scale(0.92); }
+      50% { opacity: 1; transform: scale(1.1); }
+    }
+
+    .approval-card {
+      width: 100%;
+      background: #1B2027;
+      border: 1px solid rgba(212, 163, 89, 0.42);
+      border-radius: var(--radius-lg);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .approval-card.resolved-approved { border-color: rgba(92,184,138,0.45); background: rgba(92,184,138,0.06); }
+    .approval-card.resolved-rejected { border-color: rgba(212,114,114,0.45); background: rgba(212,114,114,0.06); }
+
+    .approval-cmd {
+      font-family: var(--font-mono);
+      font-size: 11.8px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      color: #D4DCE6;
+      overflow-x: auto;
+      direction: ltr;
+      text-align: left;
+    }
+
+    .chat-composer {
+      border-top: 1px solid var(--border);
+      padding: 12px 14px;
+      background: var(--bg-nav);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .composer-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 6px 8px;
+    }
+    .composer-box:focus-within {
+      border-color: rgba(79, 168, 160, 0.65);
+    }
+    .composer-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      font-size: 12.5px;
+      color: var(--text-primary);
+      padding: 4px 4px;
+    }
+    .composer-input::placeholder { color: var(--text-muted); }
+
+    .icon-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: var(--radius-sm);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-secondary);
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .icon-btn:hover { background: var(--bg-card); color: var(--text-primary); }
+
+    /* Ops log rows */
+    .ops-row {
+      background: #171B22;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 9px 11px;
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .ops-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ops-msg {
+      color: #D2DAE4;
+      line-height: 1.5;
+    }
+    .ops-sub {
+      color: var(--text-muted);
+      font-size: 10.5px;
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    /* Right preview browser mockup */
+    .preview-body {
+      flex: 1;
+      padding: 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .mini-browser {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 360px;
+    }
+    .mini-browser-bar {
+      height: 38px;
+      background: var(--bg-nav);
+      border-bottom: 1px solid var(--border);
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .url-pill {
+      flex: 1;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 3px 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      direction: ltr;
+      text-align: left;
+    }
+
+    /* Diff viewer */
+    .diff-box {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.65;
+      direction: ltr;
+      text-align: left;
+    }
+    .diff-line {
+      display: flex;
+      padding: 0 10px;
+      white-space: pre;
+      overflow-x: auto;
+    }
+    .diff-num {
+      width: 34px;
+      min-width: 34px;
+      color: var(--text-muted);
+      user-select: none;
+      text-align: right;
+      padding-right: 10px;
+    }
+    .diff-add { background: var(--diff-add-bg); color: var(--diff-add-text); }
+    .diff-del { background: var(--diff-del-bg); color: var(--diff-del-text); }
+    .diff-ctx { color: #B8C2CF; }
+
+    /* SCREEN 2: Live Browser */
+    .browser-toolbar {
+      min-height: 50px;
+      background: var(--bg-nav);
+      border-bottom: 1px solid var(--border);
+      padding: 6px 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .takeover-banner {
+      display: none;
+      background: rgba(212, 163, 89, 0.14);
+      border-bottom: 1px solid rgba(212, 163, 89, 0.42);
+      padding: 8px 16px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      color: #E8C98F;
+      font-size: 12.2px;
+    }
+    .takeover-banner.active { display: flex; }
+
+    .browser-workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .browser-viewport {
+      flex: 1;
+      min-width: 0;
+      padding: 16px;
+      overflow-y: auto;
+      background: #101318;
+      display: flex;
+      flex-direction: column;
+    }
+    .gh-mock {
+      background: #151920;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+    }
+    .gh-mock.takeover-ring {
+      border-color: rgba(212, 163, 89, 0.65);
+      box-shadow: inset 0 0 0 1px rgba(212, 163, 89, 0.25);
+    }
+    .gh-header {
+      background: #181C24;
+      border-bottom: 1px solid var(--border);
+      padding: 12px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .gh-body {
+      padding: 18px;
+      display: grid;
+      grid-template-columns: 1fr 240px;
+      gap: 18px;
+    }
+    .gh-file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 12px;
+      gap: 10px;
+    }
+    .gh-file-row:last-child { border-bottom: none; }
+    .gh-file-row:hover { background: rgba(255,255,255,0.02); }
+
+    .browser-strip {
+      width: 280px;
+      min-width: 280px;
+      background: var(--bg-nav);
+      border-inline-start: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      transition: width 0.2s ease;
+    }
+    .browser-strip.collapsed {
+      width: 0;
+      min-width: 0;
+      overflow: hidden;
+      border-inline-start: none;
+    }
+
+    /* SCREEN 3: Coding Workspace */
+    .ide-layout {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .ide-sidebar {
+      width: 240px;
+      min-width: 240px;
+      background: var(--bg-nav);
+      border-inline-end: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+    }
+    .ide-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .ide-editor-wrap {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      background: #13171D;
+      padding: 12px 14px;
+    }
+    .ide-terminal {
+      height: 220px;
+      min-height: 220px;
+      background: #101318;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+    }
+    .file-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      text-align: start;
+      transition: background 0.12s ease;
+    }
+    .file-item:hover { background: var(--bg-card); color: var(--text-primary); }
+    .file-item.active { background: var(--accent-teal-bg); color: var(--text-primary); }
+    .git-badge { font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; }
+    .git-m { color: var(--accent-amber); }
+    .git-a { color: var(--accent-green); }
+    .git-u { color: var(--text-muted); }
+
+    .ide-tabbar {
+      height: 40px;
+      min-height: 40px;
+      background: var(--bg-nav);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      gap: 8px;
+    }
+    .ide-tab {
+      height: 40px;
+      padding: 0 12px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      border-bottom: 2px solid transparent;
+    }
+    .ide-tab.active {
+      color: var(--text-primary);
+      border-bottom-color: var(--accent-teal);
+      background: rgba(255,255,255,0.02);
+    }
+
+    .diff-split {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      direction: ltr;
+    }
+
+    .term-log {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 14px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.6;
+      color: #C7D0DC;
+      direction: ltr;
+      text-align: left;
+    }
+    .term-input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      border-top: 1px solid var(--border-subtle);
+      background: #14181F;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      direction: ltr;
+    }
+
+    /* SCREEN 4: Agents & Missions */
+    .page-pad {
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .hierarchy-stage {
+      background: #161A21;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 22px 18px 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .node-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 12px 14px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .node-card:hover { border-color: #424C5C; }
+    .node-card.selected { border-color: var(--accent-teal); background: #212832; }
+    .node-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      width: 100%;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th {
+      text-align: start;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    td {
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 12.2px;
+      color: var(--text-secondary);
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+
+    /* SCREEN 5: Budget & System */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .two-col {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 14px;
+    }
+    .gauge-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .progress-track {
+      width: 100%;
+      height: 6px;
+      background: #272D37;
+      border-radius: 99px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: var(--accent-teal);
+    }
+
+    /* SCREEN 6: Settings */
+    .settings-layout {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .settings-nav {
+      width: 220px;
+      min-width: 220px;
+      background: var(--bg-nav);
+      border-inline-end: 1px solid var(--border);
+      padding: 16px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .settings-tab {
+      width: 100%;
+      padding: 8px 11px;
+      border-radius: var(--radius-md);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      text-align: start;
+      transition: all 0.14s ease;
+    }
+    .settings-tab:hover { background: var(--bg-card); color: var(--text-primary); }
+    .settings-tab.active { background: var(--accent-teal-bg); color: var(--accent-teal); }
+
+    .settings-content {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .key-row {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 10px 13px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .key-row.disabled { opacity: 0.55; }
+
+    /* FRAME 7: Components & Variables */
+    .swatch-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+      gap: 10px;
+    }
+    .swatch-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      cursor: pointer;
+      transition: border-color 0.15s ease, transform 0.12s ease;
+    }
+    .swatch-card:hover { border-color: var(--accent-teal); transform: translateY(-1px); }
+    .swatch-color {
+      height: 52px;
+      border-bottom: 1px solid var(--border);
+    }
+    .swatch-meta {
+      padding: 8px 10px;
+      direction: ltr;
+      text-align: left;
+    }
+    .shimmer {
+      height: 12px;
+      border-radius: 6px;
+      background: linear-gradient(90deg, #21262F 25%, #2B323D 50%, #21262F 75%);
+      background-size: 200% 100%;
+      animation: shimmer 1.6s infinite;
+    }
+    @keyframes shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      inset-inline-end: 20px;
+      background: #232934;
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+      padding: 9px 14px;
+      border-radius: var(--radius-md);
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      box-shadow: 0 10px 28px rgba(8, 10, 14, 0.65);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: all 0.2s ease;
+      z-index: 120;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(10, 12, 16, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 110;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 680px;
+      max-height: 82vh;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+    }
+    .modal-head {
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .modal-body {
+      padding: 16px;
+      overflow-y: auto;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: #C9D3DF;
+      background: var(--bg-input);
+      direction: ltr;
+      text-align: left;
+    }
+
+    /* Slider */
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 5px;
+      border-radius: 99px;
+      background: #2C333F;
+      outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--accent-teal);
+      border: 2px solid var(--bg-card);
+      cursor: pointer;
+    }
+
+    /* Responsive adjustments */
+    @media (max-width: 1120px) {
+      .kpi-grid, .node-grid, .gauge-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .two-col, .gh-body, .diff-split { grid-template-columns: 1fr; }
+      .frame-wrapper { height: auto; min-height: 760px; }
+    }
+    @media (max-width: 820px) {
+      .split-layout, .ide-layout, .settings-layout, .browser-workspace { flex-direction: column; }
+      .cc-left, .ide-sidebar, .settings-nav, .browser-strip {
+        width: 100%;
+        min-width: 0;
+        border-inline-end: none;
+        border-inline-start: none;
+        border-bottom: 1px solid var(--border);
+      }
+      .kpi-grid, .node-grid, .gauge-grid { grid-template-columns: 1fr; }
+      .stage { padding: 8px; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- نوار بالایی جابه‌جایی فریم‌ها (Figma Preview Frame Bar) -->
+  <div class="meta-bar">
+    <div class="meta-left">
+      <div class="meta-brand">
+        <span style="color:var(--accent-teal)">◈</span>
+        <span class="mono-ltr">agent-core</span>
+        <span class="meta-badge">1440×900 · تم تیره گرم</span>
+      </div>
+      <div class="meta-tabs" id="metaTabs">
+        <button class="meta-tab active" data-screen="command">۱ · مرکز فرماندهی</button>
+        <button class="meta-tab" data-screen="browser">۲ · مرورگر زنده</button>
+        <button class="meta-tab" data-screen="coding">۳ · محیط کدنویسی</button>
+        <button class="meta-tab" data-screen="agents">۴ · عامل‌ها و مأموریت‌ها</button>
+        <button class="meta-tab" data-screen="budget">۵ · بودجه و سیستم</button>
+        <button class="meta-tab" data-screen="settings">۶ · تنظیمات</button>
+        <button class="meta-tab" data-screen="tokens">۷ · کامپوننت‌ها و متغیرها</button>
+      </div>
+    </div>
+    <div class="meta-right">
+      <button class="meta-btn" id="rtlToggleBtn" title="تغییر جهت راست‌به‌چپ / چپ‌به‌راست">
+        <span id="rtlToggleLabel">چپ‌به‌راست (LTR)</span>
+      </button>
+      <button class="meta-btn meta-btn-teal" id="exportJsonBtn">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+        کپی JSON متغیرهای فیگما
+      </button>
+    </div>
+  </div>
+
+  <!-- Stage -->
+  <div class="stage">
+    <div class="frame-wrapper" id="appFrame">
+
+      <!-- نوار وضعیت ثابت بالایی (48px) -->
+      <header class="app-topbar">
+        <div class="topbar-brand-cell">
+          <div class="brand-mark" title="ایستگاه کاری agent-core">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+              <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>
+            </svg>
+          </div>
+        </div>
+
+        <div class="status-pills">
+          <div class="status-pill" id="apiStatusPill" title="وضعیت زنده API از GET /v1/health">
+            <span class="dot dot-amber" id="apiStatusDot"></span>
+            <span id="apiStatusText">API · <strong>در حال بررسی…</strong> (<span class="mono-ltr">8430</span>)</span>
+          </div>
+          <div class="status-pill interactive" onclick="switchScreen('browser')" title="باز کردن مرورگر زنده">
+            <span class="dot dot-teal"></span>
+            <span>مرورگر · <strong>noVNC</strong> (<span class="mono-ltr">6080</span>)</span>
+          </div>
+          <div class="status-pill interactive" onclick="openSettingsSubTab('channels')" title="تنظیمات کانال تلگرام">
+            <span class="dot dot-amber"></span>
+            <span>تلگرام · <strong>پیش‌نمایش</strong></span>
+          </div>
+          <button class="status-pill interactive" id="computeTogglePill" title="تغییر بین داکر محلی و Colab GPU">
+            <span class="dot dot-teal" id="computeDot"></span>
+            <span id="computeLabel">محاسبات · <strong>داکر محلی</strong></span>
+          </button>
+          <div class="status-pill interactive" onclick="switchScreen('budget')" title="مشاهده بودجه و محدودیت نرخ">
+            <span>بودجه · <strong class="mono-ltr" id="budgetPillText">—</strong></span>
+            <span class="mini-progress"><span class="mini-progress-fill" id="budgetPillFill" style="width:0%"></span></span>
+          </div>
+
+          <div class="dropdown-wrap">
+            <button class="status-pill interactive" id="activeKeyBtn">
+              <span class="dot dot-green" id="activeKeyDot"></span>
+              <span id="activeKeyLabel">کلیدها · <strong>—</strong></span>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <div class="dropdown-menu" id="activeKeyMenu"></div>
+          </div>
+        </div>
+
+        <button class="pause-all-btn" id="pauseAllBtn">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+          <span id="pauseAllText">توقف همه</span>
+        </button>
+      </header>
+
+      <!-- بنر توقف اضطراری -->
+      <div class="paused-banner" id="pausedBanner">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="dot dot-coral"></span>
+          <span><strong>توقف اضطراری (پیش‌نمایش محلی) فعال است</strong> — نمایشی: توقف سراسری در API وجود ندارد و فقط پوستهٔ نمایشی متوقف شده است.</span>
+        </div>
+        <button class="btn btn-sm btn-green" onclick="togglePauseAll()">ادامه عملیات</button>
+      </div>
+
+      <!-- بدنه ثابت: نوار کناری + صفحه فعال -->
+      <div class="app-body">
+        <!-- نوار ناوبری باریک کناری (64px) -->
+        <nav class="nav-rail" aria-label="ناوبری اصلی">
+          <div class="rail-group">
+            <button class="rail-btn active" data-screen="command" data-tooltip="مرکز فرماندهی">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            </button>
+            <button class="rail-btn" data-screen="browser" data-tooltip="مرورگر زنده">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+            </button>
+            <button class="rail-btn" data-screen="coding" data-tooltip="محیط کدنویسی">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            </button>
+            <button class="rail-btn" data-screen="agents" data-tooltip="عامل‌ها و مأموریت‌ها">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="3" width="6" height="5" rx="1.5"/><rect x="3" y="16" width="6" height="5" rx="1.5"/><rect x="15" y="16" width="6" height="5" rx="1.5"/><path d="M12 8v4M6 16v-2a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v2"/></svg>
+            </button>
+            <button class="rail-btn" data-screen="budget" data-tooltip="بودجه و سیستم">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/></svg>
+            </button>
+            <button class="rail-btn" data-screen="settings" data-tooltip="تنظیمات">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            </button>
+          </div>
+
+          <div class="rail-group">
+            <button class="rail-btn" data-screen="tokens" data-tooltip="کامپوننت‌ها و متغیرها (فریم ۷)">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><circle cx="17.5" cy="17.5" r="3.5"/></svg>
+            </button>
+          </div>
+        </nav>
+
+        <!-- بخش محتوای اصلی -->
+        <main class="main-area">
+
+          <!-- ==================== صفحه ۱: مرکز فرماندهی ==================== -->
+          <section class="screen active" id="screen-command">
+            <div class="split-layout">
+              <!-- ستون چت دوگانه (45%) -->
+              <div class="cc-left">
+                <div class="pane-header">
+                  <div class="segmented">
+                    <button class="seg-btn active" data-chat-tab="persona">گفت‌وگوی دستیار</button>
+                    <button class="seg-btn" data-chat-tab="ops">
+                      <span>عملیات و خطاها</span>
+                      <span class="chip chip-amber" style="padding:1px 6px;font-size:10px;">۲ اعلان</span>
+                    </button>
+                  </div>
+                  <span class="chip chip-teal"><span class="dot dot-teal"></span>فرمانده</span>
+                </div>
+
+                <!-- تب گفت‌وگوی دستیار -->
+                <div class="chat-scroll" id="chatPersonaView">
+                  <div class="msg-row user">
+                    <div class="msg-meta">شما · ۰۸:۴۲</div>
+                    <div class="bubble bubble-user">
+                      منطق زمان‌بندی <span class="mono-ltr">rate_limiter.py</span> را بررسی کن، تست‌های واحد را برای دوره خنک‌سازی <span class="mono-ltr">HTTP 429</span> به‌روزرسانی کن و قبل از push دستور <span class="mono-ltr">pytest</span> را اجرا کن.
+                    </div>
+                  </div>
+
+                  <div class="msg-row assistant">
+                    <div class="msg-meta">agent-core · ۰۸:۴۲ · <span class="mono-ltr">gemini-3.5-flash-lite</span></div>
+                    <div class="bubble bubble-assistant">
+                      بسیار خوب. بازه تلاش مجدد را بررسی کردم؛ در حال حاضر وقتی کلید جمینای به خطای <span class="mono-ltr">HTTP 429</span> می‌خورد، به‌جای چرخش خودکار به کلید سالم بعدی، صرفاً با تأخیر خطی صبر می‌کند. تیم را برای اصلاح و راستی‌آزمایی آن مأمور کرده‌ام.
+                    </div>
+                  </div>
+
+                  <!-- کارت‌های پیشرفت درون خطی -->
+                  <div class="step-card">
+                    <div class="step-card-left">
+                      <span class="spinner-dot"></span>
+                      <span><strong style="color:var(--text-primary)">پژوهشگر</strong> در حال بررسی مستندات هدر تطبیقی <span class="mono-ltr">Retry-After</span> است…</span>
+                    </div>
+                    <span class="mono-ltr" style="font-size:10.5px;color:var(--text-muted)">1.4s</span>
+                  </div>
+
+                  <div class="step-card">
+                    <div class="step-card-left">
+                      <span class="dot dot-green"></span>
+                      <span><strong style="color:var(--text-primary)">برنامه‌نویس</strong> ۲ فایل را به‌روزرسانی کرد — در انتظار بررسی شما</span>
+                    </div>
+                    <button class="btn btn-sm" onclick="switchRightPreview('diff')">مشاهده تفاوت</button>
+                  </div>
+
+                  <!-- کارت تأیید تعاملی -->
+                  <div class="approval-card" id="approvalCard">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <span class="chip chip-amber" id="approvalBadge">پیش‌نمایش · بدون تأییدیهٔ زنده</span>
+                      <span style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:4px;">
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                        اطلاعات محرمانه خودکار پنهان می‌شوند
+                      </span>
+                    </div>
+                    <div style="font-weight:600;font-size:12.8px;color:var(--text-primary);">
+                      اجرای دستور ترمینال در فضای کاری
+                    </div>
+                    <div class="approval-cmd" id="approvalCmdDisplay">git status &amp;&amp; pytest tests/unit/</div>
+                    <input type="text" class="input mono-ltr" id="approvalCmdEdit" value="git status && pytest tests/unit/" style="display:none;font-size:11.8px;text-align:left;" />
+                    <div id="approvalActions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <button class="btn btn-sm btn-teal" id="approveBtn">تأیید</button>
+                      <button class="btn btn-sm" id="editApproveBtn">ویرایش</button>
+                      <button class="btn btn-sm btn-coral" id="rejectBtn">رد</button>
+                    </div>
+                    <div id="approvalOutcome" style="display:none;font-size:11.5px;color:var(--text-secondary);"></div>
+                  </div>
+                </div>
+
+                <!-- تب عملیات و خطاها -->
+                <div class="chat-scroll" id="chatOpsView" style="display:none;">
+                  <div id="opsPreviewNote" style="font-size:11.5px;color:var(--text-secondary);">رویدادهای نمایشی — پس از اتصال از <span class="mono-ltr">GET /v1/events</span> خوانده می‌شوند.</div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;">
+                    <button class="btn btn-sm ops-filter active" data-level="ALL" style="border-color:var(--accent-teal);color:var(--text-primary)">همه (۵)</button>
+                    <button class="btn btn-sm ops-filter" data-level="INFO">اطلاعات</button>
+                    <button class="btn btn-sm ops-filter" data-level="WARN">هشدار</button>
+                    <button class="btn btn-sm ops-filter" data-level="ERROR">خطا</button>
+                  </div>
+                  <div id="opsLogList" style="display:flex;flex-direction:column;gap:8px;"></div>
+                </div>
+
+                <!-- نوار ارسال پیام -->
+                <div class="chat-composer">
+                  <div class="composer-box">
+                    <button class="icon-btn" title="پیوست فایل" onclick="showToast('پنجره انتخاب فایل پیوست باز شد')">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    </button>
+                    <input type="text" class="composer-input" id="chatInput" placeholder="به agent-core پیام دهید یا مأموریت جدیدی شروع کنید…" />
+                    <button class="icon-btn" id="voiceBtn" title="ورودی صوتی / توقف">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/></svg>
+                    </button>
+                    <button class="btn btn-sm btn-teal" id="sendChatBtn" style="padding:5px 10px;" title="ارسال پیام">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- ستون پیش‌نمایش زنده (55%) -->
+              <div class="cc-right">
+                <div class="pane-header">
+                  <div class="segmented">
+                    <button class="seg-btn active" data-preview-tab="browser">مرورگر زنده</button>
+                    <button class="seg-btn" data-preview-tab="diff">کد و تفاوت‌ها</button>
+                    <button class="seg-btn" data-preview-tab="agents">عامل‌های فعال</button>
+                  </div>
+                  <button class="btn btn-sm" onclick="switchScreen('browser')">
+                    نمای تمام‌صفحه
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                  </button>
+                </div>
+
+                <!-- پیش‌نمایش: مرورگر زنده -->
+                <div class="preview-body" id="previewBrowserView">
+                  <div class="mini-browser">
+                    <div class="mini-browser-bar">
+                      <span class="dot dot-green"></span>
+                      <div class="url-pill">https://github.com/shervinadams161-alt/agent-core-</div>
+                      <span class="chip chip-green mono-ltr" style="font-size:10px;">HTTPS</span>
+                    </div>
+                    <div style="padding:16px;flex:1;display:flex;flex-direction:column;gap:12px;background:#151920;">
+                      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                        <div style="display:flex;align-items:center;gap:8px;">
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9AA4B2" stroke-width="1.8"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
+                          <span class="mono-ltr" style="font-size:12.5px;color:var(--text-primary)">shervinadams161-alt / <strong>agent-core-</strong></span>
+                        </div>
+                        <span class="chip chip-muted mono-ltr">main</span>
+                      </div>
+                      <div style="border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden;">
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📁 core/routing</span><span style="color:var(--text-muted)">افزودن چرخش خودکار کلید · ۶ دقیقه پیش</span></div>
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📁 workspace_data/projects</span><span style="color:var(--text-muted)">پیکربندی مانت ایزوله · ۲ ساعت پیش</span></div>
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📄 rate_limiter.py</span><span style="color:var(--text-muted)">زمان‌بندی تطبیقی خطای ۴۲۹ · ۳ دقیقه پیش</span></div>
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📄 README.md</span><span style="color:var(--text-muted)">مستندات پورت noVNC 6080 · دیروز</span></div>
+                      </div>
+                      <div style="margin-top:auto;display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text-muted);padding-top:8px;border-top:1px solid var(--border-subtle);">
+                        <span>نمایشگر ریموت کرومیوم · <span class="mono-ltr">noVNC :6080</span></span>
+                        <span style="color:var(--accent-teal)">● پخش زنده ۲۴ فریم بر ثانیه</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- پیش‌نمایش: کد و تفاوت‌ها -->
+                <div class="preview-body" id="previewDiffView" style="display:none;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                    <span class="mono-ltr" style="font-size:12px;color:var(--text-primary)">workspace_data/projects/agent-core/rate_limiter.py</span>
+                    <div style="display:flex;gap:6px;">
+                      <span class="chip chip-green mono-ltr">+12</span>
+                      <span class="chip chip-coral mono-ltr">-4</span>
+                    </div>
+                  </div>
+                  <div class="diff-box">
+                    <div class="diff-line diff-ctx"><span class="diff-num">41</span>  def handle_throttle(self, key_id: str, retry_after: int = 24):</div>
+                    <div class="diff-line diff-del"><span class="diff-num">42</span>-     self.interval_ms = min(self.interval_ms * 2, 5000)</div>
+                    <div class="diff-line diff-del"><span class="diff-num">43</span>-     return {"action": "sleep", "seconds": retry_after}</div>
+                    <div class="diff-line diff-add"><span class="diff-num">42</span>+     self.interval_ms = 1000  # Adaptive throttle pacing</div>
+                    <div class="diff-line diff-add"><span class="diff-num">43</span>+     next_key = self.pool.mark_cooldown(key_id, seconds=retry_after)</div>
+                    <div class="diff-line diff-add"><span class="diff-num">44</span>+     if next_key:</div>
+                    <div class="diff-line diff-add"><span class="diff-num">45</span>+         self.log.warn(f"Switched {key_id} -&gt; {next_key} · {retry_after}s cooldown")</div>
+                    <div class="diff-line diff-add"><span class="diff-num">46</span>+         return {"action": "rotate", "active_key": next_key}</div>
+                    <div class="diff-line diff-ctx"><span class="diff-num">47</span>      return {"action": "sleep", "seconds": retry_after}</div>
+                  </div>
+                  <div style="display:flex;justify-content:flex-end;">
+                    <button class="btn btn-sm" onclick="switchScreen('coding')">باز کردن محیط کدنویسی</button>
+                  </div>
+                </div>
+
+                <!-- پیش‌نمایش: عامل‌های فعال -->
+                <div class="preview-body" id="previewAgentsView" style="display:none;">
+                  <div class="card" style="display:flex;align-items:center;justify-content:space-between;">
+                    <div>
+                      <div style="font-weight:600;font-size:12.5px;">دستیار اصلی (فرمانده)</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);">هماهنگی اصلاح خطای ۴۲۹ و تأیید تست‌ها</div>
+                    </div>
+                    <span class="chip chip-teal">فعال</span>
+                  </div>
+                  <div class="card" style="display:flex;align-items:center;justify-content:space-between;">
+                    <div>
+                      <div style="font-weight:600;font-size:12.5px;">پژوهشگر</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);">جست‌وجو در مستندات هدر <span class="mono-ltr">Retry-After</span> جمینای</div>
+                    </div>
+                    <span class="chip chip-amber">مشغول</span>
+                  </div>
+                  <div class="card" style="display:flex;align-items:center;justify-content:space-between;">
+                    <div>
+                      <div style="font-weight:600;font-size:12.5px;">برنامه‌نویس</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);">فایل‌های <span class="mono-ltr">rate_limiter.py</span> و تست واحد را به‌روز کرد</div>
+                    </div>
+                    <span class="chip chip-green">آماده</span>
+                  </div>
+                  <div class="card" style="display:flex;align-items:center;justify-content:space-between;">
+                    <div>
+                      <div style="font-weight:600;font-size:12.5px;">ناظر</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);">در حال بازبینی تغییرات برای جلوگیری از نشت کلید</div>
+                    </div>
+                    <span class="chip chip-teal">مشغول</span>
+                  </div>
+                  <div class="card" style="display:flex;align-items:center;justify-content:space-between;">
+                    <div>
+                      <div style="font-weight:600;font-size:12.5px;">تحلیلگر</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);">در انتظار شفاف‌سازی سقف انتقال به <span class="mono-ltr">Colab GPU</span></div>
+                    </div>
+                    <span class="chip chip-violet">در انتظار شفاف‌سازی</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== صفحه ۲: مرورگر زنده ==================== -->
+          <section class="screen" id="screen-browser">
+            <div class="browser-toolbar">
+              <button class="icon-btn" title="بازگشت" onclick="showToast('بازگشت به صفحه قبل')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg></button>
+              <button class="icon-btn" title="جلو" onclick="showToast('رفتن به صفحه بعد')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg></button>
+              <button class="icon-btn" title="بارگذاری مجدد" onclick="showToast('تب کرومیوم ریموت بارگذاری مجدد شد')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
+              <input class="input mono-ltr" style="flex:1;min-width:200px;font-size:11.5px;padding:5px 10px;text-align:left;" value="https://github.com/shervinadams161-alt/agent-core-" readonly />
+              <span class="chip chip-green"><span class="mono-ltr">HTTPS</span> · مجاز</span>
+              <span class="chip chip-muted">پروفایل ذخیره‌شده (کوکی‌های ماندگار)</span>
+              <button class="btn btn-sm" id="screenshotBtn" title="ثبت اسکرین‌شات">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                اسکرین‌شات
+              </button>
+              <a class="btn btn-sm btn-teal" id="novncLiveLink" href="http://127.0.0.1:6080/vnc.html" target="_blank" rel="noopener noreferrer">noVNC زنده (6080)</a>
+              <button class="btn btn-sm btn-amber-outline" id="takeoverToggleBtn">کنترل دستی (ورود / تأیید دومرحله‌ای)</button>
+              <button class="icon-btn" id="toggleStripBtn" title="باز و بسته کردن پنل تاریخچه اقدامات">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+              </button>
+            </div>
+
+            <!-- بنر حالت کنترل دستی -->
+            <div class="takeover-banner" id="takeoverBanner">
+              <div style="display:flex;align-items:center;gap:9px;">
+                <span class="dot dot-amber"></span>
+                <span><strong>متوقف‌شده برای ورود کاربر</strong> — مستقیماً با مرورگر پایین کار کنید و سپس ادامه را بزنید.</span>
+              </div>
+              <button class="btn btn-sm btn-green" id="resumeAssistantBtn">ادامه کار دستیار</button>
+            </div>
+
+            <div class="browser-workspace">
+              <div class="browser-viewport">
+                <div class="gh-mock" id="ghMockFrame">
+                  <div class="gh-header">
+                    <div style="display:flex;align-items:center;gap:10px;">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#E3E7ED" stroke-width="1.7"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
+                      <span class="mono-ltr" style="font-size:13.5px;">shervinadams161-alt / <strong style="color:var(--text-primary)">agent-core-</strong></span>
+                      <span class="chip chip-muted">خصوصی</span>
+                    </div>
+                    <div style="display:flex;gap:8px;">
+                      <span class="chip chip-muted mono-ltr">★ 14</span>
+                      <span class="chip chip-muted mono-ltr">⑂ 3</span>
+                      <span class="chip chip-teal">شاخه: <span class="mono-ltr">main</span></span>
+                    </div>
+                  </div>
+                  <div class="gh-body">
+                    <div style="display:flex;flex-direction:column;gap:14px;">
+                      <div style="border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden;">
+                        <div style="background:#1B2029;padding:8px 12px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;font-size:11.5px;flex-wrap:wrap;gap:8px;">
+                          <span style="color:var(--text-primary)"><strong>shervin</strong> · بهینه‌سازی زمان‌بندی ۴۲۹ و چرخش کلیدها</span>
+                          <span class="mono-ltr" style="color:var(--text-muted)">8c4f1a9 · 6m ago</span>
+                        </div>
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📁 agent/</span><span style="color:var(--text-muted)">افزودن سلسله‌مراتب فرمانده</span><span style="color:var(--text-muted)">۲ ساعت پیش</span></div>
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📁 core/routing/</span><span style="color:var(--text-muted)">چرخش خودکار در دوره خنک‌سازی</span><span style="color:var(--text-muted)">۶ دقیقه پیش</span></div>
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📁 tests/unit/</span><span style="color:var(--text-muted)">افزودن <span class="mono-ltr">test_rate_limiter.py</span></span><span style="color:var(--text-muted)">۴ دقیقه پیش</span></div>
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📄 docker-compose.yml</span><span style="color:var(--text-muted)">تعریف پورت‌های <span class="mono-ltr">8430</span> و <span class="mono-ltr">6080</span></span><span style="color:var(--text-muted)">دیروز</span></div>
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📄 rate_limiter.py</span><span style="color:var(--text-muted)">تنظیم بازه <span class="mono-ltr">1000ms</span> هنگام محدودیت</span><span style="color:var(--text-muted)">۶ دقیقه پیش</span></div>
+                        <div class="gh-file-row"><span class="mono-ltr" style="color:var(--text-primary)">📄 README.md</span><span style="color:var(--text-muted)">یادداشت‌های معماری پنل کنترل</span><span style="color:var(--text-muted)">دیروز</span></div>
+                      </div>
+
+                      <div class="card" style="background:#171B22;">
+                        <div class="mono-ltr" style="font-size:12px;font-weight:600;margin-bottom:8px;color:var(--text-primary);">README.md</div>
+                        <h3 class="mono-ltr" style="font-size:15px;font-weight:600;margin-bottom:6px;">agent-core</h3>
+                        <p style="font-size:12.2px;color:var(--text-secondary);line-height:1.7;">
+                          ایستگاه کاری هوشمند و محلی با مرورگر کرومیوم ایزوله (<span class="mono-ltr">noVNC :6080</span>)، پروفایل کوکی ماندگار، چرخش خودکار کلیدهای جمینای، دروازه‌های تأیید انسانی و انتقال اختیاری پردازش‌های سنگین به <span class="mono-ltr">Google Colab GPU</span>.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div style="display:flex;flex-direction:column;gap:12px;">
+                      <div class="card" style="padding:12px;background:#181C24;">
+                        <div style="font-size:11.5px;font-weight:600;color:var(--text-primary);margin-bottom:6px;">درباره مخزن</div>
+                        <p style="font-size:11.5px;color:var(--text-secondary);line-height:1.6;">پنل هماهنگی چندعاملی با ایزوله‌سازی سخت‌گیرانه فضای کاری و مدیریت هوشمند محدودیت نرخ.</p>
+                      </div>
+                      <div class="card" style="padding:12px;background:#181C24;">
+                        <div style="font-size:11.5px;font-weight:600;color:var(--text-primary);margin-bottom:6px;">زبان‌های برنامه‌نویسی</div>
+                        <div class="progress-track" style="margin-bottom:6px;"><div class="progress-fill" style="width:76%;"></div></div>
+                        <div style="font-size:11px;color:var(--text-secondary);display:flex;justify-content:space-between;"><span class="mono-ltr">Python 76%</span><span class="mono-ltr">TypeScript 24%</span></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- پنل کناری جمع‌شونده: اقدامات اخیر مرورگر -->
+              <aside class="browser-strip" id="browserStrip">
+                <div class="pane-header" style="height:44px;min-height:44px;">
+                  <span style="font-weight:600;font-size:12px;">اقدامات اخیر مرورگر</span>
+                  <span class="chip chip-muted" id="actionsCount">۴</span>
+                </div>
+                <div id="browserActionsList" style="padding:12px;display:flex;flex-direction:column;gap:10px;overflow-y:auto;"></div>
+              </aside>
+            </div>
+          </section>
+
+          <!-- ==================== صفحه ۳: محیط کدنویسی ==================== -->
+          <section class="screen" id="screen-coding">
+            <div class="ide-layout">
+              <aside class="ide-sidebar">
+                <div style="padding:10px 12px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:6px;">
+                  <div class="chip chip-amber" style="align-self:flex-start;font-size:10.5px;">
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                    فقط‌خواندنی / سندباکس
+                  </div>
+                  <div class="mono-ltr" style="font-size:10.5px;color:var(--text-muted);">workspace_data/projects/</div>
+                </div>
+                <div style="padding:8px 0;" id="fileExplorerList"></div>
+              </aside>
+
+              <div class="ide-main">
+                <div class="ide-tabbar">
+                  <div style="display:flex;align-items:center;height:100%;" id="editorTabs"></div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <button class="btn btn-sm" id="gitStatusBtn">وضعیت Git</button>
+                    <button class="btn btn-sm" id="gitDiffToggleBtn">تفاوت Git</button>
+                    <button class="btn btn-sm btn-teal" id="saveFileBtn">ذخیره</button>
+                    <button class="chip chip-teal" id="ideRunTargetChip" style="cursor:pointer;" onclick="toggleCompute()">اجرا روی: محلی</button>
+                  </div>
+                </div>
+
+                <div class="ide-editor-wrap" id="ideEditorWrap"></div>
+
+                <div class="ide-terminal">
+                  <div style="height:34px;min-height:34px;border-bottom:1px solid var(--border-subtle);padding:0 12px;display:flex;align-items:center;justify-content:space-between;background:#14181F;">
+                    <div style="display:flex;align-items:center;gap:8px;font-size:11.5px;font-weight:500;">
+                      <span style="color:var(--text-primary)">ترمینال ایزوله</span>
+                      <span class="chip chip-muted" style="font-size:10px;">مهلت زمانی: ۶۰ ثانیه</span>
+                      <span class="chip chip-teal" id="terminalEnvBadge" style="font-size:10px;">سندباکس محلی</span>
+                    </div>
+                    <button class="btn btn-sm" style="padding:2px 8px;font-size:10.5px;" onclick="clearTerminal()">پاک کردن</button>
+                  </div>
+                  <div class="term-log" id="terminalOutput"></div>
+                  <div class="term-input-row">
+                    <span style="color:var(--accent-teal)">agent@sandbox:~/projects$</span>
+                    <input type="text" id="terminalInput" style="flex:1;background:transparent;border:none;outline:none;color:var(--text-primary);font-family:var(--font-mono);font-size:11.5px;direction:ltr;text-align:left;" placeholder="دستور بنویسید (مثال: help, git status, pytest tests/unit/, ls)" />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== صفحه ۴: عامل‌ها و مأموریت‌ها ==================== -->
+          <section class="screen" id="screen-agents">
+            <div class="page-pad">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+                <div>
+                  <h2 style="font-size:16px;font-weight:600;">عامل‌ها و مأموریت‌ها</h2>
+                  <p style="font-size:12px;color:var(--text-secondary);">ساختار سلسله‌مراتبی، وظایف در حال اجرا و خروجی‌های تأییدشده.</p>
+                <p id="liveAgentsLine" style="font-size:11.5px;color:var(--text-muted);">عامل‌های زنده از API پس از اتصال در تنظیمات نمایش داده می‌شوند.</p>
+                </div>
+                <span class="chip chip-teal" id="selectedAgentChip">انتخاب‌شده: دستیار اصلی (فرمانده)</span>
+              </div>
+
+              <!-- نمودار سلسله‌مراتب -->
+              <div class="hierarchy-stage">
+                <div class="node-card selected" style="width:340px;max-width:100%;" data-agent="commander">
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+                    <span style="font-weight:600;font-size:13px;">دستیار اصلی (فرمانده)</span>
+                    <span class="chip chip-teal">فعال</span>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--text-secondary);">تقسیم کار بین زیرعامل‌های تخصصی و اعمال دروازه‌های تأیید انسانی.</div>
+                </div>
+
+                <svg viewBox="0 0 800 44" style="width:100%;max-width:960px;height:44px;overflow:visible;" aria-hidden="true">
+                  <path d="M400 0 V20 M100 20 H700 M100 20 V44 M300 20 V44 M500 20 V44 M700 20 V44" fill="none" stroke="#36404F" stroke-width="1.5"/>
+                  <circle cx="400" cy="20" r="3" fill="#4FA8A0"/>
+                </svg>
+
+                <div class="node-grid">
+                  <div class="node-card" data-agent="researcher">
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">
+                      <span style="font-weight:600;font-size:12.5px;">پژوهشگر</span>
+                      <span class="chip chip-amber">مشغول</span>
+                    </div>
+                    <div style="font-size:11.5px;color:var(--text-secondary);">در حال جست‌وجو در مستندات</div>
+                    <div class="mono-ltr" style="font-size:10px;color:var(--text-muted);margin-top:6px;">model: gemini-3.5-flash-lite</div>
+                  </div>
+                  <div class="node-card" data-agent="coder">
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">
+                      <span style="font-weight:600;font-size:12.5px;">برنامه‌نویس</span>
+                      <span class="chip chip-green">آماده</span>
+                    </div>
+                    <div style="font-size:11.5px;color:var(--text-secondary);">آماده دریافت دستور جدید</div>
+                    <div class="mono-ltr" style="font-size:10px;color:var(--text-muted);margin-top:6px;">model: gemini-4-hydrogen</div>
+                  </div>
+                  <div class="node-card" data-agent="supervisor">
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">
+                      <span style="font-weight:600;font-size:12.5px;">ناظر</span>
+                      <span class="chip chip-teal">مشغول</span>
+                    </div>
+                    <div style="font-size:11.5px;color:var(--text-secondary);">در حال بازبینی تغییرات کد</div>
+                    <div class="mono-ltr" style="font-size:10px;color:var(--text-muted);margin-top:6px;">model: gemini-4-carbon</div>
+                  </div>
+                  <div class="node-card" data-agent="analyst">
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">
+                      <span style="font-weight:600;font-size:12.5px;">تحلیلگر</span>
+                      <span class="chip chip-violet">در انتظار شفاف‌سازی</span>
+                    </div>
+                    <div style="font-size:11.5px;color:var(--text-secondary);">منتظر پاسخ کاربر برای ادامه</div>
+                    <div class="mono-ltr" style="font-size:10px;color:var(--text-muted);margin-top:6px;">model: gemini-3.5-flash-lite</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- جدول مأموریت‌های فعال -->
+              <div class="card" style="padding:0;overflow:hidden;">
+                <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;">
+                  <span style="font-weight:600;font-size:13px;">مأموریت‌های فعال</span>
+                  <span class="chip chip-muted">پیش‌نمایش · ۳ مأموریت نمونه</span>
+                </div>
+                <div style="overflow-x:auto;">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>نام مأموریت</th>
+                        <th>پیشرفت</th>
+                        <th>گام‌ها</th>
+                        <th>تلاش مجدد</th>
+                        <th>زمان سپری‌شده</th>
+                        <th>خروجی‌ها</th>
+                        <th>عملیات</th>
+                      </tr>
+                    </thead>
+                    <tbody id="missionsTableBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== صفحه ۵: بودجه و سیستم ==================== -->
+          <section class="screen" id="screen-budget">
+            <div class="page-pad">
+              <div>
+                <h2 style="font-size:16px;font-weight:600;">بودجه، محدودیت نرخ و منابع محاسباتی</h2>
+                <p style="font-size:12px;color:var(--text-secondary);">سقف هزینه روزانه، مصرف توکن، زمان‌بندی تطبیقی خطای ۴۲۹ و انتخاب بین سیستم محلی و <span class="mono-ltr">Colab GPU</span>.</p>
+                <div id="budgetPreviewNote" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="chip chip-amber">پیش‌نمایش</span><span style="font-size:11.5px;color:var(--text-secondary);">مقادیر بودجه، تعرفه و منابع میزبان در این حالت نمونه‌اند؛ پس از اتصال با کلید اپراتور، گزارش واقعی بودجه از <span class="mono-ltr">GET /v1/budget/report</span> خوانده می‌شود.</span></div>
+              </div>
+
+              <!-- ۴ کارت شاخص کلیدی -->
+              <div class="kpi-grid">
+                <div class="card">
+                  <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:6px;">هزینه امروز</div>
+                  <div class="mono-ltr" id="kpiCost" style="font-size:20px;font-weight:600;color:var(--text-primary);">$1.42 <span class="mono-ltr" id="kpiCostLimit" style="font-size:12.5px;color:var(--text-muted);">/ $10.00</span></div>
+                  <div class="progress-track" style="margin-top:10px;"><div class="progress-fill" id="kpiCostFill" style="width:14.2%;"></div></div>
+                </div>
+                <div class="card">
+                  <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:6px;">مجموع توکن‌ها</div>
+                  <div class="mono-ltr" id="kpiTokens" style="font-size:20px;font-weight:600;color:var(--text-primary);">128,450</div>
+                  <div id="kpiTokensDetail" style="font-size:11px;color:var(--text-muted);margin-top:8px;">ورودی: ۸۴,۱۲۰ · خروجی: ۲۶,۹۳۰ · کش‌شده: ۱۷,۴۰۰</div>
+                </div>
+                <div class="card">
+                  <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:6px;">رزروهای فعال بودجه</div>
+                  <div style="display:flex;align-items:center;gap:8px;">
+                    <span class="mono-ltr" id="kpiReservations" style="font-size:20px;font-weight:600;color:var(--text-primary);">0</span>
+                    <span class="chip chip-green">✓ بدون قفل</span>
+                  </div>
+                  <div style="font-size:11px;color:var(--text-muted);margin-top:8px;">هیچ رزرو بازی وجود ندارد</div>
+                </div>
+                <div class="card">
+                  <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:6px;">رویدادهای محدودیت نرخ</div>
+                  <div style="display:flex;align-items:center;gap:8px;">
+                    <span class="mono-ltr" style="font-size:20px;font-weight:600;color:var(--text-primary);">3</span>
+                    <span class="chip chip-amber">محدودشده</span>
+                  </div>
+                  <div style="font-size:11px;color:var(--text-muted);margin-top:8px;">همگی با چرخش کلید بازیابی شدند</div>
+                </div>
+              </div>
+
+              <!-- ردیف میانی -->
+              <div class="two-col">
+                <div class="card" style="padding:0;overflow:hidden;">
+                  <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;">
+                    <span style="font-weight:600;font-size:13px;">تعرفه و سهم هزینه مدل‌ها</span>
+                    <span style="font-size:11px;color:var(--text-muted);">به‌ازای هر ۱ میلیون توکن · تعرفه نمونه (endpoint قیمت در API نیست)</span>
+                  </div>
+                  <div style="overflow-x:auto;">
+                    <table>
+                      <thead>
+                        <tr><th>مدل</th><th>ورودی / خروجی</th><th>کش‌شده</th><th>مصرف امروز</th></tr>
+                      </thead>
+                      <tbody id="pricingTableBody">
+                        <tr><td class="mono-ltr" style="color:var(--text-primary)">gemini-4-carbon</td><td class="mono-ltr">$4.00 / $20.00</td><td class="mono-ltr">$0.20</td><td class="mono-ltr" style="color:var(--text-primary)">$0.48</td></tr>
+                        <tr><td class="mono-ltr" style="color:var(--text-primary)">gemini-4-neon</td><td class="mono-ltr">$3.00 / $15.00</td><td class="mono-ltr">—</td><td class="mono-ltr" style="color:var(--text-primary)">$0.14</td></tr>
+                        <tr><td class="mono-ltr" style="color:var(--text-primary)">gemini-4-hydrogen</td><td class="mono-ltr">$1.50 / $7.50</td><td class="mono-ltr">—</td><td class="mono-ltr" style="color:var(--text-primary)">$0.36</td></tr>
+                        <tr><td class="mono-ltr" style="color:var(--text-primary)">gemini-3.5-flash-lite</td><td class="mono-ltr">$0.30 / $2.50</td><td class="mono-ltr">—</td><td class="mono-ltr" style="color:var(--text-primary)">$0.21</td></tr>
+                        <tr><td style="color:var(--text-primary)">مدل‌های کلود (Anthropic)</td><td class="mono-ltr">$3.00 / $15.00</td><td class="mono-ltr">$0.30</td><td class="mono-ltr" style="color:var(--text-primary)">$0.14</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+                    <span style="font-weight:600;font-size:13px;">وضعیت محدودکننده نرخ تطبیقی</span>
+                    <span class="chip chip-teal">فعال</span>
+                  </div>
+                  <div style="display:flex;flex-direction:column;gap:10px;">
+                    <div style="background:var(--bg-input);border:1px solid rgba(212,163,89,0.35);border-radius:var(--radius-md);padding:10px 12px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                        <span class="mono-ltr" style="font-size:12px;color:var(--text-primary)">gemini-4-hydrogen</span>
+                        <span class="chip chip-amber">محدودشده · ۲۴ ثانیه</span>
+                      </div>
+                      <div style="font-size:11px;color:var(--text-secondary);margin-bottom:6px;">فاصله ارسال: <span class="mono-ltr">500 ms → 1000 ms</span> · موفقیت پیاپی: ۰</div>
+                      <div class="progress-track"><div class="progress-fill" style="width:65%;background:var(--accent-amber);"></div></div>
+                    </div>
+
+                    <div style="background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-md);padding:10px 12px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                        <span class="mono-ltr" style="font-size:12px;color:var(--text-primary)">gemini-3.5-flash-lite</span>
+                        <span class="chip chip-green">سالم · ۰ ثانیه</span>
+                      </div>
+                      <div style="font-size:11px;color:var(--text-secondary);margin-bottom:6px;">فاصله ارسال: <span class="mono-ltr">500 ms</span> · موفقیت پیاپی: ۴۲ درخواست</div>
+                      <div class="progress-track"><div class="progress-fill" style="width:100%;background:var(--accent-green);"></div></div>
+                    </div>
+
+                    <div style="background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-md);padding:10px 12px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                        <span class="mono-ltr" style="font-size:12px;color:var(--text-primary)">gemini-4-carbon</span>
+                        <span class="chip chip-green">سالم · ۰ ثانیه</span>
+                      </div>
+                      <div style="font-size:11px;color:var(--text-secondary);margin-bottom:6px;">فاصله ارسال: <span class="mono-ltr">500 ms</span> · موفقیت پیاپی: ۱۱ درخواست</div>
+                      <div class="progress-track"><div class="progress-fill" style="width:100%;background:var(--accent-green);"></div></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- کارت پایین: مقایسه میزبان و کلود -->
+              <div class="card">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+                  <div>
+                    <div style="font-weight:600;font-size:13px;">سوئیچر منابع محلی و ابری</div>
+                    <div style="font-size:11.5px;color:var(--text-secondary);">کارهایی که از ظرفیت سیستم میزبان فراتر روند، به‌صورت خودکار به <span class="mono-ltr">Google Colab GPU</span> منتقل می‌شوند. (نمایشی — endpoint منابع میزبان در API نیست)</div>
+                  </div>
+                  <div class="segmented">
+                    <button class="seg-btn active" id="computeBtnLocal" onclick="setCompute('local')">داکر محلی</button>
+                    <button class="seg-btn" id="computeBtnColab" onclick="setCompute('colab')"><span class="mono-ltr">Colab GPU</span></button>
+                  </div>
+                </div>
+                <div class="gauge-grid">
+                  <div style="background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-md);padding:12px;">
+                    <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:6px;"><span style="color:var(--text-secondary)">CPU میزبان</span><strong class="mono-ltr">34%</strong></div>
+                    <div style="position:relative;" class="progress-track">
+                      <div class="progress-fill" style="width:34%;"></div>
+                      <span title="آستانه انتقال خودکار ۸۰٪" style="position:absolute;top:-2px;left:80%;width:2px;height:10px;background:var(--accent-amber);"></span>
+                    </div>
+                    <div style="font-size:10px;color:var(--text-muted);margin-top:5px;">آستانه انتقال خودکار: ۸۰٪</div>
+                  </div>
+                  <div style="background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-md);padding:12px;">
+                    <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:6px;"><span style="color:var(--text-secondary)">رم آزاد</span><strong class="mono-ltr">6.2 / 16 GB</strong></div>
+                    <div style="position:relative;" class="progress-track">
+                      <div class="progress-fill" style="width:61%;background:var(--accent-amber);"></div>
+                      <span title="آستانه انتقال خودکار ۸۵٪" style="position:absolute;top:-2px;left:85%;width:2px;height:10px;background:var(--accent-coral);"></span>
+                    </div>
+                    <div style="font-size:10px;color:var(--text-muted);margin-top:5px;">۹.۸ گیگابایت مصرف‌شده · ۶.۲ گیگابایت آزاد</div>
+                  </div>
+                  <div style="background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-md);padding:12px;">
+                    <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:6px;"><span style="color:var(--text-secondary)">فضای دیسک</span><strong class="mono-ltr">48 GB آزاد</strong></div>
+                    <div class="progress-track"><div class="progress-fill" style="width:42%;background:var(--accent-green);"></div></div>
+                    <div style="font-size:10px;color:var(--text-muted);margin-top:5px;">فضای ماندگار <span class="mono-ltr">NVMe</span></div>
+                  </div>
+                  <div style="background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-md);padding:12px;">
+                    <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:6px;"><span style="color:var(--text-secondary)">کارت گرافیک</span><strong style="color:var(--accent-violet)">شناسایی نشد</strong></div>
+                    <div class="progress-track"><div class="progress-fill" style="width:0%;background:var(--accent-violet);"></div></div>
+                    <div style="font-size:10px;color:var(--text-muted);margin-top:5px;">کارهای <span class="mono-ltr">CUDA</span> به <span class="mono-ltr">Colab T4/L4</span> می‌روند</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== صفحه ۶: تنظیمات ==================== -->
+          <section class="screen" id="screen-settings">
+            <div class="settings-layout">
+              <aside class="settings-nav">
+                <div style="font-size:10.5px;font-weight:600;color:var(--text-muted);padding:0 11px 6px;">بخش‌های تنظیمات</div>
+                <button class="settings-tab active" data-settings-tab="keys">کلیدهای API</button>
+                <button class="settings-tab" data-settings-tab="routing">مسیریابی مدل</button>
+                <button class="settings-tab" data-settings-tab="persona">شخصیت و حافظه</button>
+                <button class="settings-tab" data-settings-tab="channels">کانال‌ها (تلگرام)</button>
+                <button class="settings-tab" data-settings-tab="docker">داکر و مسیرها</button>
+              </aside>
+
+              <div class="settings-content">
+                <!-- زیرتب: کلیدهای API -->
+                <div id="stab-keys" style="display:flex;flex-direction:column;gap:16px;">
+                  <div class="card">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+                      <div>
+                        <div style="font-weight:600;font-size:13.5px;">استخر چندکلیدی جمینای</div>
+                        <div style="font-size:11.5px;color:var(--text-secondary);">کلیدهای خام پس از ذخیره نمایش داده نمی‌شوند. <span class="chip chip-amber" id="keysPreviewChip">پیش‌نمایش — وضعیت واقعی پس از اتصال از API خوانده می‌شود</span></div>
+                      </div>
+                      <button class="btn btn-sm btn-teal" id="addGeminiKeyBtn">+ افزودن کلید جمینای</button>
+                    </div>
+                    <div id="geminiKeysContainer" style="display:flex;flex-direction:column;gap:8px;"></div>
+                  </div>
+
+                  <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+                    <div style="font-weight:600;font-size:13.5px;">دسترسی ارائه‌دهنده و پنل</div>
+                    <div>
+                      <label style="display:block;font-size:11.5px;color:var(--text-secondary);margin-bottom:5px;">کلید API آنتروپیک (<span class="mono-ltr">Anthropic</span>)</label>
+                      <div style="display:flex;gap:8px;">
+                        <input class="input mono-ltr" id="anthropicKeyInput" style="flex:1;text-align:left;" value="نامشخص — پس از اتصال بررسی می‌شود" readonly />
+                        <button class="btn btn-sm" onclick="showToast('کپی مقدار واقعی کلید برای امنیت غیرفعال است')">کپی</button>
+                      </div>
+                    </div>
+                    <div>
+                      <label style="display:block;font-size:11.5px;color:var(--text-secondary);margin-bottom:5px;">توکن دسترسی API (پورت <span class="mono-ltr">8430</span>)</label>
+                      <div style="display:flex;gap:8px;">
+                        <input class="input mono-ltr" id="apiTokenInput" type="password" autocomplete="off" spellcheck="false" style="flex:1;text-align:left;" placeholder="فقط در حافظهٔ همین نشست مرورگر نگه داشته می‌شود" />
+                        <button class="btn btn-sm" id="copyTokenBtn">کپی</button>
+                        <button class="btn btn-sm btn-teal" id="connectApiBtn">اتصال</button>
+                        <button class="btn btn-sm btn-amber-outline" id="regenTokenBtn">پاک‌کردن</button>
+                      </div>
+                      <div style="font-size:11px;color:var(--text-muted);margin-top:5px;" id="apiBaseNote">نشانی پایه API: —</div>
+                    </div>
+                    <div>
+                      <label style="display:block;font-size:11.5px;color:var(--text-secondary);margin-bottom:5px;">کلید اپراتور (برای تأییدها و گزارش بودجه)</label>
+                      <input class="input mono-ltr" id="operatorKeyInput" type="password" autocomplete="off" spellcheck="false" style="width:100%;text-align:left;" placeholder="فقط برای این نشست؛ روی سرور از AGENT_CORE_OPERATOR_KEY خوانده می‌شود" />
+                      <div style="font-size:11px;color:var(--text-muted);margin-top:5px;">کلید اپراتور فقط در حافظهٔ همین نشست نگه داشته می‌شود و هرگز ذخیره یا چاپ نمی‌شود.</div>
+                    </div>
+                    <div id="liveStatusLine" style="font-size:11.5px;color:var(--text-secondary);">وضعیت اتصال زنده: بررسی نشده است.</div>
+                  </div>
+                </div>
+
+                <!-- زیرتب: مسیریابی مدل -->
+                <div id="stab-routing" style="display:none;flex-direction:column;gap:14px;">
+                  <div class="card" style="padding:0;overflow:hidden;">
+                    <div style="padding:13px 16px;border-bottom:1px solid var(--border);">
+                      <div style="font-weight:600;font-size:13.5px;">ماتریس مسیریابی مدل</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);">انتخاب مدل اصلی و مدل‌های جایگزین برای هر نوع وظیفه. پیش‌فرض‌ها مطابق سیاست مسیریابی شخصیت در سرور است؛ تغییر واقعی از پیکربندی عامل/مدل روی سرور انجام می‌شود.</div>
+                    </div>
+                    <div style="overflow-x:auto;">
+                      <table>
+                        <thead>
+                          <tr><th>نوع وظیفه</th><th>مدل اصلی</th><th>زنجیره جایگزین</th></tr>
+                        </thead>
+                        <tbody id="routingTableBody"></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- زیرتب: شخصیت و حافظه -->
+                <div id="stab-persona" style="display:none;flex-direction:column;gap:16px;">
+                  <div class="card" style="background:#1A1F26;opacity:0.92;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+                      <div style="display:flex;align-items:center;gap:8px;">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#D4A359" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                        <span style="font-weight:600;font-size:13.5px;">هویت اصلی شخصیت</span>
+                      </div>
+                      <span class="chip chip-amber">هویت قفل‌شده (فقط‌خواندنی از چت)</span>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                      <div>
+                        <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px;">نام نمایشی دستیار</label>
+                        <input class="input" style="width:100%;" value="agent-core (فرمانده)" disabled />
+                      </div>
+                      <div>
+                        <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px;">نام نمایشی زیرعامل‌ها</label>
+                        <input class="input" style="width:100%;" value="پژوهشگر · برنامه‌نویس · ناظر · تحلیلگر" disabled />
+                      </div>
+                      <div style="grid-column:1 / -1;">
+                        <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px;">هویت هسته‌ای و قوانین تغییرناپذیر</label>
+                        <textarea class="input" rows="2" style="width:100%;resize:none;" disabled>همکار مهندسی آرام و دقیق در ایستگاه کاری. هرگز کلیدهای API یا کوکی‌ها را نمایش نده. پیش از اجرای دستورات مخرب ترمینال یا ورودهای خارجی، تأیید انسانی بگیر.</textarea>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                      <div>
+                        <div style="font-weight:600;font-size:13.5px;">حافظه رفتاری تطبیقی (قابل ویرایش)</div>
+                        <div style="font-size:11.5px;color:var(--text-secondary);">تنظیم لحن، میزان جزئیات، زبان ترجیحی و یادداشت‌های پاک‌سازی‌شده.</div>
+                      </div>
+                      <div style="display:flex;gap:8px;">
+                        <button class="btn btn-sm" onclick="showToast('پیش‌نمایش: تغییر حافظه فقط در این نشست بازگردانده شد')">بازگرداندن آخرین تغییر</button>
+                        <button class="btn btn-sm btn-coral" id="resetMemoryBtn">بازنشانی حافظه کاربر</button>
+                      </div>
+                    </div>
+                    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;">
+                      <div>
+                        <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:4px;"><span>صمیمیت</span><span class="mono-ltr" id="valWarmth">65%</span></div>
+                        <input type="range" min="0" max="100" value="65" oninput="document.getElementById('valWarmth').textContent=this.value+'%'" />
+                      </div>
+                      <div>
+                        <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:4px;"><span>جزئیات‌پردازی</span><span class="mono-ltr" id="valVerbosity">35%</span></div>
+                        <input type="range" min="0" max="100" value="35" oninput="document.getElementById('valVerbosity').textContent=this.value+'%'" />
+                      </div>
+                      <div>
+                        <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:4px;"><span>شوخ‌طبعی</span><span class="mono-ltr" id="valHumor">20%</span></div>
+                        <input type="range" min="0" max="100" value="20" oninput="document.getElementById('valHumor').textContent=this.value+'%'" />
+                      </div>
+                      <div>
+                        <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:4px;"><span>رسمیت</span><span class="mono-ltr" id="valFormality">45%</span></div>
+                        <input type="range" min="0" max="100" value="45" oninput="document.getElementById('valFormality').textContent=this.value+'%'" />
+                      </div>
+                    </div>
+                    <div>
+                      <label style="font-size:11.5px;color:var(--text-secondary);display:block;margin-bottom:5px;">زبان ترجیحی</label>
+                      <select class="input" id="prefLangSelect" style="width:240px;">
+                        <option value="fa" selected>فارسی (RTL · Vazirmatn)</option>
+                        <option value="en">انگلیسی (LTR · Inter)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:6px;">یادداشت‌های کوتاه تعامل (پاک‌سازی‌شده)</div>
+                      <div id="memoryNotesList" style="display:flex;flex-direction:column;gap:6px;"></div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- زیرتب: کانال‌ها (تلگرام) -->
+                <div id="stab-channels" style="display:none;flex-direction:column;gap:14px;">
+                  <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                      <div style="display:flex;align-items:center;gap:10px;">
+                        <span class="dot dot-green"></span>
+                        <div>
+                          <div style="font-weight:600;font-size:13.5px;">ربات تلگرام · <span class="mono-ltr">@my_agent_bot</span></div>
+                          <div style="font-size:11.5px;color:var(--text-secondary);">پیش‌نمایش — یکپارچه‌سازی تلگرام در API موجود نیست (بات/وب‌هوک پیکربندی نشده است)</div>
+                        </div>
+                      </div>
+                      <span class="chip chip-amber">پیش‌نمایش</span>
+                    </div>
+                    <div class="key-row">
+                      <div>
+                        <div style="font-weight:500;font-size:12.5px;">همگام‌سازی گفت‌وگوی دستیار با تلگرام</div>
+                        <div style="font-size:11px;color:var(--text-muted);">بازتاب لحظه‌ای پیام‌های کاربر و پاسخ‌های دستیار</div>
+                      </div>
+                      <button class="toggle on" onclick="this.classList.toggle('on');showToast('پیش‌نمایش: همگام‌سازی تلگرام در API موجود نیست')"></button>
+                    </div>
+                    <div class="key-row">
+                      <div>
+                        <div style="font-weight:500;font-size:12.5px;">ارسال هشدارهای عملیات و خطاها</div>
+                        <div style="font-size:11px;color:var(--text-muted);">فوروارد خنک‌سازی <span class="mono-ltr">HTTP 429</span> و درخواست‌های تأیید پرخطر</div>
+                      </div>
+                      <button class="toggle on" onclick="this.classList.toggle('on');showToast('پیش‌نمایش: جریان هشدار تلگرام در API موجود نیست')"></button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- زیرتب: داکر و مسیرها -->
+                <div id="stab-docker" style="display:none;flex-direction:column;gap:14px;">
+                  <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+                    <div style="font-weight:600;font-size:13.5px;margin-bottom:4px;">داکر، ایزوله‌سازی و مسیرهای اجرایی</div>
+                    <div class="key-row">
+                      <div>
+                        <div style="font-weight:500;font-size:12.5px;">فعال‌سازی ابزارهای فضای کاری (ترمینال، گیت، مرورگر)</div>
+                        <div style="font-size:11px;color:var(--text-muted);">محدودشده دقیقاً به مسیر <span class="mono-ltr">workspace_data/projects/</span></div>
+                      </div>
+                      <button class="toggle on" onclick="this.classList.toggle('on');showToast('پیش‌نمایش: ابزارهای فضای کاری روی سرور با AGENT_CORE_ENABLE_WORKSPACE_TOOLS تنظیم می‌شوند')"></button>
+                    </div>
+                    <div class="key-row">
+                      <div>
+                        <div style="font-weight:500;font-size:12.5px;">فعال‌سازی محدودکننده نرخ تطبیقی</div>
+                        <div style="font-size:11px;color:var(--text-muted);">تنظیم خودکار فاصله درخواست‌ها و چرخش کلید روی <span class="mono-ltr">HTTP 429</span></div>
+                      </div>
+                      <button class="toggle on" onclick="this.classList.toggle('on');showToast('پیش‌نمایش: محدودکننده نرخ روی سرور با AGENT_CORE_RATE_LIMIT_ENABLED تنظیم می‌شود')"></button>
+                    </div>
+                    <div class="key-row">
+                      <div>
+                        <div style="font-weight:500;font-size:12.5px;">راه‌اندازی سرور API روی پورت <span class="mono-ltr">8430</span></div>
+                        <div style="font-size:11px;color:var(--text-muted);">پل ارتباطی محلی <span class="mono-ltr">HTTP + WebSocket</span></div>
+                      </div>
+                      <button class="toggle on" onclick="this.classList.toggle('on');showToast('پیش‌نمایش: پورت API روی سرور با AGENT_CORE_API_PORT تنظیم می‌شود')"></button>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:4px;">
+                      <div>
+                        <label style="font-size:11px;color:var(--text-secondary);display:block;margin-bottom:4px;">پورت نمایشگر <span class="mono-ltr">noVNC</span></label>
+                        <input class="input mono-ltr" style="width:100%;text-align:left;" value="6080" />
+                      </div>
+                      <div>
+                        <label style="font-size:11px;color:var(--text-secondary);display:block;margin-bottom:4px;">مسیر ماندگار خروجی‌ها و فایل‌ها</label>
+                        <input class="input mono-ltr" style="width:100%;text-align:left;" value="/data/workspace_data/artifacts" />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== فریم ۷: کامپوننت‌ها و متغیرها ==================== -->
+          <section class="screen" id="screen-tokens">
+            <div class="page-pad">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+                <div>
+                  <h2 style="font-size:16px;font-weight:600;">کامپوننت‌ها و متغیرهای طراحی</h2>
+                  <p style="font-size:12px;color:var(--text-secondary);">پالت تیره گرم (بدون سیاه خالص و درخشش نئونی). برای کپی کد رنگ روی هر کارت کلیک کنید.</p>
+                </div>
+                <div style="display:flex;gap:8px;">
+                  <button class="btn btn-sm btn-teal" id="copyTokensJsonBtn">کپی JSON متغیرهای فیگما</button>
+                  <button class="btn btn-sm" id="viewTokensModalBtn">پیش‌نمایش JSON استاندارد W3C</button>
+                </div>
+              </div>
+
+              <!-- پالت رنگ -->
+              <div>
+                <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:10px;">نمونه رنگ‌ها و توکن‌ها</div>
+                <div class="swatch-grid" id="swatchGrid"></div>
+              </div>
+
+              <!-- نمونه تایپوگرافی -->
+              <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+                <div style="font-size:12px;font-weight:600;color:var(--text-secondary);">نمونه مقیاس تایپوگرافی</div>
+                <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;">
+                  <div dir="rtl" style="font-family:'Vazirmatn',sans-serif;">
+                    <div class="mono-ltr" style="font-size:10.5px;color:var(--text-muted);margin-bottom:4px;text-align:right;">Vazirmatn · فارسی راست‌به‌چپ</div>
+                    <div style="font-size:18px;font-weight:600;">مرکز فرماندهی هوشمند</div>
+                    <div style="font-size:13px;color:var(--text-secondary);margin-top:4px;">پایش لحظه‌ای کلیدهای API و مرورگر ایزوله.</div>
+                  </div>
+                  <div dir="ltr" style="font-family:'Inter',sans-serif;text-align:left;">
+                    <div class="mono" style="font-size:10.5px;color:var(--text-muted);margin-bottom:4px;">Inter · UI English Fallback</div>
+                    <div style="font-size:18px;font-weight:600;">Command Center</div>
+                    <div style="font-size:13px;color:var(--text-secondary);margin-top:4px;">Calm, high-contrast workstation hierarchy.</div>
+                  </div>
+                  <div dir="ltr" style="text-align:left;">
+                    <div class="mono" style="font-size:10.5px;color:var(--text-muted);margin-bottom:4px;">JetBrains Mono · Code &amp; Logs</div>
+                    <div class="mono" style="font-size:13px;color:var(--accent-teal);">pytest tests/unit/</div>
+                    <div class="mono" style="font-size:11.5px;color:var(--text-secondary);margin-top:4px;">HTTP 429 → Key #1 → #2 (24s)</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- نمونه برچسب‌های وضعیت -->
+              <div class="card">
+                <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:10px;">مجموعه برچسب‌های وضعیت</div>
+                <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                  <span class="chip chip-green"><span class="dot dot-green"></span>آنلاین</span>
+                  <span class="chip chip-amber"><span class="dot dot-amber"></span>مشغول</span>
+                  <span class="chip chip-green"><span class="dot dot-green"></span>آماده</span>
+                  <span class="chip chip-amber"><span class="dot dot-amber"></span>خنک‌سازی · ۱۸ ثانیه</span>
+                  <span class="chip chip-coral"><span class="dot dot-coral"></span>خطا</span>
+                  <span class="chip chip-coral"><span class="dot dot-coral"></span>متوقف‌شده</span>
+                  <span class="chip chip-muted">قفل‌شده</span>
+                  <span class="chip chip-teal"><span class="dot dot-teal"></span>محلی</span>
+                  <span class="chip chip-violet"><span class="dot dot-violet"></span><span class="mono-ltr">Colab GPU</span></span>
+                </div>
+              </div>
+
+              <!-- حباب‌های چت و حالت کلیدهای API -->
+              <div class="two-col">
+                <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+                  <div style="font-size:12px;font-weight:600;color:var(--text-secondary);">حباب‌های گفت‌وگو و کارت گام اجرایی</div>
+                  <div class="bubble bubble-user" style="align-self:flex-end;">خلاصه آخرین تغییرات کد را بگو.</div>
+                  <div class="bubble bubble-assistant">۲ فایل با موفقیت به‌روزرسانی شد؛ منتظر تأیید اجرای تست‌ها هستم.</div>
+                  <div class="step-card">
+                    <div class="step-card-left"><span class="spinner-dot"></span><span>پژوهشگر در حال بررسی مستندات است…</span></div>
+                    <span class="mono-ltr" style="font-size:10.5px;color:var(--text-muted)">0.8s</span>
+                  </div>
+                </div>
+
+                <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+                  <div style="font-size:12px;font-weight:600;color:var(--text-secondary);">حالت‌های ردیف کلید API (مخفی‌شده)</div>
+                  <div class="key-row"><span class="mono-ltr">Key #1 · ••••a8F2</span><span class="chip chip-green">سالم</span></div>
+                  <div class="key-row"><span class="mono-ltr">Key #2 · ••••9dK1</span><span class="chip chip-amber">خنک‌سازی · ۱۸ ثانیه</span></div>
+                  <div class="key-row disabled"><span class="mono-ltr">Key #4 · ••••z2Q9</span><span class="chip chip-muted">غیرفعال</span></div>
+                </div>
+              </div>
+
+              <!-- حالت‌های کمکی -->
+              <div class="kpi-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));">
+                <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+                  <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);">حالت بارگذاری / شیمر</div>
+                  <div class="shimmer" style="width:72%;"></div>
+                  <div class="shimmer" style="width:94%;"></div>
+                  <div class="shimmer" style="width:52%;"></div>
+                </div>
+                <div class="card" style="display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:6px;">
+                  <span class="chip chip-green">✓ وضعیت سفید</span>
+                  <div style="font-weight:600;font-size:12.5px;">هیچ تأیید معلقی وجود ندارد</div>
+                  <div style="font-size:11px;color:var(--text-muted);">اقدامات پرخطر اینجا نمایش داده می‌شوند</div>
+                </div>
+                <div class="card" style="border-color:rgba(212,163,89,0.45);background:rgba(212,163,89,0.08);display:flex;flex-direction:column;gap:6px;">
+                  <div style="display:flex;align-items:center;gap:6px;color:#E5C282;font-weight:600;font-size:12px;">
+                    <span class="dot dot-amber"></span> هشدار خنک‌سازی کلید
+                  </div>
+                  <div style="font-size:11.5px;color:var(--text-secondary);">کلید شماره ۲ به <span class="mono-ltr">HTTP 429</span> برخورد کرد. تا پایان خنک‌سازی (۱۸ ثانیه)، سیستم خودکار روی کلید شماره ۱ رفت.</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+        </main>
+      </div>
+    </div>
+  </div>
+
+  <!-- مودال JSON توکن‌های طراحی -->
+  <div class="modal-backdrop" id="tokensModal">
+    <div class="modal">
+      <div class="modal-head">
+        <span style="font-weight:600;font-size:13px;">JSON متغیرهای فیگما (استاندارد W3C)</span>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-sm btn-teal" id="modalCopyBtn">کپی JSON</button>
+          <button class="btn btn-sm" id="modalCloseBtn">بستن</button>
+        </div>
+      </div>
+      <pre class="modal-body" id="tokensJsonPre"></pre>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast"><span class="dot dot-teal"></span><span id="toastText"></span></div>
+
+  <script>
+    // ---------- توکن‌های طراحی فیگما (فرمت W3C) ----------
+    const FIGMA_TOKENS = {
+      color: {
+        surface: {
+          "app-bg": { $value: "#12151A", $type: "color" },
+          "nav-sidebar": { $value: "#181C22", $type: "color" },
+          "elevated-card": { $value: "#1F242C", $type: "color" },
+          "input-field": { $value: "#161A20", $type: "color" },
+          "border-subtle": { $value: "#2B313B", $type: "color" }
+        },
+        text: {
+          primary: { $value: "#E3E7ED", $type: "color" },
+          secondary: { $value: "#9AA4B2", $type: "color" },
+          muted: { $value: "#6E7887", $type: "color" }
+        },
+        accent: {
+          teal: { $value: "#4FA8A0", $type: "color" },
+          green: { $value: "#5CB88A", $type: "color" },
+          amber: { $value: "#D4A359", $type: "color" },
+          coral: { $value: "#D47272", $type: "color" },
+          violet: { $value: "#9B8AD4", $type: "color" }
+        },
+        diff: {
+          "addition-bg": { $value: "#1F332B", $type: "color" },
+          "deletion-bg": { $value: "#332224", $type: "color" }
+        }
+      },
+      radius: {
+        sm: { $value: "6px", $type: "dimension" },
+        md: { $value: "8px", $type: "dimension" },
+        lg: { $value: "10px", $type: "dimension" },
+        pill: { $value: "999px", $type: "dimension" }
+      },
+      spacing: {
+        rail: { $value: "64px", $type: "dimension" },
+        topbar: { $value: "48px", $type: "dimension" },
+        cardPad: { $value: "14px", $type: "dimension" }
+      },
+      typography: {
+        ui: { $value: "Vazirmatn, Inter, sans-serif", $type: "fontFamily" },
+        mono: { $value: "JetBrains Mono, monospace", $type: "fontFamily" }
+      }
+    };
+
+    const SWATCHES = [
+      { name: "app-bg", hex: "#12151A" },
+      { name: "nav-sidebar", hex: "#181C22" },
+      { name: "elevated-card", hex: "#1F242C" },
+      { name: "input-field", hex: "#161A20" },
+      { name: "border-subtle", hex: "#2B313B" },
+      { name: "text-primary", hex: "#E3E7ED" },
+      { name: "text-secondary", hex: "#9AA4B2" },
+      { name: "text-muted", hex: "#6E7887" },
+      { name: "accent-teal", hex: "#4FA8A0" },
+      { name: "accent-green", hex: "#5CB88A" },
+      { name: "accent-amber", hex: "#D4A359" },
+      { name: "accent-coral", hex: "#D47272" },
+      { name: "accent-violet", hex: "#9B8AD4" },
+      { name: "diff-add-bg", hex: "#1F332B" },
+      { name: "diff-del-bg", hex: "#332224" }
+    ];
+
+    // ---------- وضعیت برنامه ----------
+    const state = {
+      screen: "command",
+      paused: false,
+      compute: "local",
+      activeKeyId: 1,
+      takeover: false,
+      showDiffMode: false,
+      activeFile: "rate_limiter.py",
+      opsFilter: "ALL",
+      keys: [
+        { id: 1, label: "کلید #1", mask: "••••a8F2", status: "سالم", rawStatus: "Healthy", cooldown: 0, enabled: true },
+        { id: 2, label: "کلید #2", mask: "••••9dK1", status: "خنک‌سازی", rawStatus: "Cooldown", cooldown: 18, enabled: true },
+        { id: 3, label: "کلید #3", mask: "••••4pM7", status: "سالم", rawStatus: "Healthy", cooldown: 0, enabled: true },
+        { id: 4, label: "کلید #4", mask: "••••z2Q9", status: "سالم", rawStatus: "Healthy", cooldown: 0, enabled: true }
+      ],
+      opsLogs: [
+        { ts: "08:41:12", level: "INFO", label: "اطلاعات", msg: "فرمانده، برنامه‌نویس را برای به‌روزرسانی rate_limiter.py اعزام کرد", meta: "مدت: 420ms · توکن: 1,240" },
+        { ts: "08:41:44", level: "WARN", label: "هشدار", msg: "دریافت HTTP 429 روی مدل gemini-4-hydrogen (کلید #2)", meta: "تلاش ۱ از ۳ · فاصله: 500ms → 1000ms" },
+        { ts: "08:41:45", level: "WARN", label: "هشدار", msg: "جابه‌جایی خودکار کلید #2 ← کلید #1 · خنک‌سازی ۲۴ ثانیه‌ای آغاز شد", meta: "استخر: ۳ سالم / ۱ در حال خنک‌سازی" },
+        { ts: "08:42:03", level: "ERROR", label: "خطا", msg: "عدم پاسخ در بررسی اختیاری دستگاه CUDA محلی", meta: "جایگزین: CPU (دسترسی Colab GPU فعال)" },
+        { ts: "08:42:18", level: "INFO", label: "اطلاعات", msg: "دروازه تأیید برای اجرای تست‌های واحد pytest باز شد", meta: "سطح خطر: بالا · مقادیر محرمانه مخفی شدند" }
+      ],
+      browserActions: [
+        { time: "08:41:50", action: "باز کردن آدرس", detail: "https://github.com/shervinadams161-alt/agent-core-", status: "موفق", chip: "chip-green" },
+        { time: "08:42:01", action: "کلیک روی دکمه", detail: "Code → Inspect rate_limiter.py", status: "موفق", chip: "chip-green" },
+        { time: "08:42:14", action: "پر کردن فیلد رمز عبور", detail: "•••••••• (خودکار مخفی شد)", status: "امن", chip: "chip-teal" },
+        { time: "08:42:22", action: "ثبت اسکرین‌شات", detail: "snapshots/browser_0842.png", status: "ذخیره شد", chip: "chip-muted" }
+      ],
+      missions: [
+        { id: 1, name: "اصلاح چرخش کلید برای HTTP 429", progress: 78, steps: "7 / 9", retries: 1, elapsed: "02:14", artifacts: ["patch.diff"], paused: false },
+        { id: 2, name: "بررسی مستندات هدر Retry-After", progress: 100, steps: "4 / 4", retries: 0, elapsed: "00:48", artifacts: ["report.json · تأییدشده"], paused: false },
+        { id: 3, name: "محک آستانه انتقال به Colab GPU", progress: 42, steps: "3 / 7", retries: 2, elapsed: "03:05", artifacts: ["metrics.csv"], paused: true }
+      ],
+      memoryNotes: [
+        "ترجیح کاربر: رابط کاربری تیره گرم بدون سیاه خالص و درخشش نئونی",
+        "پیش از اجرای دستورات pytest یا git push حتماً تأیید انسانی گرفته شود",
+        "کلیدهای API و کوکی‌های مرورگر همیشه در لاگ‌ها پنهان شوند"
+      ],
+      files: [
+        { name: "rate_limiter.py", path: "core/routing/rate_limiter.py", git: "M", code: `class AdaptiveRateLimiter:\n    def __init__(self, pool, interval_ms=500):\n        self.pool = pool\n        self.interval_ms = interval_ms\n\n    def handle_throttle(self, key_id: str, retry_after: int = 24):\n        self.interval_ms = 1000  # Adaptive throttle pacing\n        next_key = self.pool.mark_cooldown(key_id, seconds=retry_after)\n        if next_key:\n            self.log.warn(f"Switched {key_id} -> {next_key} · {retry_after}s cooldown")\n            return {"action": "rotate", "active_key": next_key}\n        return {"action": "sleep", "seconds": retry_after}` },
+        { name: "test_limiter.py", path: "tests/unit/test_limiter.py", git: "A", code: `def test_429_rotates_to_healthy_key():\n    pool = KeyPool(["key_1", "key_2"])\n    limiter = AdaptiveRateLimiter(pool)\n    res = limiter.handle_throttle("key_2", retry_after=24)\n    assert res["action"] == "rotate"\n    assert res["active_key"] == "key_1"` },
+        { name: "config.yaml", path: "workspace_data/projects/config.yaml", git: "", code: `server:\n  port: 8430\nnovnc:\n  display_port: 6080\nartifacts_dir: /data/workspace_data/artifacts\nrate_limiter: true` },
+        { name: "scratch_notes.md", path: "notes/scratch_notes.md", git: "?", code: `# Local Notes\n- Check Colab GPU offload trigger above 80% host RAM.\n- Confirm Telegram approval mirror works with Ops stream.` }
+      ]
+    };
+
+    // ---------- توابع کمکی ----------
+    function showToast(msg) {
+      const t = document.getElementById("toast");
+      document.getElementById("toastText").textContent = msg;
+      t.classList.add("show");
+      clearTimeout(showToast._timer);
+      showToast._timer = setTimeout(() => t.classList.remove("show"), 2600);
+    }
+
+    function copyText(text, successMsg) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => showToast(successMsg)).catch(() => fallbackCopy(text, successMsg));
+      } else {
+        fallbackCopy(text, successMsg);
+      }
+    }
+    function fallbackCopy(text, successMsg) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); showToast(successMsg); } catch (e) { showToast("کپی ناموفق بود"); }
+      document.body.removeChild(ta);
+    }
+
+    // ---------- ناوبری ----------
+    function switchScreen(screenId) {
+      state.screen = screenId;
+      document.querySelectorAll(".screen").forEach(s => s.classList.toggle("active", s.id === "screen-" + screenId));
+      document.querySelectorAll(".rail-btn").forEach(b => b.classList.toggle("active", b.dataset.screen === screenId));
+      document.querySelectorAll(".meta-tab").forEach(b => b.classList.toggle("active", b.dataset.screen === screenId));
+    }
+
+    document.querySelectorAll(".rail-btn, .meta-tab").forEach(btn => {
+      btn.addEventListener("click", () => switchScreen(btn.dataset.screen));
+    });
+
+    function openSettingsSubTab(tab) {
+      switchScreen("settings");
+      setSettingsTab(tab);
+    }
+
+    // ---------- تغییر منبع محاسباتی ----------
+    function setCompute(mode) {
+      state.compute = mode;
+      const isColab = mode === "colab";
+      const pill = document.getElementById("computeTogglePill");
+      const dot = document.getElementById("computeDot");
+      const label = document.getElementById("computeLabel");
+      pill.classList.toggle("compute-colab", isColab);
+      dot.className = "dot " + (isColab ? "dot-violet" : "dot-teal");
+      label.innerHTML = isColab ? 'محاسبات · <strong class="mono-ltr">Colab GPU</strong>' : "محاسبات · <strong>داکر محلی</strong>";
+
+      const ideChip = document.getElementById("ideRunTargetChip");
+      ideChip.innerHTML = isColab ? 'اجرا روی: <span class="mono-ltr">Colab GPU</span>' : "اجرا روی: محلی";
+      ideChip.className = "chip " + (isColab ? "chip-violet" : "chip-teal");
+
+      const termBadge = document.getElementById("terminalEnvBadge");
+      termBadge.innerHTML = isColab ? '<span class="mono-ltr">Colab GPU</span>' : "سندباکس محلی";
+      termBadge.className = "chip " + (isColab ? "chip-violet" : "chip-teal");
+
+      document.getElementById("computeBtnLocal").classList.toggle("active", !isColab);
+      document.getElementById("computeBtnColab").classList.toggle("active", isColab);
+      showToast(isColab ? "منبع محاسباتی به Google Colab GPU تغییر کرد" : "منبع محاسباتی به داکر محلی تغییر کرد");
+    }
+    function toggleCompute() { setCompute(state.compute === "local" ? "colab" : "local"); showToast("پیش‌نمایش: انتخاب محاسبات محلی/Colab از API در دسترس نیست"); }
+    document.getElementById("computeTogglePill").addEventListener("click", toggleCompute);
+
+    // ---------- توقف اضطراری ----------
+    function togglePauseAll() {
+      state.paused = !state.paused;
+      const btn = document.getElementById("pauseAllBtn");
+      btn.classList.toggle("is-paused", state.paused);
+      document.getElementById("pauseAllText").textContent = state.paused ? "ادامه همه" : "توقف همه";
+      document.getElementById("pausedBanner").classList.toggle("show", state.paused);
+      showToast(state.paused ? "پیش‌نمایش محلی: توقف سراسری در API وجود ندارد" : "پیش‌نمایش محلی: ادامهٔ سراسری در API وجود ندارد");
+      showToast(state.paused ? "توقف اضطراری فعال شد" : "همه سرویس‌ها ادامه یافتند");
+    }
+    document.getElementById("pauseAllBtn").addEventListener("click", togglePauseAll);
+
+    // ---------- منوی کلید فعال ----------
+    function renderKeyDropdown() {
+      const menu = document.getElementById("activeKeyMenu");
+      menu.innerHTML = state.keys.map(k => {
+        const dotClass = !k.enabled ? "dot-muted" : k.rawStatus === "Cooldown" ? "dot-amber" : "dot-green";
+        const statusTxt = !k.enabled ? "غیرفعال" : k.rawStatus === "Cooldown" ? `خنک‌سازی · ${k.cooldown}ث` : "سالم";
+        return `<button class="dropdown-item ${k.id === state.activeKeyId ? "selected" : ""}" onclick="selectActiveKey(${k.id})">
+          <span style="display:flex;align-items:center;gap:7px;"><span class="dot ${dotClass}"></span><span>${k.label}</span> <span class="mono-ltr" style="color:var(--text-muted)">${k.mask}</span></span>
+          <span style="font-size:10.5px;color:var(--text-muted)">${statusTxt}</span>
+        </button>`;
+      }).join("");
+
+      const active = state.keys.find(k => k.id === state.activeKeyId) || state.keys[0];
+      const dot = document.getElementById("activeKeyDot");
+      dot.className = "dot " + (!active.enabled ? "dot-muted" : active.rawStatus === "Cooldown" ? "dot-amber" : "dot-green");
+      const statusLabel = !active.enabled ? "غیرفعال" : active.status;
+      document.getElementById("activeKeyLabel").innerHTML = `کلید فعال · <strong>#${active.id} ${statusLabel}</strong>`;
+    }
+    function selectActiveKey(id) {
+      state.activeKeyId = id;
+      renderKeyDropdown();
+      document.getElementById("activeKeyMenu").classList.remove("open");
+      showToast(`کلید فعال به کلید #${id} تغییر کرد`);
+    }
+    document.getElementById("activeKeyBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      document.getElementById("activeKeyMenu").classList.toggle("open");
+    });
+    document.addEventListener("click", () => document.getElementById("activeKeyMenu").classList.remove("open"));
+
+    // ---------- مرکز فرماندهی: تب‌ها ----------
+    document.querySelectorAll("[data-chat-tab]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const t = btn.dataset.chatTab;
+        document.querySelectorAll("[data-chat-tab]").forEach(b => b.classList.toggle("active", b === btn));
+        document.getElementById("chatPersonaView").style.display = t === "persona" ? "flex" : "none";
+        document.getElementById("chatOpsView").style.display = t === "ops" ? "flex" : "none";
+      });
+    });
+
+    function switchRightPreview(tab) {
+      document.querySelectorAll("[data-preview-tab]").forEach(b => b.classList.toggle("active", b.dataset.previewTab === tab));
+      document.getElementById("previewBrowserView").style.display = tab === "browser" ? "flex" : "none";
+      document.getElementById("previewDiffView").style.display = tab === "diff" ? "flex" : "none";
+      document.getElementById("previewAgentsView").style.display = tab === "agents" ? "flex" : "none";
+    }
+    document.querySelectorAll("[data-preview-tab]").forEach(btn => {
+      btn.addEventListener("click", () => switchRightPreview(btn.dataset.previewTab));
+    });
+
+    // کارت تأیید تعاملی
+    let editingApproval = false;
+    document.getElementById("editApproveBtn").addEventListener("click", () => {
+      editingApproval = !editingApproval;
+      document.getElementById("approvalCmdDisplay").style.display = editingApproval ? "none" : "block";
+      document.getElementById("approvalCmdEdit").style.display = editingApproval ? "block" : "none";
+      document.getElementById("editApproveBtn").textContent = editingApproval ? "پایان ویرایش" : "ویرایش";
+      if (!editingApproval) {
+        document.getElementById("approvalCmdDisplay").textContent = document.getElementById("approvalCmdEdit").value;
+      }
+    });
+    document.getElementById("approveBtn").addEventListener("click", () => {
+      if (typeof window.acLiveDecide === "function") { window.acLiveDecide(true); return; }
+      showToast("پیش‌نمایش: تأیید واقعی فقط برای تأییدیهٔ در انتظارِ خوانده‌شده از API انجام می‌شود");
+    });
+    document.getElementById("rejectBtn").addEventListener("click", () => {
+      if (typeof window.acLiveDecide === "function") { window.acLiveDecide(false); return; }
+      showToast("پیش‌نمایش: رد واقعی فقط برای تأییدیهٔ در انتظارِ خوانده‌شده از API انجام می‌شود");
+    });
+
+    // ارسال پیام چت
+    function sendChatMessage() {
+      const input = document.getElementById("chatInput");
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+      const view = document.getElementById("chatPersonaView");
+      const now = "۰۸:۴۳";
+      const userEl = document.createElement("div");
+      userEl.className = "msg-row user";
+      userEl.innerHTML = `<div class="msg-meta">شما · ${now}</div><div class="bubble bubble-user"></div>`;
+      userEl.querySelector(".bubble").textContent = text;
+      view.appendChild(userEl);
+      view.scrollTop = view.scrollHeight;
+
+      setTimeout(() => {
+        const reply = document.createElement("div");
+        reply.className = "msg-row assistant";
+        reply.innerHTML = `<div class="msg-meta">agent-core · ${now} · <span class="mono-ltr">gemini-3.5-flash-lite</span></div><div class="bubble bubble-assistant">(پیش‌نمایش) پیام شما به API ارسال نشد؛ گفت‌وگوی زنده به توکن اختصاصی عامل نیاز دارد. متن بالا فقط در پوستهٔ نمایشی ثبت شد.</div>`;
+        view.appendChild(reply);
+        view.scrollTop = view.scrollHeight;
+      }, 450);
+    }
+    document.getElementById("sendChatBtn").addEventListener("click", sendChatMessage);
+    document.getElementById("chatInput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendChatMessage(); });
+    document.getElementById("voiceBtn").addEventListener("click", () => showToast("پیش‌نمایش ورودی صوتی فعال شد"));
+
+    // لاگ عملیات و خطاها
+    function renderOpsLogs() {
+      const list = document.getElementById("opsLogList");
+      const rows = state.opsFilter === "ALL" ? state.opsLogs : state.opsLogs.filter(l => l.level === state.opsFilter);
+      list.innerHTML = rows.map(l => {
+        const chip = l.level === "ERROR" ? "chip-coral" : l.level === "WARN" ? "chip-amber" : "chip-teal";
+        return `<div class="ops-row">
+          <div class="ops-top"><span class="chip ${chip}" style="font-size:10px;padding:1px 6px;">${l.label}</span><span class="mono-ltr" style="color:var(--text-muted);font-size:10.5px;">${l.ts}</span></div>
+          <div class="ops-msg">${l.msg}</div>
+          <div class="ops-sub"><span>${l.meta}</span></div>
+        </div>`;
+      }).join("");
+    }
+    document.querySelectorAll(".ops-filter").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.opsFilter = btn.dataset.level;
+        document.querySelectorAll(".ops-filter").forEach(b => {
+          const active = b === btn;
+          b.style.borderColor = active ? "var(--accent-teal)" : "var(--border)";
+          b.style.color = active ? "var(--text-primary)" : "var(--text-secondary)";
+        });
+        renderOpsLogs();
+      });
+    });
+
+    // ---------- مرورگر زنده ----------
+    function renderBrowserActions() {
+      const list = document.getElementById("browserActionsList");
+      list.innerHTML = state.browserActions.map(a => `
+        <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius-md);padding:9px 10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;gap:6px;">
+            <strong style="font-size:11.5px;color:var(--text-primary)">${a.action}</strong>
+            <span class="chip ${a.chip}" style="font-size:9.5px;padding:1px 6px;">${a.status}</span>
+          </div>
+          <div class="mono-ltr" style="font-size:10.5px;color:var(--text-secondary);word-break:break-word;text-align:left;">${a.detail}</div>
+          <div class="mono-ltr" style="font-size:10px;color:var(--text-muted);margin-top:4px;text-align:left;">${a.time}</div>
+        </div>`).join("");
+      document.getElementById("actionsCount").textContent = state.browserActions.length;
+    }
+
+    function setTakeover(on) {
+      state.takeover = on;
+      document.getElementById("takeoverBanner").classList.toggle("active", on);
+      document.getElementById("ghMockFrame").classList.toggle("takeover-ring", on);
+      document.getElementById("takeoverToggleBtn").textContent = on ? "کنترل دستی فعال است" : "کنترل دستی (ورود / تأیید دومرحله‌ای)";
+      showToast(on ? "مرورگر برای ورود دستی متوقف شد" : "دستیار کنترل مرورگر را از سر گرفت");
+    }
+    document.getElementById("takeoverToggleBtn").addEventListener("click", () => setTakeover(!state.takeover));
+    document.getElementById("resumeAssistantBtn").addEventListener("click", () => setTakeover(false));
+    document.getElementById("toggleStripBtn").addEventListener("click", () => document.getElementById("browserStrip").classList.toggle("collapsed"));
+    document.getElementById("screenshotBtn").addEventListener("click", () => {
+      showToast("پیش‌نمایش: اسکرین‌شات واقعی مرورگر از API در دسترس نیست");
+    });
+
+    // ---------- محیط کدنویسی ----------
+    function renderExplorer() {
+      const container = document.getElementById("fileExplorerList");
+      container.innerHTML = state.files.map(f => {
+        const badgeClass = f.git === "M" ? "git-m" : f.git === "A" ? "git-a" : "git-u";
+        return `<button class="file-item ${f.name === state.activeFile ? "active" : ""}" onclick="openIdeFile('${f.name}')">
+          <span class="mono-ltr" style="font-size:11.5px;">${f.name}</span>
+          ${f.git ? `<span class="git-badge ${badgeClass}">${f.git}</span>` : ""}
+        </button>`;
+      }).join("");
+
+      document.getElementById("editorTabs").innerHTML = state.files.slice(0, 3).map(f =>
+        `<button class="ide-tab ${f.name === state.activeFile ? "active" : ""}" onclick="openIdeFile('${f.name}')"><span class="mono-ltr">${f.name}</span></button>`
+      ).join("");
+    }
+
+    function openIdeFile(name) {
+      state.activeFile = name;
+      renderExplorer();
+      renderEditor();
+    }
+
+    function renderEditor() {
+      const wrap = document.getElementById("ideEditorWrap");
+      const file = state.files.find(f => f.name === state.activeFile) || state.files[0];
+      if (state.showDiffMode) {
+        wrap.innerHTML = `
+          <div style="margin-bottom:8px;font-size:11.5px;color:var(--text-secondary);">نمای دوتایی تفاوت‌های گیت · <span class="mono-ltr">${file.path}</span></div>
+          <div class="diff-split">
+            <div class="diff-box">
+              <div class="diff-line diff-ctx" style="border-bottom:1px solid var(--border);color:var(--text-muted)">HEAD (before)</div>
+              <div class="diff-line diff-del"><span class="diff-num">42</span>- self.interval_ms = min(self.interval_ms * 2, 5000)</div>
+              <div class="diff-line diff-del"><span class="diff-num">43</span>- return {"action": "sleep", "seconds": retry_after}</div>
+              <div class="diff-line diff-ctx"><span class="diff-num">44</span>  return None</div>
+            </div>
+            <div class="diff-box">
+              <div class="diff-line diff-ctx" style="border-bottom:1px solid var(--border);color:var(--text-muted)">Working Tree (after)</div>
+              <div class="diff-line diff-add"><span class="diff-num">42</span>+ self.interval_ms = 1000  # Adaptive throttle</div>
+              <div class="diff-line diff-add"><span class="diff-num">43</span>+ next_key = self.pool.mark_cooldown(key_id, retry_after)</div>
+              <div class="diff-line diff-add"><span class="diff-num">44</span>+ return {"action": "rotate", "active_key": next_key}</div>
+            </div>
+          </div>`;
+        return;
+      }
+      const lines = file.code.split("\n");
+      wrap.innerHTML = `<div class="diff-box">${lines.map((ln, idx) =>
+        `<div class="diff-line diff-ctx"><span class="diff-num">${idx + 1}</span><span>${ln.replace(/&/g,"&amp;").replace(/</g,"&lt;")}</span></div>`
+      ).join("")}</div>`;
+    }
+
+    document.getElementById("gitDiffToggleBtn").addEventListener("click", () => {
+      state.showDiffMode = !state.showDiffMode;
+      document.getElementById("gitDiffToggleBtn").style.borderColor = state.showDiffMode ? "var(--accent-teal)" : "var(--border)";
+      renderEditor();
+    });
+    document.getElementById("gitStatusBtn").addEventListener("click", () => {
+      appendTerminal("$ git status (preview — no workspace shell endpoint)\nOn branch main\nChanges not staged: core/routing/rate_limiter.py\nNew file: tests/unit/test_limiter.py");
+    });
+    document.getElementById("saveFileBtn").addEventListener("click", () => showToast(`پیش‌نمایش: فایل ${state.activeFile} روی سرور ذخیره نشد`));
+
+    function appendTerminal(text) {
+      const out = document.getElementById("terminalOutput");
+      const div = document.createElement("div");
+      div.style.whiteSpace = "pre-wrap";
+      div.style.marginBottom = "6px";
+      div.textContent = text;
+      out.appendChild(div);
+      out.scrollTop = out.scrollHeight;
+    }
+    function clearTerminal() { document.getElementById("terminalOutput").innerHTML = ""; }
+    appendTerminal("agent-core preview shell ready (strict scope: workspace_data/projects/ — simulated locally, nothing is executed)\n$ git status\nM core/routing/rate_limiter.py\nA tests/unit/test_limiter.py\n? notes/scratch_notes.md");
+
+    document.getElementById("terminalInput").addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      const cmd = e.target.value.trim();
+      e.target.value = "";
+      if (!cmd) return;
+      if (cmd === "clear") { clearTerminal(); return; }
+      if (cmd === "help") { appendTerminal("$ help\nAvailable preview-only commands (no shell endpoint in the API): git status, pytest tests/unit/, ls, clear"); return; }
+      if (cmd === "ls") { appendTerminal("$ ls\nrate_limiter.py  test_limiter.py  config.yaml  scratch_notes.md"); return; }
+      if (cmd.startsWith("pytest")) { appendTerminal(`$ ${cmd}\n[preview] simulated output — not executed\ncollected 14 items\n..............                                                           [100%]\n14 passed in 0.89s`); return; }
+      if (cmd === "git status") { appendTerminal("$ git status\nM core/routing/rate_limiter.py\nA tests/unit/test_limiter.py"); return; }
+      appendTerminal(`$ ${cmd}\n[preview] not executed — shell execution is not exposed by the API (target: ${state.compute === "colab" ? "Colab GPU" : "Local Docker"})`);
+    });
+
+    // ---------- عامل‌ها و مأموریت‌ها ----------
+    document.querySelectorAll(".node-card").forEach(card => {
+      card.addEventListener("click", () => {
+        document.querySelectorAll(".node-card").forEach(c => c.classList.remove("selected"));
+        card.classList.add("selected");
+        document.getElementById("selectedAgentChip").textContent = "انتخاب‌شده: " + card.querySelector("span").textContent;
+      });
+    });
+
+    function renderMissions() {
+      document.getElementById("missionsTableBody").innerHTML = state.missions.map(m => `
+        <tr>
+          <td style="color:var(--text-primary);font-weight:500;">${m.name}</td>
+          <td style="width:160px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <div class="progress-track"><div class="progress-fill" style="width:${m.progress}%;background:${m.progress===100?'var(--accent-green)':m.paused?'var(--accent-amber)':'var(--accent-teal)'};"></div></div>
+              <span class="mono-ltr" style="font-size:11px;">${m.progress}%</span>
+            </div>
+          </td>
+          <td class="mono-ltr">${m.steps}</td>
+          <td class="mono-ltr">${m.retries}</td>
+          <td class="mono-ltr">${m.elapsed}</td>
+          <td>${m.artifacts.map(a => `<span class="chip ${a.includes('تأییدشده')?'chip-green':'chip-muted'}" style="margin-inline-end:4px;">${a}</span>`).join("")}</td>
+          <td><button class="btn btn-sm" onclick="toggleMission(${m.id})">${m.paused ? "ادامه" : "توقف"}</button></td>
+        </tr>`).join("");
+    }
+    function toggleMission(id) {
+      const m = state.missions.find(x => x.id === id);
+      if (!m) return;
+      m.paused = !m.paused;
+      renderMissions();
+      showToast(`پیش‌نمایش: مأموریت «${m.name}» فقط در پوسته ${m.paused ? "متوقف شد" : "ادامه یافت"}`);
+    }
+
+    // ---------- تنظیمات ----------
+    function setSettingsTab(tab) {
+      document.querySelectorAll(".settings-tab").forEach(b => b.classList.toggle("active", b.dataset.settingsTab === tab));
+      ["keys", "routing", "persona", "channels", "docker"].forEach(id => {
+        document.getElementById("stab-" + id).style.display = id === tab ? "flex" : "none";
+      });
+    }
+    document.querySelectorAll(".settings-tab").forEach(b => b.addEventListener("click", () => setSettingsTab(b.dataset.settingsTab)));
+
+    function renderGeminiKeys() {
+      document.getElementById("geminiKeysContainer").innerHTML = state.keys.map(k => {
+        const chip = !k.enabled ? `<span class="chip chip-muted">غیرفعال</span>` : k.rawStatus === "Cooldown" ? `<span class="chip chip-amber">خنک‌سازی · ${k.cooldown} ثانیه</span>` : `<span class="chip chip-green">سالم</span>`;
+        return `<div class="key-row ${!k.enabled ? "disabled" : ""}">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span style="color:var(--text-primary);font-weight:500;">${k.label}</span>
+            <span class="mono-ltr" style="color:var(--text-secondary)">${k.mask}</span>
+            ${chip}
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <button class="toggle ${k.enabled ? "on" : ""}" onclick="toggleKeyEnabled(${k.id})" title="فعال / غیرفعال"></button>
+            <button class="icon-btn" onclick="deleteGeminiKey(${k.id})" title="حذف کلید">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+            </button>
+          </div>
+        </div>`;
+      }).join("");
+      renderKeyDropdown();
+    }
+    function toggleKeyEnabled(id) {
+      showToast("پیش‌نمایش: استخر کلید روی سرور از GEMINI_API_KEY / GEMINI_API_KEYS مدیریت می‌شود");
+    }
+    function deleteGeminiKey(id) {
+      showToast("پیش‌نمایش: حذف کلید از مرورگر انجام نمی‌شود؛ چرخهٔ کلید روی سرور است");
+    }
+    document.getElementById("addGeminiKeyBtn").addEventListener("click", () => {
+      showToast("پیش‌نمایش: کلیدها روی سرور از GEMINI_API_KEY / GEMINI_API_KEYS خوانده می‌شوند و از مرورگر افزوده نمی‌شوند");
+    });
+    document.getElementById("copyTokenBtn").addEventListener("click", () => showToast("کپی توکن برای امنیت غیرفعال است — پس از اتصال، توکن فقط در حافظهٔ همین نشست می‌ماند"));
+    document.getElementById("regenTokenBtn").addEventListener("click", () => {
+      document.getElementById("apiTokenInput").value = "";
+      const opEl = document.getElementById("operatorKeyInput");
+      if (opEl) opEl.value = "";
+      if (typeof window.acDisconnect === "function") window.acDisconnect();
+      showToast("توکن از حافظهٔ نشست پاک شد؛ تولید توکن واقعی روی سرور است (AGENT_CORE_API_TOKEN یا POST /v1/tokens اپراتور)");
+    });
+
+    // ماتریس مسیریابی مدل
+    const routingRows = [
+      { task: "گفت‌وگوی روزانه و شخصیت", primary: "gemini-3.5-flash-lite", fallback: "—" },
+      { task: "پیام‌های گام‌به‌گام رابط کاربری", primary: "gemini-3.5-flash-lite", fallback: "—" },
+      { task: "کدنویسی و اشکال‌زدایی", primary: "gemini-4-hydrogen", fallback: "gemini-4-carbon → gemini-3.5-flash-lite" },
+      { task: "استدلال عمیق", primary: "gemini-4-hydrogen", fallback: "gemini-4-carbon → gemini-3.5-flash-lite" },
+      { task: "فراخوانی ابزار و تحلیل", primary: "gemini-4-carbon", fallback: "gemini-3.5-flash-lite" }
+    ];
+    document.getElementById("routingTableBody").innerHTML = routingRows.map(r => `
+      <tr>
+        <td style="color:var(--text-primary);font-weight:500;">${r.task}</td>
+        <td>
+          <select class="input mono-ltr" style="font-size:11.5px;padding:4px 8px;text-align:left;" onchange="showToast('پیش‌نمایش: مدل اصلی برای «${r.task}» فقط در این پوسته تغییر کرد — روی سرور ذخیره نشد')">
+            <option selected>${r.primary}</option>
+            <option>gemini-4-carbon</option>
+            <option>gemini-4-neon</option>
+            <option>gemini-4-hydrogen</option>
+            <option>gemini-3.5-flash-lite</option>
+          </select>
+        </td>
+        <td class="mono-ltr" style="font-size:11.5px;color:var(--text-secondary);text-align:left;">${r.fallback}</td>
+      </tr>`).join("");
+
+    // یادداشت‌های حافظه
+    function renderMemoryNotes() {
+      document.getElementById("memoryNotesList").innerHTML = state.memoryNotes.map((n, i) => `
+        <div class="key-row" style="padding:7px 10px;">
+          <span style="font-size:12px;color:var(--text-primary)">${n}</span>
+          <button class="icon-btn" onclick="state.memoryNotes.splice(${i},1);renderMemoryNotes();showToast('یادداشت حذف شد')">&times;</button>
+        </div>`).join("") || `<div style="font-size:12px;color:var(--text-muted)">هیچ یادداشتی ثبت نشده است.</div>`;
+    }
+    document.getElementById("resetMemoryBtn").addEventListener("click", () => {
+      state.memoryNotes = [];
+      renderMemoryNotes();
+      showToast("پیش‌نمایش: یادداشت‌ها فقط در این پوسته پاک شدند — حافظهٔ واقعی کاربر روی سرور تغییر نکرد");
+    });
+
+    // تغییر جهت RTL / LTR
+    function setRTL(isRtl) {
+      document.documentElement.setAttribute("dir", isRtl ? "rtl" : "ltr");
+      document.documentElement.setAttribute("lang", isRtl ? "fa" : "en");
+      document.getElementById("prefLangSelect").value = isRtl ? "fa" : "en";
+      document.getElementById("rtlToggleLabel").textContent = isRtl ? "چپ‌به‌راست (LTR)" : "راست‌به‌چپ (RTL)";
+    }
+    document.getElementById("rtlToggleBtn").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("dir") !== "rtl";
+      setRTL(next);
+      showToast(next ? "چیدمان راست‌به‌چپ فارسی (Vazirmatn) فعال شد" : "چیدمان چپ‌به‌راست (Inter) فعال شد");
+    });
+    document.getElementById("prefLangSelect").addEventListener("change", (e) => setRTL(e.target.value === "fa"));
+
+    // ---------- فریم ۷: نمونه رنگ‌ها و خروجی JSON ----------
+    document.getElementById("swatchGrid").innerHTML = SWATCHES.map(s => `
+      <div class="swatch-card" onclick="copyText('${s.hex}', 'کد رنگ ${s.hex} (${s.name}) کپی شد')">
+        <div class="swatch-color" style="background:${s.hex};"></div>
+        <div class="swatch-meta">
+          <div style="font-size:11.5px;font-weight:600;color:var(--text-primary);">${s.name}</div>
+          <div class="mono" style="font-size:11px;color:var(--text-muted);">${s.hex}</div>
+        </div>
+      </div>`).join("");
+
+    const tokensJsonString = JSON.stringify(FIGMA_TOKENS, null, 2);
+    document.getElementById("tokensJsonPre").textContent = tokensJsonString;
+    document.getElementById("exportJsonBtn").addEventListener("click", () => {
+      document.getElementById("tokensModal").classList.add("open");
+    });
+    document.getElementById("viewTokensModalBtn").addEventListener("click", () => {
+      document.getElementById("tokensModal").classList.add("open");
+    });
+    document.getElementById("copyTokensJsonBtn").addEventListener("click", () => copyText(tokensJsonString, "JSON متغیرهای فیگما کپی شد!"));
+    document.getElementById("modalCopyBtn").addEventListener("click", () => copyText(tokensJsonString, "JSON متغیرهای فیگما کپی شد!"));
+    document.getElementById("modalCloseBtn").addEventListener("click", () => document.getElementById("tokensModal").classList.remove("open"));
+    document.getElementById("tokensModal").addEventListener("click", (e) => {
+      if (e.target.id === "tokensModal") document.getElementById("tokensModal").classList.remove("open");
+    });
+
+    // ---------- اجرای اولیه (ایمن و فوری) ----------
+    [
+      ["renderOpsLogs", renderOpsLogs],
+      ["renderBrowserActions", renderBrowserActions],
+      ["renderExplorer", renderExplorer],
+      ["renderEditor", renderEditor],
+      ["renderMissions", renderMissions],
+      ["renderGeminiKeys", renderGeminiKeys],
+      ["renderMemoryNotes", renderMemoryNotes]
+    ].forEach(([name, fn]) => {
+      try { fn(); } catch (err) { console.error("Init failed in " + name + ":", err); }
+    });
+  </script>
+
+  <!-- agent-core live API layer: same-origin fetch, bearer/operator credentials kept only in page memory -->
+  <script>
+    (function () {
+      "use strict";
+      var apiBase = /^https?:$/.test(window.location.protocol)
+        ? window.location.origin
+        : "http://127.0.0.1:8430";
+      var bearerToken = "";
+      var operatorKey = "";
+      var liveApprovalId = null;
+
+      function byId(id) { return document.getElementById(id); }
+      function toast(msg) { if (typeof showToast === "function") showToast(msg); }
+      function fmtNum(n) {
+        var v = Number(n || 0);
+        return isFinite(v) ? v.toLocaleString("en-US") : String(n);
+      }
+
+      async function api(path, options) {
+        options = options || {};
+        var headers = { "Accept": "application/json" };
+        if (options.auth !== false && bearerToken) headers["Authorization"] = "Bearer " + bearerToken;
+        if (options.operator && operatorKey) headers["X-Operator-Key"] = operatorKey;
+        var init = { method: options.method || "GET", headers: headers };
+        if (options.body) {
+          headers["Content-Type"] = "application/json";
+          init.body = JSON.stringify(options.body);
+        }
+        var resp = await fetch(apiBase + path, init);
+        var data = null;
+        try { data = await resp.json(); } catch (e) { data = null; }
+        if (!resp.ok) {
+          var err = (data && data.error) || {};
+          throw new Error((err.code || ("http_" + resp.status)) + (err.message ? ": " + err.message : ""));
+        }
+        return data;
+      }
+
+      function setApiPill(online, version) {
+        var dot = byId("apiStatusDot");
+        var text = byId("apiStatusText");
+        if (dot) dot.className = "dot " + (online ? "dot-green" : "dot-coral");
+        if (text) {
+          text.textContent = online
+            ? "API · آنلاین" + (version ? " (" + version + ")" : "") + " (8430)"
+            : "API · آفلاین (8430)";
+        }
+      }
+
+      function setLiveLine(message) {
+        var el = byId("liveStatusLine");
+        if (el) el.textContent = message;
+      }
+
+      async function checkHealth() {
+        try {
+          var health = await api("/v1/health", { auth: false });
+          setApiPill(true, health.version);
+          return true;
+        } catch (e) {
+          setApiPill(false);
+          setLiveLine("اتصال زنده: API در دسترس نیست (" + apiBase + ") — حالت پیش‌نمایش");
+          return false;
+        }
+      }
+
+      function providerRow(name, detail, healthy) {
+        var row = document.createElement("div");
+        row.className = "key-row";
+        var left = document.createElement("div");
+        left.style.display = "flex";
+        left.style.alignItems = "center";
+        left.style.gap = "10px";
+        var label = document.createElement("span");
+        label.className = "mono-ltr";
+        label.style.color = "var(--text-primary)";
+        label.style.fontWeight = "500";
+        label.textContent = name;
+        var chip = document.createElement("span");
+        chip.className = "chip " + (healthy ? "chip-green" : "chip-amber");
+        chip.textContent = detail;
+        left.appendChild(label);
+        left.appendChild(chip);
+        row.appendChild(left);
+        return row;
+      }
+
+      async function loadProviders() {
+        var res = await api("/v1/providers?limit=100");
+        var providers = res.providers || [];
+        var container = byId("geminiKeysContainer");
+        if (!container) return;
+        container.textContent = "";
+        var geminiConfigured = null;
+        var anthropicConfigured = null;
+        providers.forEach(function (prov) {
+          var cfg = prov.config || {};
+          var health = prov.health || {};
+          var detail;
+          if (cfg.kind === "mock") {
+            detail = "mock — بدون کلید";
+          } else if (cfg.api_key_configured) {
+            detail = "کلید روی سرور تنظیم شده (نمایش داده نمی‌شود)";
+          } else {
+            detail = "کلید تنظیم نشده";
+          }
+          if (prov.name === "gemini") geminiConfigured = !!cfg.api_key_configured;
+          if (prov.name === "anthropic") anthropicConfigured = !!cfg.api_key_configured;
+          container.appendChild(providerRow(
+            String(prov.name || "provider"),
+            detail + (health.status ? " · " + health.status : ""),
+            !!health.available
+          ));
+        });
+        if (!providers.length) {
+          container.appendChild(providerRow("ارائه‌دهنده‌ای ثبت نشده است", "—", false));
+        }
+        var chip = byId("keysPreviewChip");
+        if (chip) chip.style.display = "none";
+        var anthropicInput = byId("anthropicKeyInput");
+        if (anthropicInput) {
+          anthropicInput.value = anthropicConfigured === null
+            ? "ارائه‌دهنده ثبت نشده"
+            : (anthropicConfigured ? "تنظیم‌شده روی سرور (نمایش داده نمی‌شود)" : "تنظیم نشده");
+        }
+        var keyLabel = byId("activeKeyLabel");
+        if (keyLabel) {
+          keyLabel.textContent = geminiConfigured === null
+            ? "کلیدها · ارائه‌دهنده جمینای ثبت نشده"
+            : "کلیدها · " + (geminiConfigured ? "تنظیم شده روی سرور" : "تنظیم نشده");
+        }
+      }
+
+      async function loadModels() {
+        var res = await api("/v1/models?limit=100");
+        var names = [];
+        (res.models || []).forEach(function (m) {
+          if (m.model && names.indexOf(m.model) < 0) names.push(m.model);
+        });
+        if (!names.length) return;
+        document.querySelectorAll("#routingTableBody select").forEach(function (sel) {
+          var current = sel.value;
+          sel.textContent = "";
+          names.forEach(function (name) {
+            var opt = document.createElement("option");
+            opt.textContent = name;
+            sel.appendChild(opt);
+          });
+          if (names.indexOf(current) >= 0) sel.value = current;
+        });
+      }
+
+      async function loadAgents() {
+        var res = await api("/v1/agents?limit=100");
+        var agents = res.agents || [];
+        var line = byId("liveAgentsLine");
+        if (!line) return;
+        if (!agents.length) {
+          line.textContent = "عامل زنده‌ای در API ثبت نشده است.";
+          return;
+        }
+        var shown = agents.slice(0, 3).map(function (a) { return a.name + " (" + a.status + ")"; }).join(" · ");
+        line.textContent = "عامل‌های زنده از API: " + agents.length + " — " + shown;
+      }
+
+      async function loadApprovals() {
+        var res = await api("/v1/approvals?status=pending&limit=100");
+        var list = res.approvals || [];
+        var badge = byId("approvalBadge");
+        var outcome = byId("approvalOutcome");
+        if (!list.length) {
+          if (outcome) {
+            outcome.style.display = "block";
+            outcome.textContent = "تأییدیهٔ در انتظاری در API نیست — کارت در حالت پیش‌نمایش است.";
+          }
+          return;
+        }
+        var approval = list[0];
+        liveApprovalId = approval.id;
+        if (badge) {
+          badge.className = "chip chip-amber";
+          badge.textContent = "تأیید لازم · از API زنده";
+        }
+        var display = byId("approvalCmdDisplay");
+        if (display) display.textContent = String(approval.tool_name || approval.id);
+        var editBtn = byId("editApproveBtn");
+        if (editBtn) editBtn.disabled = true;
+        if (outcome) {
+          outcome.style.display = "block";
+          outcome.textContent = "تأییدیهٔ زنده از API خوانده شد؛ تصمیم با کلید اپراتور ثبت می‌شود.";
+        }
+      }
+
+      async function loadEvents() {
+        var res = await api("/v1/events?limit=50");
+        var events = res.events || [];
+        if (!events.length) return;
+        if (typeof state === "undefined" || typeof renderOpsLogs !== "function") return;
+        state.opsLogs = events.map(function (ev) {
+          var type = String(ev.type || "");
+          var level = "INFO";
+          var label = "اطلاعات";
+          if (/failed|denied|error/.test(type)) { level = "ERROR"; label = "خطا"; }
+          else if (/requested|waiting|retry/.test(type)) { level = "WARN"; label = "هشدار"; }
+          return {
+            ts: ev.occurred_at ? String(ev.occurred_at).slice(11, 19) : "",
+            level: level,
+            label: label,
+            msg: type + " · " + String(ev.aggregate_type || "") + ":" + String(ev.aggregate_id || ""),
+            meta: ""
+          };
+        });
+        renderOpsLogs();
+        var note = byId("opsPreviewNote");
+        if (note) note.style.display = "none";
+      }
+
+      async function loadBudget() {
+        if (!operatorKey) return;
+        var res;
+        try {
+          res = await api("/v1/budget/report", { operator: true });
+        } catch (e) {
+          toast("گزارش بودجه خوانده نشد: " + e.message);
+          return;
+        }
+        var global = res.global || {};
+        var snap = global.snapshot || {};
+        var limit = global.limit || {};
+        var maxCost = parseFloat(limit.max_cost_usd);
+        var usedCost = parseFloat(snap.used_cost_usd);
+        var costEl = byId("kpiCost");
+        if (costEl && costEl.firstChild) costEl.firstChild.nodeValue = "$" + snap.used_cost_usd + " ";
+        var limitEl = byId("kpiCostLimit");
+        if (limitEl) limitEl.textContent = "/ $" + limit.max_cost_usd;
+        var fillPct = (isFinite(maxCost) && maxCost > 0 && isFinite(usedCost))
+          ? Math.max(0, Math.min(100, (usedCost / maxCost) * 100))
+          : 0;
+        var fill = byId("kpiCostFill");
+        if (fill) fill.style.width = fillPct + "%";
+        var pillFill = byId("budgetPillFill");
+        if (pillFill) pillFill.style.width = fillPct + "%";
+        var pillText = byId("budgetPillText");
+        if (pillText) pillText.textContent = "$" + snap.used_cost_usd + " / $" + limit.max_cost_usd;
+        var tokensEl = byId("kpiTokens");
+        if (tokensEl) tokensEl.textContent = fmtNum(snap.used_tokens);
+        var detailEl = byId("kpiTokensDetail");
+        if (detailEl) {
+          detailEl.textContent = "ورودی: " + fmtNum(snap.used_input_tokens)
+            + " · خروجی: " + fmtNum(snap.used_output_tokens)
+            + " · کش‌شده: " + fmtNum(snap.cached_input_tokens);
+        }
+        var resEl = byId("kpiReservations");
+        if (resEl) resEl.textContent = fmtNum(snap.active_reservations);
+        var costByModel = {};
+        (res.by_provider_model || []).forEach(function (row) {
+          var total = parseFloat(row.actual_cost || 0) + parseFloat(row.estimated_cost || 0);
+          costByModel[row.model] = isFinite(total) ? ("$" + total.toFixed(2)) : "—";
+        });
+        var pricingBody = byId("pricingTableBody");
+        if (pricingBody) {
+          pricingBody.querySelectorAll("tr").forEach(function (tr) {
+            var cells = tr.querySelectorAll("td");
+            if (cells.length >= 4 && costByModel[cells[0].textContent.trim()]) {
+              cells[3].textContent = costByModel[cells[0].textContent.trim()];
+            }
+          });
+        }
+        var note = byId("budgetPreviewNote");
+        if (note) note.style.display = "none";
+      }
+
+      async function runCollector(label, fn) {
+        try { await fn(); }
+        catch (e) { toast(label + " خوانده نشد: " + e.message); }
+      }
+
+      async function connect() {
+        var tokenEl = byId("apiTokenInput");
+        var operatorEl = byId("operatorKeyInput");
+        bearerToken = tokenEl ? tokenEl.value.trim() : "";
+        operatorKey = operatorEl ? operatorEl.value.trim() : "";
+        if (tokenEl) tokenEl.value = "";
+        if (operatorEl) operatorEl.value = "";
+        if (!bearerToken) {
+          toast("ابتدا توکن دسترسی API را وارد کنید");
+          return;
+        }
+        setLiveLine("در حال اتصال به " + apiBase + " …");
+        try {
+          var cfg = await api("/v1/config");
+          var model = (cfg.config && cfg.config.model) || {};
+          setLiveLine(
+            "متصل شد — توکن فقط در حافظهٔ این نشست نگه داشته می‌شود. مدل پیش‌فرض سرور: "
+            + (model.default_model || "—") + " (" + (model.default_provider || "—") + ")"
+          );
+          toast("اتصال زنده برقرار شد");
+        } catch (e) {
+          bearerToken = "";
+          operatorKey = "";
+          setLiveLine("اتصال ناموفق: " + e.message);
+          toast("اتصال ناموفق — جزئیات در بخش تنظیمات");
+          return;
+        }
+        await runCollector("ارائه‌دهندگان", loadProviders);
+        await runCollector("مدل‌ها", loadModels);
+        await runCollector("عامل‌ها", loadAgents);
+        await runCollector("تأییدیه‌ها", loadApprovals);
+        await runCollector("رویدادها", loadEvents);
+        await runCollector("گزارش بودجه", loadBudget);
+      }
+
+      window.acDisconnect = function () {
+        bearerToken = "";
+        operatorKey = "";
+        liveApprovalId = null;
+        setLiveLine("اتصال زنده قطع شد — حالت پیش‌نمایش");
+      };
+
+      window.acLiveDecide = async function (approve) {
+        if (!liveApprovalId) {
+          toast("پیش‌نمایش: هیچ تأییدیهٔ زنده‌ای از API خوانده نشده است؛ تصمیمی ارسال نشد");
+          return;
+        }
+        if (!operatorKey) {
+          toast("برای ثبت تصمیم تأیید، کلید اپراتور لازم است");
+          return;
+        }
+        var badge = byId("approvalBadge");
+        var outcome = byId("approvalOutcome");
+        var actions = byId("approvalActions");
+        var card = byId("approvalCard");
+        try {
+          var res = await api(
+            "/v1/approvals/" + encodeURIComponent(liveApprovalId) + "/decision",
+            { method: "POST", operator: true, body: { approve: approve, reason: "control-panel-ui" } }
+          );
+          var status = (res.approval && res.approval.status) || (approve ? "approved" : "rejected");
+          if (card) card.classList.add(approve ? "resolved-approved" : "resolved-rejected");
+          if (actions) actions.style.display = "none";
+          if (badge) {
+            badge.className = "chip " + (approve ? "chip-green" : "chip-coral");
+            badge.textContent = "تصمیم ثبت شد · " + status;
+          }
+          if (outcome) {
+            outcome.style.display = "block";
+            outcome.textContent = "تصمیم اپراتور روی سرور ثبت شد (وضعیت: " + status + ").";
+          }
+          toast("تصمیم تأیید روی سرور ثبت شد");
+          liveApprovalId = null;
+        } catch (e) {
+          toast("خطای API: " + e.message);
+        }
+      };
+
+      var connectBtn = byId("connectApiBtn");
+      if (connectBtn) connectBtn.addEventListener("click", function () { connect(); });
+      ["apiTokenInput", "operatorKeyInput"].forEach(function (id) {
+        var el = byId(id);
+        if (el) {
+          el.addEventListener("keydown", function (ev) {
+            if (ev.key === "Enter") connect();
+          });
+        }
+      });
+
+      var novncLink = byId("novncLiveLink");
+      if (novncLink) {
+        var host = window.location.hostname || "127.0.0.1";
+        novncLink.href = "http://" + host + ":6080/vnc.html";
+      }
+
+      var baseNote = byId("apiBaseNote");
+      if (baseNote) {
+        var sameOrigin = /^https?:$/.test(window.location.protocol);
+        baseNote.textContent = "نشانی پایه API: " + apiBase + (sameOrigin
+          ? " (هم‌مبدا با همین صفحه)"
+          : " (حالت فایل محلی — ممکن است مرورگر پاسخ API را به‌علت محدودیت مبدا مسدود کند؛ از نشانی هم‌مبدا استفاده کنید)");
+      }
+
+      var keyLabelInit = byId("activeKeyLabel");
+      if (keyLabelInit) keyLabelInit.textContent = "کلیدها · پیش‌نمایش";
+
+      checkHealth();
+    })();
+  </script>
+</body>
+</html>

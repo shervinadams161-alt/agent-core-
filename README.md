@@ -177,6 +177,20 @@ GEMINI_API_KEY=... AGENT_CORE_REAL_GEMINI_TESTS=1 \
 
 Copy `.env.example` for the full set of environment variables.
 
+## Control Panel UI
+
+A bilingual (Persian RTL / English LTR) static Control Panel prototype lives
+at [`ui/agent-core-control-panel-fa.html`](ui/agent-core-control-panel-fa.html).
+With the API server running (quick start step 2 above), open
+<http://127.0.0.1:8430/ui/agent-core-control-panel-fa.html> — it is served
+same-origin by the API itself, so no CORS or extra server is involved. Paste
+the API token into Settings → API keys to load live health/provider/model/
+agent/event data; the token (and optional operator key) stay only in the
+tab’s memory and are never stored or shown. Controls without a backing API
+endpoint are labelled preview in the page. See
+[`docs/CONTROL_PANEL.md`](docs/CONTROL_PANEL.md) for the live-versus-preview
+breakdown.
+
 ## Repository layout
 
 ```
@@ -314,6 +328,7 @@ curl -s "http://127.0.0.1:8430/v1/audit?category=permissions&limit=50" \
 | [`docs/INTEGRATION_STATUS.md`](docs/INTEGRATION_STATUS.md) | current integration status and subsystem boundaries |
 | [`docs/MISSION4_FINAL_REPORT.md`](docs/MISSION4_FINAL_REPORT.md) | final consolidation audit, exact CI/test evidence, estimates, limitations, and cleanup record |
 | [`docs/API.md`](docs/API.md) | HTTP API reference (including `/v1/providers`, `/v1/models`, `/v1/models/route`, messages) |
+| [`docs/CONTROL_PANEL.md`](docs/CONTROL_PANEL.md) | Control Panel UI: serving the static prototype, live vs preview controls, in-memory token handling |
 | [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md) | state machines and transition rules, agent initialize/shutdown/health, per-agent concurrency |
 | [`docs/TASKS.md`](docs/TASKS.md) | task creation, dispatch, per-agent concurrency, retries, approvals, recovery |
 | [`docs/MEMORY.md`](docs/MEMORY.md) | memory records: scopes, permissions, conflict policies, retrieval, expiry, retention, tools |
