@@ -203,6 +203,15 @@ class Container:
     tool_health: ToolHealthMonitor | None = None
     token_authority: TokenAuthority | None = None
     system_evaluator: SystemEvaluator | None = None
+    # ---- Maturity Phase 1: optional runtime subsystems ----
+    model_rate_limiter: Any = None
+    gemini_key_pool: Any = None
+    persona: Any = None
+    adaptive_behavior: Any = None
+    persona_ui: Any = None
+    task_model_policy: Any = None
+    execution_router: Any = None
+    browser_manager: Any = None
 
     def close(self) -> None:
         # The scheduler owns a database-backed background loop too.  Stop it before
@@ -215,6 +224,11 @@ class Container:
             self.plan_orchestrator.close()
         if self.observability_pipeline is not None:
             self.observability_pipeline.shutdown()
+        if self.browser_manager is not None and self.browser_manager.is_open:
+            try:
+                self.browser_manager.close()
+            except Exception as exc:  # a browser failure must not keep the database open
+                self.logger.warning("browser_close_failed", error_type=type(exc).__name__)
         self.uow.close()
 
 
@@ -343,6 +357,7 @@ def default_model_router(
     circuit_breaker: CircuitBreaker | None = None,
     budget_ledger: BudgetLedger | None = None,
     performance_tracker: ProviderPerformanceTracker | None = None,
+    rate_limiter: Any = None,
 ) -> ModelRouter:
     fallback = FallbackPolicy.from_pairs(parse_fallback_pairs(settings.model_fallbacks))
     retry_policy = None
@@ -362,6 +377,7 @@ def default_model_router(
         circuit_breaker=circuit_breaker,
         budget_ledger=budget_ledger,
         performance_tracker=performance_tracker,
+        rate_limiter=rate_limiter,
     )
 
 
@@ -526,11 +542,34 @@ def build_container(
         events=events,
         clock=clock,
     )
+    from .execution.tool_adapters import register_workspace_tools
+    from .runtime_wiring import (
+        build_browser_manager,
+        build_execution_router,
+        build_gemini_key_pool,
+        build_model_rate_limiter,
+        build_persona_bundle,
+    )
+
+    model_rate_limiter = build_model_rate_limiter(settings)
+    gemini_key_pool = build_gemini_key_pool(settings, env=env)
+    persona, adaptive_behavior, persona_ui, task_model_policy = build_persona_bundle(settings)
+    execution_router = build_execution_router(settings)
+    browser_manager = build_browser_manager(settings)
+    if settings.enable_workspace_tools:
+        register_workspace_tools(
+            tool_registry,
+            execution_router=execution_router,
+            workspace_root=Path(settings.workspace_root),
+            browser_manager=browser_manager,
+        )
+
     model_router = router or default_model_router(
         settings,
         providers,
         logger=log,
         circuit_breaker=circuit_breaker,
+        rate_limiter=model_rate_limiter,
         budget_ledger=budget_ledger,
         performance_tracker=provider_performance,
     )
@@ -956,4 +995,12 @@ def build_container(
             )
         ),
         system_evaluator=SystemEvaluator(),
+        model_rate_limiter=model_rate_limiter,
+        gemini_key_pool=gemini_key_pool,
+        persona=persona,
+        adaptive_behavior=adaptive_behavior,
+        persona_ui=persona_ui,
+        task_model_policy=task_model_policy,
+        execution_router=execution_router,
+        browser_manager=browser_manager,
     )

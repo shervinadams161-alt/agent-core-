@@ -38,8 +38,9 @@ DispatchFn = Callable[[Path, ExecutionRequest], ExecutionResult]
 
 
 def _safe_job_dir_name(job_id: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", job_id.strip())
-    return cleaned.strip("._") or "job"
+    """Turn ``job_id`` into one directory name; spaces survive, separators do not."""
+    cleaned = re.sub(r"[^A-Za-z0-9._ -]+", "_", job_id.strip())
+    return cleaned.strip("._ ") or "job"
 
 
 def _truncate_bytes(data: bytes, max_bytes: int) -> tuple[str, bool]:
@@ -89,10 +90,21 @@ class LocalSandboxBackend:
     def workspace_root(self) -> Path:
         return self._workspace_root
 
-    def execute(self, request: ExecutionRequest) -> ExecutionResult:
+    def execute(
+        self, request: ExecutionRequest, *, working_dir: str | Path | None = None
+    ) -> ExecutionResult:
+        """Run ``request`` in its job directory, or in an existing ``working_dir``.
+
+        ``working_dir`` is used exactly as named and must be inside the workspace root.
+        """
         started = time.perf_counter()
-        job_dir = self._workspace_root / _safe_job_dir_name(request.job_id)
-        job_dir.mkdir(parents=True, exist_ok=True)
+        if working_dir is None:
+            job_dir = self._workspace_root / _safe_job_dir_name(request.job_id)
+            job_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            job_dir = Path(working_dir).resolve()
+            if not job_dir.is_relative_to(self._workspace_root):
+                raise ValueError(f"working_dir escapes workspace root: {working_dir}")
 
         cmd = list(request.command)
         if request.script_content is not None:
