@@ -138,16 +138,22 @@ runs **only** when `AGENT_CORE_ANTHROPIC_API_KEY` and
 Speaks the Google Gemini API (`v1beta`) directly with `urllib.request` (no SDK
 dependency). Full guide: [`GEMINI.md`](GEMINI.md).
 
-- Registered only when `GEMINI_API_KEY` (or `AGENT_CORE_GEMINI_API_KEY`) is
-  set. Optional `AGENT_CORE_GEMINI_BASE_URL`, `AGENT_CORE_GEMINI_MODELS`,
-  `AGENT_CORE_GEMINI_ENABLED`, `AGENT_CORE_GEMINI_THINKING_LEVEL`.
+- Registered when `GEMINI_API_KEY` (or `AGENT_CORE_GEMINI_API_KEY`) or
+  `GEMINI_API_KEYS` is set. Optional `AGENT_CORE_GEMINI_BASE_URL`,
+  `AGENT_CORE_GEMINI_MODELS`, `AGENT_CORE_GEMINI_ENABLED`,
+  `AGENT_CORE_GEMINI_THINKING_LEVEL`. When multiple keys are provided via
+  `GEMINI_API_KEYS` (or `KeyCooldownPool`), `GeminiProvider` selects the next
+  healthy key per attempt, places a key on cooldown on HTTP 429/503 (honoring
+  numeric `Retry-After` when present) and rate-limit/unavailable errors, and
+  rotates without ever logging raw keys; single `GEMINI_API_KEY` usage remains
+  100% backwards compatible.
 - Endpoints: `POST {base_url}/v1beta/models/{model}:generateContent` and
   `:streamGenerateContent?alt=sse`; auth via the `x-goog-api-key` header
   (never `?key=`), so the key never appears in URLs.
 - Default models (verified 2026-12-14): `gemini-4-hydrogen` (default),
-  `gemini-4-carbon`, `gemini-4-neon`, `gemini-3.5-flash-lite`. Model ids are
-  configuration, validated, never silently substituted; override with
-  `AGENT_CORE_GEMINI_MODELS` / `AGENT_CORE_MODEL`.
+  `gemini-4-carbon`, `gemini-4-neon`, `gemini-helium`, `gemini-3.5-flash-lite`.
+  Model ids are configuration, validated, never silently substituted; override
+  with `AGENT_CORE_GEMINI_MODELS` / `AGENT_CORE_MODEL`.
 - Request mapping: `system` → `systemInstruction`; `user`/`assistant`/`tool`
   messages → `contents` (`model` role for assistant; `functionCall` /
   `functionResponse` parts for tools); `tools` → `functionDeclarations` with
@@ -157,7 +163,9 @@ dependency). Full guide: [`GEMINI.md`](GEMINI.md).
   (`STOP→stop`, `MAX_TOKENS→length`, `SAFETY`/`RECITATION`/`BLOCKLIST`/
   `PROHIBITED_CONTENT→content_filter`); `usageMetadata` → `ModelUsage`
   (`thoughtsTokenCount` folded into output tokens); `responseId` →
-  `provider_request_id`; `modelVersion` → `metadata`; no pricing guessed.
+  `provider_request_id`; `modelVersion` → `metadata`; verified default Gemini
+  USD pricing (Dec 2026) is supplied by `PricingCatalog` (`DEFAULT_GEMINI_PRICING`)
+  and remains overrideable, while uncataloged models report unknown cost.
 - Streaming: SSE `data:` chunks (no `[DONE]`; ends at EOF); partial failures
   raise `ProviderStreamError`.
 - Error mapping: Google `error.status` + HTTP status → the existing taxonomy

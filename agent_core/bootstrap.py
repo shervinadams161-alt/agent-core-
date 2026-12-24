@@ -13,7 +13,8 @@ inject a fully custom :class:`ProviderRegistry` / :class:`ModelRouter`.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -85,9 +86,11 @@ from .providers.intelligence import (
     BudgetLedger,
     BudgetLimits,
     CircuitBreaker,
+    PricingCatalog,
     ProviderPerformanceTracker,
 )
 from .providers.mock import MockProvider
+from .providers.rate_limiter import KeyCooldownPool
 from .providers.registry import ProviderRegistry
 from .providers.router import FallbackPolicy, ModelRouter
 from .reasoning import (
@@ -262,11 +265,29 @@ def _configured_models(
     return tuple(selected)
 
 
+def _env_has_gemini_key(source: Mapping[str, str]) -> bool:
+    return bool(
+        source.get("GEMINI_API_KEY", "").strip()
+        or source.get("AGENT_CORE_GEMINI_API_KEY", "").strip()
+        or source.get("GEMINI_API_KEYS", "").strip()
+    )
+
+
+def _env_secret_values(source: Mapping[str, str], key: str) -> tuple[str, ...]:
+    raw = source.get(key)
+    if not raw or len(raw.strip()) < 6:
+        return ()
+    if key.upper().endswith("KEYS"):
+        return tuple(piece.strip() for piece in re.split(r"[,\n]+", raw) if len(piece.strip()) >= 6)
+    return (raw.strip(),)
+
+
 def build_provider_from_config(
     config: ProviderConfig,
     *,
     clock: Clock | None = None,
     logger: JsonLogger | None = None,
+    key_pool: KeyCooldownPool | None = None,
 ) -> ModelProvider:
     """Construct a concrete provider for a validated :class:`ProviderConfig`."""
     config.validate()
@@ -309,13 +330,23 @@ def build_provider_from_config(
             ),
         )
         thinking_level = config.extra.get("thinking_level")
+        effective_keys = config.effective_api_keys
+        resolved_pool: KeyCooldownPool | None = key_pool
+        if resolved_pool is None and len(effective_keys) >= 2:
+            resolved_pool = KeyCooldownPool(
+                effective_keys,
+                default_cooldown_seconds=config.cooldown_seconds,
+            )
         return GeminiProvider(
             name=config.name,
             api_key=config.api_key,
+            api_keys=config.api_keys if len(effective_keys) >= 2 else None,
+            key_pool=resolved_pool,
             base_url=config.base_url or "https://generativelanguage.googleapis.com",
             models=models,
             timeout_seconds=config.timeout_seconds,
             thinking_level=str(thinking_level) if thinking_level else None,
+            key_cooldown_seconds=config.cooldown_seconds,
             logger=logger,
         )
     raise ValueError(f"unsupported provider kind: {config.kind}")  # pragma: no cover
@@ -338,9 +369,25 @@ def default_provider_registry(
     names one explicitly.
     """
     source: Mapping[str, str] = os.environ if env is None else env
+    effective_env: dict[str, str] = dict(source)
+    gemini_disabled = effective_env.get("AGENT_CORE_GEMINI_ENABLED", "").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    if (
+        settings.gemini_api_keys
+        and settings.model_provider == "gemini"
+        and not _env_has_gemini_key(effective_env)
+        and not gemini_disabled
+    ):
+        effective_env["GEMINI_API_KEYS"] = ",".join(settings.gemini_api_keys)
     registry = ProviderRegistry(clock=clock)
     try:
-        configs = provider_configs_from_env(source, include_mock_default=not settings.is_production)
+        configs = provider_configs_from_env(
+            effective_env, include_mock_default=not settings.is_production
+        )
     except Exception:
         # Provider configuration errors are surfaced when the container is built.
         raise
@@ -358,6 +405,7 @@ def default_model_router(
     budget_ledger: BudgetLedger | None = None,
     performance_tracker: ProviderPerformanceTracker | None = None,
     rate_limiter: Any = None,
+    pricing_catalog: PricingCatalog | None = None,
 ) -> ModelRouter:
     fallback = FallbackPolicy.from_pairs(parse_fallback_pairs(settings.model_fallbacks))
     retry_policy = None
@@ -378,6 +426,7 @@ def default_model_router(
         budget_ledger=budget_ledger,
         performance_tracker=performance_tracker,
         rate_limiter=rate_limiter,
+        pricing_catalog=pricing_catalog,
     )
 
 
@@ -385,6 +434,7 @@ def default_model_context_builder(
     settings: Settings,
     *,
     env: Mapping[str, str] | None = None,
+    extra_secrets: Iterable[str | None] = (),
 ) -> ModelContextBuilder:
     budget = ContextBudget(
         max_context_tokens=settings.context_max_tokens,
@@ -399,8 +449,11 @@ def default_model_context_builder(
         extra_secrets=(
             settings.api_token,
             settings.operator_key,
-            source.get("GEMINI_API_KEY"),
-            source.get("AGENT_CORE_GEMINI_API_KEY"),
+            *_env_secret_values(source, "GEMINI_API_KEY"),
+            *_env_secret_values(source, "AGENT_CORE_GEMINI_API_KEY"),
+            *_env_secret_values(source, "GEMINI_API_KEYS"),
+            *settings.gemini_api_keys,
+            *extra_secrets,
         ),
     )
     return ModelContextBuilder(budget=budget, redactor=redactor)
@@ -486,11 +539,21 @@ def build_container(
     providers = provider_registry or default_provider_registry(
         settings, env=env, clock=clock, logger=log
     )
+    source_env: Mapping[str, str] = os.environ if env is None else env
+    provider_secrets = tuple(key for c in providers.configs() for key in c.effective_api_keys)
     # Every credential this process holds becomes a known secret for the shared
     # redactor, so it is scrubbed from logs, diagnostics and model context even
     # when it does not look like a credential.
     register_secrets(
-        (settings.api_token, settings.operator_key, *(c.api_key for c in providers.configs()))
+        (
+            settings.api_token,
+            settings.operator_key,
+            *settings.gemini_api_keys,
+            *_env_secret_values(source_env, "GEMINI_API_KEY"),
+            *_env_secret_values(source_env, "AGENT_CORE_GEMINI_API_KEY"),
+            *_env_secret_values(source_env, "GEMINI_API_KEYS"),
+            *provider_secrets,
+        )
     )
     circuit_breaker = CircuitBreaker()
     budget_ledger = BudgetLedger(
@@ -553,6 +616,10 @@ def build_container(
 
     model_rate_limiter = build_model_rate_limiter(settings)
     gemini_key_pool = build_gemini_key_pool(settings, env=env)
+    if providers.has("gemini"):
+        provider_pool = getattr(providers.get("gemini"), "key_pool", None)
+        if provider_pool is not None:
+            gemini_key_pool = provider_pool
     persona, adaptive_behavior, persona_ui, task_model_policy = build_persona_bundle(settings)
     execution_router = build_execution_router(settings)
     browser_manager = build_browser_manager(settings)
@@ -573,7 +640,11 @@ def build_container(
         budget_ledger=budget_ledger,
         performance_tracker=provider_performance,
     )
-    model_context_builder = context_builder or default_model_context_builder(settings, env=env)
+    model_context_builder = context_builder or default_model_context_builder(
+        settings,
+        env=env,
+        extra_secrets=provider_secrets,
+    )
     model_options = ModelTaskOptions(
         streaming=settings.model_streaming,
         default_max_output_tokens=settings.model_max_output_tokens,

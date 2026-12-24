@@ -45,6 +45,7 @@ from .config import (
 )
 from .gemini import DEFAULT_GEMINI_MODELS, GeminiProvider
 from .http import HttpResponse, HttpTransport, UrllibTransport
+from .intelligence import DEFAULT_GEMINI_PRICING, ModelPricing, PriceQuote, PricingCatalog
 from .mock import MockProvider, MockScriptEntry
 from .rate_limiter import AdaptiveModelRateLimiter, KeyCooldownPool, RateLimitPolicy
 from .registry import ProviderRegistry
@@ -61,6 +62,7 @@ from .router import (
 __all__ = [
     "DEFAULT_ANTHROPIC_MODELS",
     "DEFAULT_GEMINI_MODELS",
+    "DEFAULT_GEMINI_PRICING",
     "SUPPORTED_PROVIDER_KINDS",
     "AdaptiveModelRateLimiter",
     "AnthropicProvider",
@@ -74,6 +76,7 @@ __all__ = [
     "MockScriptEntry",
     "ModelCapabilities",
     "ModelMessage",
+    "ModelPricing",
     "ModelProvider",
     "ModelRequest",
     "ModelRequirements",
@@ -81,6 +84,8 @@ __all__ = [
     "ModelRouter",
     "ModelSpec",
     "ModelUsage",
+    "PriceQuote",
+    "PricingCatalog",
     "ProviderConfig",
     "ProviderHealth",
     "ProviderRegistry",

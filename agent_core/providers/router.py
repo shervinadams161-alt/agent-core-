@@ -63,6 +63,7 @@ from .config import ProviderConfig, RetryPolicy
 from .intelligence import (
     BudgetLedger,
     CircuitBreaker,
+    ModelPricing,
     PricingCatalog,
     ProviderPerformanceTracker,
     UsageRecord,
@@ -590,31 +591,53 @@ class ModelRouter:
                 f"max_output_tokens_exceeds_model_limit:{request.max_output_tokens}>{caps.max_output_tokens}"
             )
         if constraints is not None and constraints.prices_matter:
-            reasons.extend(self._cost_reasons(caps, request, constraints))
+            reasons.extend(
+                self._cost_reasons(caps, request, constraints, provider=provider, model=model)
+            )
         _ = config
         return reasons
 
+    def _catalog_pricing(self, provider: str, model: str) -> ModelPricing | None:
+        cleaned_model = model[len("models/") :] if model.startswith("models/") else model
+        return self._pricing.get_pricing(provider, cleaned_model)
+
     @staticmethod
-    def _estimate_cost(caps: ModelCapabilities, request: ModelRequest) -> Decimal | None:
-        """Pre-call estimate from declared rates. ``None`` when either rate is undeclared."""
-        if caps.input_cost_per_1k_tokens is None or caps.output_cost_per_1k_tokens is None:
+    def _estimate_cost(
+        caps: ModelCapabilities,
+        request: ModelRequest,
+        *,
+        pricing: ModelPricing | None = None,
+    ) -> Decimal | None:
+        """Pre-call estimate from declared rates or catalog pricing. ``None`` when unknown."""
+        if caps.input_cost_per_1k_tokens is not None and caps.output_cost_per_1k_tokens is not None:
+            rate_in = to_decimal(caps.input_cost_per_1k_tokens, field="input_cost_per_1k_tokens")
+            rate_out = to_decimal(caps.output_cost_per_1k_tokens, field="output_cost_per_1k_tokens")
+        elif pricing is not None:
+            rate_in = pricing.input_per_1k_usd
+            rate_out = pricing.output_per_1k_usd
+        else:
             return None
-        rate_in = to_decimal(caps.input_cost_per_1k_tokens, field="input_cost_per_1k_tokens")
-        rate_out = to_decimal(caps.output_cost_per_1k_tokens, field="output_cost_per_1k_tokens")
         total = (
             Decimal(request.estimated_input_tokens()) * rate_in
             + Decimal(request.max_output_tokens) * rate_out
         ) / Decimal(1000)
         return quantize_cost(total)
 
-    @classmethod
     def _cost_reasons(
-        cls,
+        self,
         caps: ModelCapabilities,
         request: ModelRequest,
         constraints: RouteConstraints,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
     ) -> list[str]:
-        estimate = cls._estimate_cost(caps, request)
+        pricing = (
+            self._catalog_pricing(provider, model)
+            if provider is not None and model is not None
+            else None
+        )
+        estimate = self._estimate_cost(caps, request, pricing=pricing)
         if estimate is None:
             return ["pricing_unknown"]
         limit = constraints.max_estimated_cost_usd
@@ -645,7 +668,11 @@ class ModelRouter:
                 except Exception:
                     caps = None
                 if caps is not None:
-                    value = self._estimate_cost(caps, request)
+                    value = self._estimate_cost(
+                        caps,
+                        request,
+                        pricing=self._catalog_pricing(provider, model),
+                    )
                     estimate = None if value is None else money_str(value)
             evaluations.append(
                 CandidateEvaluation(

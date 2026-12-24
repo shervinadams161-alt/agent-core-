@@ -51,6 +51,7 @@ from agent_core.models import TaskStatus
 from agent_core.providers.base import ModelMessage, ModelRequest, ModelUsage
 from agent_core.providers.gemini import GeminiProvider
 from agent_core.providers.http import UrllibTransport
+from agent_core.providers.intelligence import DEFAULT_GEMINI_PRICING
 
 from .support import (
     RealConfig,
@@ -614,7 +615,14 @@ class TestRuntimeIntegration:
             assert usage["input_tokens"] > 0
             assert usage["output_tokens"] > 0
             assert usage["total_tokens"] > 0
-            assert usage["estimated_cost_usd"] is None
+            cleaned_model = (
+                cfg.model[len("models/") :] if cfg.model.startswith("models/") else cfg.model
+            )
+            if cleaned_model in DEFAULT_GEMINI_PRICING:
+                assert usage["estimated_cost_usd"] is not None
+                assert usage["estimated_cost_usd"] >= 0
+            else:
+                assert usage["estimated_cost_usd"] is None
             assert cfg.api_key not in json.dumps(history.to_dict())
             assert _PING_PROMPT not in json.dumps(invocation)
             record_usage("F1_runtime_integration", usage, model=cfg.model)

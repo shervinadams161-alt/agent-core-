@@ -109,6 +109,7 @@ class ProviderConfig:
     name: str
     kind: str = "mock"
     api_key: str | None = None
+    api_keys: tuple[str, ...] = ()
     base_url: str | None = None
     timeout_seconds: float = 30.0
     max_output_tokens: int = 1024
@@ -162,22 +163,12 @@ class ProviderConfig:
         ).validate()
         self._validate_api_key()
 
-    def _validate_api_key(self) -> None:
-        """Reject a credential that cannot be in this provider kind's format.
-
-        Only the *format* is checked, and only when a key is present.  A
-        missing key is not a startup error: the provider registers as
-        unavailable (``credentials_missing``) and every call fails explicitly.
-        Compatible proxies opt out with ``skip_key_validation``.  Neither the
-        message nor ``details`` ever contains the key or a part of it.
-        """
-        if self.kind == "mock" or self.skip_key_validation or not self.api_key:
-            return
+    def _validate_single_key(self, key: str, *, field_name: str) -> None:
         if self.kind == "anthropic":
-            matches = bool(ANTHROPIC_KEY_RE.match(self.api_key))
+            matches = bool(ANTHROPIC_KEY_RE.match(key))
             expected = "sk-ant-…"
         else:
-            matches = any(pattern.match(self.api_key) for pattern in GEMINI_KEY_RES)
+            matches = any(pattern.match(key) for pattern in GEMINI_KEY_RES)
             expected = "AIza… or AQ.…"
         if matches:
             return
@@ -189,10 +180,36 @@ class ProviderConfig:
             details={
                 "provider": self.name,
                 "kind": self.kind,
-                "field": f"AGENT_CORE_{self.kind.upper()}_API_KEY",
+                "field": field_name,
                 "skip_validation": skip_env,
             },
         )
+
+    def _validate_api_key(self) -> None:
+        """Reject a credential that cannot be in this provider kind's format.
+
+        Only the *format* is checked, and only when a key is present.  A
+        missing key is not a startup error: the provider registers as
+        unavailable (``credentials_missing``) and every call fails explicitly.
+        Compatible proxies opt out with ``skip_key_validation``.  Neither the
+        message nor ``details`` ever contains the key or a part of it.
+        """
+        if self.kind == "mock" or self.skip_key_validation:
+            return
+        if self.api_key:
+            self._validate_single_key(
+                self.api_key, field_name=f"AGENT_CORE_{self.kind.upper()}_API_KEY"
+            )
+        for candidate in self.api_keys:
+            cleaned = candidate.strip() if isinstance(candidate, str) else ""
+            if not cleaned:
+                continue
+            field_name = (
+                "GEMINI_API_KEYS"
+                if self.kind == "gemini"
+                else f"AGENT_CORE_{self.kind.upper()}_API_KEY"
+            )
+            self._validate_single_key(cleaned, field_name=field_name)
 
     def retry_policy(self) -> RetryPolicy:
         return RetryPolicy(
@@ -202,8 +219,21 @@ class ProviderConfig:
         )
 
     @property
+    def effective_api_keys(self) -> tuple[str, ...]:
+        """Ordered, deduplicated non-empty API keys combining ``api_key`` and ``api_keys``."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw in (self.api_key, *self.api_keys):
+            if isinstance(raw, str):
+                cleaned = raw.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    ordered.append(cleaned)
+        return tuple(ordered)
+
+    @property
     def has_credentials(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.effective_api_keys)
 
     def to_public_dict(self) -> dict[str, Any]:
         """Configuration snapshot safe for logs and API output (no credentials)."""
@@ -220,6 +250,7 @@ class ProviderConfig:
             "cooldown_seconds": self.cooldown_seconds,
             "priority": self.priority,
             "api_key_configured": self.has_credentials,
+            "api_key_count": len(self.effective_api_keys),
             "key_validation_skipped": self.skip_key_validation,
         }
 
@@ -256,6 +287,22 @@ def _env_int(env: Mapping[str, str], key: str, default: int) -> int:
         return int(raw)
     except ValueError as exc:
         raise ConfigError(f"{key} must be an integer", details={"field": key}) from exc
+
+
+def _env_keys(env: Mapping[str, str], *var_names: str) -> tuple[str, ...]:
+    """Parse comma/newline-separated API keys across env vars, deduplicating in order."""
+    keys: list[str] = []
+    seen: set[str] = set()
+    for var_name in var_names:
+        raw = env.get(var_name)
+        if not raw:
+            continue
+        for piece in re.split(r"[,\n]+", raw):
+            cleaned = piece.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
+    return tuple(keys)
 
 
 def _env_bool(env: Mapping[str, str], key: str, default: bool) -> bool:
@@ -305,9 +352,12 @@ def provider_configs_from_env(
 
     * If ``AGENT_CORE_ANTHROPIC_API_KEY`` is present, an ``anthropic`` provider
       is configured (enabled unless ``AGENT_CORE_ANTHROPIC_ENABLED=false``).
-    * If ``GEMINI_API_KEY`` (or ``AGENT_CORE_GEMINI_API_KEY``) is present, a
-      ``gemini`` provider is configured (enabled unless
-      ``AGENT_CORE_GEMINI_ENABLED=false``).
+    * If ``GEMINI_API_KEY`` (or ``AGENT_CORE_GEMINI_API_KEY``) or
+      ``GEMINI_API_KEYS`` is present, a ``gemini`` provider is configured
+      (enabled unless ``AGENT_CORE_GEMINI_ENABLED=false``). Multiple keys in
+      ``GEMINI_API_KEYS`` (or alongside ``GEMINI_API_KEY``) are attached to
+      the provider configuration for :class:`KeyCooldownPool` rotation while
+      keeping single ``GEMINI_API_KEY`` behavior 100% backwards compatible.
     * ``AGENT_CORE_MOCK_PROVIDERS`` (comma separated) registers mock providers
       under those names.
     * When neither is configured and ``include_mock_default`` is true, a
@@ -347,7 +397,16 @@ def provider_configs_from_env(
         cfg.validate()
         configs.append(cfg)
 
-    gemini_key = _env_str(env, "GEMINI_API_KEY") or _env_str(env, "AGENT_CORE_GEMINI_API_KEY")
+    gemini_single = _env_str(env, "GEMINI_API_KEY") or _env_str(env, "AGENT_CORE_GEMINI_API_KEY")
+    gemini_multi = _env_keys(env, "GEMINI_API_KEYS")
+    gemini_keys_list: list[str] = []
+    seen_gemini_keys: set[str] = set()
+    for candidate in ((gemini_single,) if gemini_single else ()) + gemini_multi:
+        if candidate and candidate not in seen_gemini_keys:
+            seen_gemini_keys.add(candidate)
+            gemini_keys_list.append(candidate)
+    gemini_key = gemini_keys_list[0] if gemini_keys_list else None
+    gemini_api_keys = tuple(gemini_keys_list) if len(gemini_keys_list) >= 2 else ()
     if gemini_key:
         gemini_models = _env_str(env, "AGENT_CORE_GEMINI_MODELS")
         gemini_extra: dict[str, Any] = {}
@@ -360,6 +419,7 @@ def provider_configs_from_env(
             name="gemini",
             kind="gemini",
             api_key=gemini_key,
+            api_keys=gemini_api_keys,
             base_url=_env_str(
                 env, "AGENT_CORE_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com"
             ),

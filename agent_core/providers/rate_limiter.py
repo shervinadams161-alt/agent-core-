@@ -17,6 +17,7 @@ Designed to plug optionally into :class:`~agent_core.providers.router.ModelRoute
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -37,6 +38,17 @@ def _redact_key(key: str, index: int) -> str:
     return f"key#{index + 1}(***)"
 
 
+def _positive_finite_float(value: object) -> float | None:
+    if (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and value > 0
+    ):
+        return float(value)
+    return None
+
+
 def _extract_retry_after(
     error: BaseException | None, explicit: float | None = None
 ) -> float | None:
@@ -48,10 +60,9 @@ def _extract_retry_after(
         if isinstance(details, Mapping):
             candidates.append(details.get("retry_after_seconds"))
     for value in candidates:
-        if isinstance(value, bool):
-            continue
-        if isinstance(value, int | float) and value > 0:
-            return float(value)
+        parsed = _positive_finite_float(value)
+        if parsed is not None:
+            return parsed
     return None
 
 
@@ -64,9 +75,20 @@ def is_throttle_error(error: BaseException) -> bool:
             return True
         if getattr(error, "code", None) in _THROTTLE_CODES:
             return True
+        status_attr = getattr(error, "upstream_status", None)
+        if (
+            isinstance(status_attr, int)
+            and not isinstance(status_attr, bool)
+            and status_attr in _THROTTLE_HTTP_STATUSES
+        ):
+            return True
         details = getattr(error, "details", None)
         if isinstance(details, Mapping):
-            status = details.get("status_code") or details.get("http_status")
+            status = (
+                details.get("status_code")
+                or details.get("http_status")
+                or details.get("upstream_status")
+            )
             if isinstance(status, int) and not isinstance(status, bool):
                 return status in _THROTTLE_HTTP_STATUSES
     return False
@@ -345,9 +367,15 @@ class KeyCooldownPool:
         """Place a key on cooldown and advance the cursor past it."""
         with self._lock:
             idx = self._resolve_index_locked(key_or_index)
-            base = self._default_cooldown_seconds if seconds is None else max(0.0, float(seconds))
-            if retry_after_seconds is not None and retry_after_seconds > 0:
-                base = max(base, float(retry_after_seconds))
+            parsed_retry_after = _positive_finite_float(retry_after_seconds)
+            if seconds is not None and parsed_retry_after is not None:
+                base = max(max(0.0, float(seconds)), parsed_retry_after)
+            elif parsed_retry_after is not None:
+                base = parsed_retry_after
+            elif seconds is not None:
+                base = max(0.0, float(seconds))
+            else:
+                base = self._default_cooldown_seconds
             now = self._clock()
             entry = self._entries[idx]
             entry.cooldown_until = max(entry.cooldown_until, now + base)
@@ -355,6 +383,22 @@ class KeyCooldownPool:
             if self._cursor == idx:
                 self._cursor = (idx + 1) % len(self._entries)
             return base
+
+    def redact(self, text: str) -> str:
+        """Replace any API key held by this pool in ``text`` with ``[redacted]``."""
+        if not text:
+            return text
+        with self._lock:
+            secrets = sorted(
+                (entry.secret for entry in self._entries if len(entry.secret) >= 4),
+                key=len,
+                reverse=True,
+            )
+        redacted = text
+        for secret in secrets:
+            if secret in redacted:
+                redacted = redacted.replace(secret, "[redacted]")
+        return redacted
 
     def mark_success(self, key_or_index: int | str) -> None:
         """Record a successful request with this key."""

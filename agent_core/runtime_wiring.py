@@ -8,6 +8,7 @@ and deployments see zero behavior change unless explicitly opted in.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -49,15 +50,23 @@ def build_gemini_key_pool(
 ) -> KeyCooldownPool | None:
     """Build a redacted KeyCooldownPool when Gemini API keys are configured."""
     source: Mapping[str, str] = os.environ if env is None else env
-    keys: list[str] = list(settings.gemini_api_keys)
-    if not keys:
-        raw_multi = source.get("GEMINI_API_KEYS", "")
-        if raw_multi.strip():
-            keys = [k.strip() for k in raw_multi.split(",") if k.strip()]
-    if not keys:
-        single = source.get("GEMINI_API_KEY", "").strip()
-        if single:
-            keys = [single]
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | None) -> None:
+        if not raw:
+            return
+        for piece in re.split(r"[,\n]+", raw):
+            cleaned = piece.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
+
+    for item in settings.gemini_api_keys:
+        _add(item)
+    _add(source.get("GEMINI_API_KEY"))
+    _add(source.get("AGENT_CORE_GEMINI_API_KEY"))
+    _add(source.get("GEMINI_API_KEYS"))
     if not keys:
         return None
     return KeyCooldownPool(keys)
