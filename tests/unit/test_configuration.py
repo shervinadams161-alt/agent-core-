@@ -339,6 +339,20 @@ class TestGeminiProviderConfigFromEnv:
         )
         assert configs[0].api_key == FAKE_GEMINI_KEY
 
+    def test_gemini_api_keys_env_configures_multi_key_provider(self) -> None:
+        configs = provider_configs_from_env(
+            {"GEMINI_API_KEYS": f"{FAKE_GEMINI_KEY},{FAKE_GEMINI_AUTH_KEY}"}
+        )
+        assert [c.name for c in configs] == ["gemini"]
+        assert configs[0].api_key == FAKE_GEMINI_KEY
+        assert configs[0].api_keys == (FAKE_GEMINI_KEY, FAKE_GEMINI_AUTH_KEY)
+        assert configs[0].effective_api_keys == (FAKE_GEMINI_KEY, FAKE_GEMINI_AUTH_KEY)
+        public = configs[0].to_public_dict()
+        assert public["api_key_configured"] is True
+        assert public["api_key_count"] == 2
+        assert FAKE_GEMINI_KEY not in str(public)
+        assert FAKE_GEMINI_AUTH_KEY not in str(public)
+
     def test_gemini_disabled_flag(self) -> None:
         configs = provider_configs_from_env(
             {"GEMINI_API_KEY": FAKE_GEMINI_KEY, "AGENT_CORE_GEMINI_ENABLED": "false"}

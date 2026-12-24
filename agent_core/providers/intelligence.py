@@ -86,6 +86,7 @@ class CircuitBreaker:
 
 COST_QUANTUM = Decimal("0.00000001")
 _THOUSAND = Decimal(1000)
+_MILLION_TO_THOUSAND = Decimal(1000)
 SCOPE_KINDS = frozenset(
     {"supervisor", "coordination", "mission", "agent", "task", "role", "provider"}
 )
@@ -236,6 +237,11 @@ class ModelPricing:
         )
 
 
+def _per_1m_to_per_1k(rate_per_1m: str) -> Decimal:
+    """Convert a USD per 1M tokens rate into exact USD per 1,000 tokens."""
+    return Decimal(rate_per_1m) / _MILLION_TO_THOUSAND
+
+
 def _parse_effective(value: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(value)
@@ -244,6 +250,47 @@ def _parse_effective(value: str) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed
+
+
+DEFAULT_GEMINI_PRICING_VERSION = "gemini-2026-12"
+DEFAULT_GEMINI_PRICING_EFFECTIVE_FROM = "2026-12-01"
+
+#: Verified default Gemini USD token rates (per 1M tokens, stored as exact
+#: per-1k Decimals) from official Google AI Studio documentation as of Dec 2026.
+#: Override any entry via ``PricingCatalog(entries=...)`` or ``set_pricing()``.
+DEFAULT_GEMINI_PRICING: dict[str, ModelPricing] = {
+    "gemini-4-carbon": ModelPricing(
+        input_per_1k_usd=_per_1m_to_per_1k("4.00"),
+        output_per_1k_usd=_per_1m_to_per_1k("20.00"),
+        cached_input_per_1k_usd=_per_1m_to_per_1k("0.20"),
+        pricing_version=DEFAULT_GEMINI_PRICING_VERSION,
+        effective_from=DEFAULT_GEMINI_PRICING_EFFECTIVE_FROM,
+    ),
+    "gemini-4-neon": ModelPricing(
+        input_per_1k_usd=_per_1m_to_per_1k("3.00"),
+        output_per_1k_usd=_per_1m_to_per_1k("15.00"),
+        pricing_version=DEFAULT_GEMINI_PRICING_VERSION,
+        effective_from=DEFAULT_GEMINI_PRICING_EFFECTIVE_FROM,
+    ),
+    "gemini-4-hydrogen": ModelPricing(
+        input_per_1k_usd=_per_1m_to_per_1k("1.50"),
+        output_per_1k_usd=_per_1m_to_per_1k("7.50"),
+        pricing_version=DEFAULT_GEMINI_PRICING_VERSION,
+        effective_from=DEFAULT_GEMINI_PRICING_EFFECTIVE_FROM,
+    ),
+    "gemini-helium": ModelPricing(
+        input_per_1k_usd=_per_1m_to_per_1k("1.50"),
+        output_per_1k_usd=_per_1m_to_per_1k("7.50"),
+        pricing_version=DEFAULT_GEMINI_PRICING_VERSION,
+        effective_from=DEFAULT_GEMINI_PRICING_EFFECTIVE_FROM,
+    ),
+    "gemini-3.5-flash-lite": ModelPricing(
+        input_per_1k_usd=_per_1m_to_per_1k("0.30"),
+        output_per_1k_usd=_per_1m_to_per_1k("2.50"),
+        pricing_version=DEFAULT_GEMINI_PRICING_VERSION,
+        effective_from=DEFAULT_GEMINI_PRICING_EFFECTIVE_FROM,
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +327,11 @@ class PricingCatalog:
     ``effective_from`` is not after the call time.  A version older than
     ``max_age_days`` is reported as ``stale``.  Nothing is guessed: with no matching
     entry the cost is unknown.
+
+    By default, :data:`DEFAULT_GEMINI_PRICING` is seeded into every new catalog
+    and may be overridden per model (or per ``provider:model`` key) via
+    ``entries`` or :meth:`set_pricing`.  Pass ``include_defaults=False`` to start
+    with an empty catalog.
     """
 
     def __init__(
@@ -288,6 +340,7 @@ class PricingCatalog:
         *,
         max_age_days: float | None = None,
         clock: Callable[[], datetime] | None = None,
+        include_defaults: bool = True,
     ) -> None:
         if max_age_days is not None and not (max_age_days > 0):
             raise ValueError("max_age_days must be positive")
@@ -295,6 +348,9 @@ class PricingCatalog:
         self._entries: dict[str, list[ModelPricing]] = {}
         self._max_age_days = max_age_days
         self._clock = clock or (lambda: datetime.now(UTC))
+        if include_defaults:
+            for key, pricing in DEFAULT_GEMINI_PRICING.items():
+                self.set_pricing(key, pricing)
         for key, pricing in (entries or {}).items():
             self.set_pricing(key, pricing)
 
@@ -331,8 +387,18 @@ class PricingCatalog:
         self, provider: str, model: str, *, at: datetime | None = None
     ) -> ModelPricing | None:
         when = at or self._clock()
+        cleaned_model = model[len("models/") :] if model.startswith("models/") else model
         with self._lock:
-            return self._select(f"{provider}:{model}", when) or self._select(model, when)
+            return (
+                self._select(f"{provider}:{model}", when)
+                or (
+                    self._select(f"{provider}:{cleaned_model}", when)
+                    if cleaned_model != model
+                    else None
+                )
+                or self._select(model, when)
+                or (self._select(cleaned_model, when) if cleaned_model != model else None)
+            )
 
     def price(
         self,
@@ -1893,3 +1959,30 @@ class ProviderPerformanceTracker:
             if st is None or st.total_calls == 0:
                 return 0.0
             return st.total_latency_ms / st.total_calls
+
+
+__all__ = [
+    "COST_QUANTUM",
+    "DEFAULT_GEMINI_PRICING",
+    "DEFAULT_GEMINI_PRICING_EFFECTIVE_FROM",
+    "DEFAULT_GEMINI_PRICING_VERSION",
+    "PRICING_STATUSES",
+    "SCOPE_KINDS",
+    "USAGE_SOURCES",
+    "BudgetLedger",
+    "BudgetLimits",
+    "BudgetSnapshot",
+    "CircuitBreaker",
+    "CircuitState",
+    "ModelPricing",
+    "PriceQuote",
+    "PricingCatalog",
+    "ProviderPerformanceTracker",
+    "ScopeLimit",
+    "UsageRecord",
+    "money_str",
+    "quantize_cost",
+    "scope_key",
+    "split_scope_key",
+    "to_decimal",
+]

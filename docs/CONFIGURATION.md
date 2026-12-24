@@ -384,7 +384,7 @@ Everything here is optional and off by default. The settings are read by
 |---|---|---|
 | `AGENT_CORE_RATE_LIMIT_ENABLED` | `false` | Boolean; pace model calls per `(provider, model)` and back off after a 429/503. Separate from the HTTP API limit, `AGENT_CORE_API_RATE_LIMIT_PER_MINUTE` |
 | `AGENT_CORE_RATE_LIMIT_MIN_INTERVAL_SECONDS` | `0` | Minimum seconds between calls to one model. Must not exceed 30, the limiter's maximum interval; negative values count as `0` |
-| `GEMINI_API_KEYS` | unset | Secret. Comma-separated keys for `Container.gemini_key_pool`; falls back to `GEMINI_API_KEY`. No provider draws from the pool yet, so the Gemini provider still needs `GEMINI_API_KEY` |
+| `GEMINI_API_KEYS` | unset | Secret. Comma-separated Gemini API keys wired into `GeminiProvider` via `KeyCooldownPool` (rotating healthy keys on HTTP 429/503, rate-limit, or unavailable errors while honoring numeric `Retry-After`). Single `GEMINI_API_KEY` usage remains 100% backwards compatible |
 | `AGENT_CORE_PERSONA_FILE` | unset | Path to a persona JSON file, loaded at startup |
 | `AGENT_CORE_ADAPTIVE_MEMORY_PATH` | unset | JSON file that stores adaptive preferences. With a persona and no path they are kept in memory only |
 | `AGENT_CORE_WORKSPACE_ROOT` | `var/workspace` | Directory used by the workspace tools and the execution router |

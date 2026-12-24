@@ -45,23 +45,32 @@ the default).
 export GEMINI_API_KEY="<your-key>"
 # optional alias also accepted:
 # export AGENT_CORE_GEMINI_API_KEY="<your-key>"
+# optional multi-key pool (rotates on HTTP 429/503 while honoring numeric Retry-After):
+# export GEMINI_API_KEYS="<key-1>,<key-2>"
 ```
 
 - `GEMINI_API_KEY` is read first; `AGENT_CORE_GEMINI_API_KEY` is an accepted
-  alias.
+  alias. Setting only `GEMINI_API_KEY` keeps 100% single-key backwards-compatible
+  behavior.
+- `GEMINI_API_KEYS` accepts a comma-separated list of keys wired into
+  `GeminiProvider` through `KeyCooldownPool`: each attempt acquires the next
+  healthy key, places a failing key on cooldown on HTTP 429/503 (honoring
+  numeric `Retry-After` when present) or rate-limit/unavailable errors, and
+  rotates to the next healthy key without ever logging raw keys.
 - Configuration functions in `agent_core.providers.config` read the variable
   and pass the value into the `GeminiProvider`; it is never written to
   `ProviderConfig.to_public_dict()`, `GET /v1/providers`, logs, exceptions,
-  `model_invocations`, or the task result. Only `api_key_configured: true` is
-  ever exposed.
+  `model_invocations`, or the task result. Only `api_key_configured: true` and
+  `api_key_count` are ever exposed.
 - The key is sent **only** in the `x-goog-api-key` request header. The
   provider never uses the `?key=` query parameter, so the key does not appear
   in URLs or access logs.
 - If an upstream error message reflects the key, the provider redacts it
   before storing it in the normalized `ProviderError.details["cause"]`.
-- `SecretRedactor` treats `GEMINI_API_KEY` (and any `*API_KEY*`) as a secret:
-  its value, plus `AIza…` / `AQ.…` credential-shaped strings, are replaced
-  with `[redacted]` before any prompt text reaches a model.
+- `SecretRedactor` treats `GEMINI_API_KEY`, each entry in `GEMINI_API_KEYS`
+  (and any `*API_KEY*` / `*API_KEYS*`), as secrets: their values, plus `AIza…`
+  / `AQ.…` credential-shaped strings, are replaced with `[redacted]` before any
+  prompt text reaches a model.
 
 **GitHub Actions (optional, manual only):** add a repository secret named
 `GEMINI_API_KEY` (Settings → Secrets and variables → Actions). It is used
@@ -96,7 +105,26 @@ override with `AGENT_CORE_GEMINI_MODELS`.
 | `gemini-4-hydrogen` | Default general-purpose | 1,048,576 / 65,536 |
 | `gemini-4-carbon` | Flagship reasoning | 1,048,576 / 32,768 (non-streaming) |
 | `gemini-4-neon` | Frontier, fast completion | 1,048,576 / 65,536 |
+| `gemini-helium` | General-purpose | 1,048,576 / 65,536 |
 | `gemini-3.5-flash-lite` | Low-cost, high-throughput | 1,048,576 / 65,536 |
+
+### Default pricing catalog
+
+`PricingCatalog` (`agent_core/providers/intelligence.py`) ships verified default
+USD rates per 1M tokens (as of **Dec 2026**, stored as exact `Decimal` per 1k
+tokens) for the built-in Gemini models, and remains fully overrideable via
+`PricingCatalog(entries=...)` or `set_pricing(...)`:
+
+| Model id | Input / 1M | Output / 1M | Cached input / 1M |
+|---|---|---|---|
+| `gemini-4-carbon` | `$4.00` | `$20.00` | `$0.20` |
+| `gemini-4-neon` | `$3.00` | `$15.00` | — |
+| `gemini-4-hydrogen` | `$1.50` | `$7.50` | — |
+| `gemini-helium` | `$1.50` | `$7.50` | — |
+| `gemini-3.5-flash-lite` | `$0.30` | `$2.50` | — |
+
+Uncataloged and mock models continue to report `pricing_status="unknown"` and
+`cost_usd=None`.
 
 Unknown ids in `AGENT_CORE_GEMINI_MODELS` are exposed with conservative
 capabilities (1M context / 64K output) so an operator's explicit choice is
@@ -142,7 +170,9 @@ different model.
   `candidatesTokenCount + thoughtsTokenCount` → `output_tokens`
   (Gemini bills thinking tokens as output and reports them separately from
   visible candidates, so the sum aligns `input + output` with `totalTokenCount`).
-  **No pricing is guessed:** `estimated_cost_usd` stays `null`.
+  Default USD rates for the built-in Gemini catalogue are supplied by
+  `PricingCatalog` (`DEFAULT_GEMINI_PRICING`, Dec 2026) when routed through
+  `ModelRouter`; uncataloged models still report `estimated_cost_usd: null`.
 - Errors: Google's `error.status` (`UNAUTHENTICATED`, `PERMISSION_DENIED`,
   `RESOURCE_EXHAUSTED`, `INVALID_ARGUMENT`, `NOT_FOUND`, `UNAVAILABLE`,
   `INTERNAL`, `DEADLINE_EXCEEDED`) and HTTP status map onto the existing
@@ -204,8 +234,9 @@ The invalid key used in negative tests is a harmless non-credential string
 - No loops, no batch calls, no automatic scheduling; each test makes at most
   one provider request.
 - `models.list` (Group C2) is free; no tokens are consumed.
-- The token counts the API reports are recorded and summarized; **no pricing
-  or cost estimate is invented** — `estimated_cost_usd` remains `null`.
+- The token counts the API reports are recorded and summarized; default Gemini
+  catalog rates apply when routed through `ModelRouter`, while uncataloged
+  models keep `estimated_cost_usd: null`.
 
 ## 7. Limits and known gaps
 
@@ -221,7 +252,9 @@ The invalid key used in negative tests is a harmless non-credential string
 - **Model catalogue is a snapshot** — it was verified on 2026-12-14 and will
   drift; confirm with `available_model_names()` and override via
   `AGENT_CORE_GEMINI_MODELS`.
-- **No pricing metadata** — token usage is recorded; cost is never computed.
+- **Default pricing catalog is overrideable** — built-in Gemini rates (Dec 2026)
+  can be overridden or extended via `PricingCatalog(entries=...)` and
+  `set_pricing(...)`; uncataloged models remain `unknown`.
 - **Streaming falls back only before the first chunk** — a stream failure before any output is rerouted to the next compatible candidate like `generate()`; a failure after partial output is `provider_stream_interrupted` and never retried (shared router rule).
 - **Live tests are manual and token-consuming** — they never run in CI.
 

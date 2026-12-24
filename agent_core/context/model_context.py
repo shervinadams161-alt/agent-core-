@@ -52,10 +52,16 @@ class SecretRedactor:
         source = os.environ if env is None else env
         found: list[str] = []
         for key, value in source.items():
-            if not value or len(value) < 6:
+            if not value:
                 continue
             if _SECRET_NAME_RE.search(key):
-                found.append(value)
+                if key.upper().endswith("KEYS"):
+                    for piece in re.split(r"[,\n]+", value):
+                        cleaned = piece.strip()
+                        if len(cleaned) >= 6:
+                            found.append(cleaned)
+                elif len(value) >= 6:
+                    found.append(value)
         for extra in extra_secrets:
             if extra and len(extra) >= 6:
                 found.append(extra)

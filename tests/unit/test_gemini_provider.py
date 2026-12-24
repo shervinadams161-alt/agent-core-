@@ -200,6 +200,7 @@ class TestGeminiProviderContract:
         assert provider.name == "gemini"
         assert [m.name for m in provider.models()] == [m.name for m in DEFAULT_GEMINI_MODELS]
         assert provider.capabilities("gemini-4-hydrogen") is not None
+        assert provider.capabilities("gemini-helium") is not None
         assert provider.capabilities("unknown") is None
 
     def test_default_catalogue_is_configurable(self) -> None:

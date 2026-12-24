@@ -29,21 +29,28 @@ Usage mapping: ``promptTokenCount`` becomes ``input_tokens`` and
 ``candidatesTokenCount + thoughtsTokenCount`` becomes ``output_tokens`` (the
 Gemini API bills thinking tokens as output and reports them separately from
 visible candidates, so summing keeps ``input + output`` aligned with
-``totalTokenCount``).  No pricing metadata is guessed.
+``totalTokenCount``).  Default pricing for verified Gemini models is supplied
+by :data:`agent_core.providers.intelligence.DEFAULT_GEMINI_PRICING`; this
+provider does not mutate ``estimated_cost_usd`` on raw responses.
 
-The API key is read from the environment by configuration code
-(``GEMINI_API_KEY`` via :func:`agent_core.providers.config.provider_configs_from_env`)
-and passed in; it is never logged, returned, or persisted.  Tests use an
-injected deterministic transport (no network, no real credentials).
+API keys are read from the environment by configuration code
+(``GEMINI_API_KEY`` or ``GEMINI_API_KEYS`` via
+:func:`agent_core.providers.config.provider_configs_from_env`) and passed in;
+single-key callers keep exact single-key behavior, while multi-key callers can
+rotate across a :class:`~agent_core.providers.rate_limiter.KeyCooldownPool`
+on HTTP 429/503, rate-limit, or unavailable errors without ever logging raw
+API keys.  Tests use an injected deterministic transport (no network, no real
+credentials).
 """
 
 from __future__ import annotations
 
 import http.client
 import json
+import math
 import re
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -59,6 +66,7 @@ from ..errors import (
     ProviderUnavailableError,
 )
 from ..observability.logging import JsonLogger
+from ..observability.redaction import redact_text
 from .base import (
     ModelCapabilities,
     ModelMessage,
@@ -70,6 +78,7 @@ from .base import (
     ToolCallProposal,
 )
 from .http import HttpResponse, HttpTransport, UrllibTransport
+from .rate_limiter import KeyCooldownPool, is_throttle_error
 
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
 API_VERSION = "v1beta"
@@ -106,6 +115,17 @@ DEFAULT_GEMINI_MODELS: tuple[ModelSpec, ...] = (
     ModelSpec(
         name="gemini-4-neon",
         description="Frontier model with fast completion: 1M-token context, 64K output cap.",
+        capabilities=ModelCapabilities(
+            max_context_tokens=1_048_576,
+            max_output_tokens=65_536,
+            streaming=True,
+            structured_output=True,
+            tool_calls=True,
+        ),
+    ),
+    ModelSpec(
+        name="gemini-helium",
+        description="General-purpose model: 1M-token context, 64K output cap.",
         capabilities=ModelCapabilities(
             max_context_tokens=1_048_576,
             max_output_tokens=65_536,
@@ -252,6 +272,19 @@ def _take_pending_tool_name(pending: list[tuple[str | None, str]], message: Mode
     return message.name or "tool_response"
 
 
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse a numeric ``Retry-After`` header into a finite non-negative float."""
+    if not header_value:
+        return None
+    try:
+        parsed = float(header_value.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
 class GeminiProvider:
     """Google Gemini API provider implementing :class:`ModelProvider`."""
 
@@ -261,13 +294,16 @@ class GeminiProvider:
         self,
         *,
         name: str = "gemini",
-        api_key: str | None,
+        api_key: str | None = None,
         base_url: str = DEFAULT_BASE_URL,
         transport: HttpTransport | None = None,
         models: tuple[ModelSpec, ...] | None = None,
         timeout_seconds: float = 30.0,
         thinking_level: str | None = None,
         logger: JsonLogger | None = None,
+        api_keys: Sequence[str] | None = None,
+        key_pool: KeyCooldownPool | None = None,
+        key_cooldown_seconds: float = 30.0,
     ) -> None:
         if thinking_level is not None:
             normalized = thinking_level.strip().lower()
@@ -277,8 +313,49 @@ class GeminiProvider:
                     details={"field": "thinking_level", "allowed": sorted(THINKING_LEVELS)},
                 )
             thinking_level = normalized
+        if (
+            isinstance(key_cooldown_seconds, bool)
+            or not isinstance(key_cooldown_seconds, int | float)
+            or not math.isfinite(float(key_cooldown_seconds))
+            or key_cooldown_seconds < 0
+        ):
+            raise ConfigError(
+                "gemini key_cooldown_seconds must be a non-negative finite number",
+                details={"field": "key_cooldown_seconds"},
+            )
+        cleaned_api_key = api_key.strip() if isinstance(api_key, str) else None
+        if cleaned_api_key == "":
+            cleaned_api_key = None
+
+        cleaned_api_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for raw_key in api_keys or ():
+            if isinstance(raw_key, str):
+                candidate = raw_key.strip()
+                if candidate and candidate not in seen_keys:
+                    seen_keys.add(candidate)
+                    cleaned_api_keys.append(candidate)
+
         self.name = name
-        self._api_key = api_key
+        if key_pool is not None:
+            self._key_pool: KeyCooldownPool | None = key_pool
+            if cleaned_api_key is not None:
+                self._api_key: str | None = cleaned_api_key
+            elif cleaned_api_keys:
+                self._api_key = cleaned_api_keys[0]
+            else:
+                self._api_key = None
+        elif cleaned_api_keys:
+            self._key_pool = KeyCooldownPool(
+                cleaned_api_keys,
+                default_cooldown_seconds=float(key_cooldown_seconds),
+            )
+            self._api_key = cleaned_api_key if cleaned_api_key is not None else cleaned_api_keys[0]
+        else:
+            # Single-key mode: 100% backwards-compatible when only api_key is provided.
+            self._key_pool = None
+            self._api_key = cleaned_api_key
+        self._key_cooldown_seconds = float(key_cooldown_seconds)
         self._base_url = base_url.rstrip("/")
         self._transport: HttpTransport = transport or UrllibTransport()
         self._models = models if models is not None else DEFAULT_GEMINI_MODELS
@@ -296,19 +373,92 @@ class GeminiProvider:
                 return spec.capabilities
         return None
 
+    @property
+    def key_pool(self) -> KeyCooldownPool | None:
+        """The configured key cooldown pool, or ``None`` in single-key mode."""
+        return self._key_pool
+
+    @property
+    def has_credentials(self) -> bool:
+        """True when at least one API key is configured (single key or key pool)."""
+        if self._key_pool is not None and len(self._key_pool) > 0:
+            return True
+        return bool(self._api_key)
+
+    def key_pool_snapshot(self) -> list[dict[str, Any]] | None:
+        """Redacted status snapshot of the configured key pool, if any."""
+        return self._key_pool.snapshot() if self._key_pool is not None else None
+
     # -- wire helpers -------------------------------------------------------
-    def _headers(self) -> dict[str, str]:
-        if not self._api_key:
+    def _headers(self, *, api_key: str | None = None) -> dict[str, str]:
+        secret = api_key if api_key is not None else self._api_key
+        if not secret:
             raise ProviderAuthenticationError(
                 "gemini provider has no API key configured",
                 provider=self.name,
                 cause="missing_credentials",
             )
         return {
-            "x-goog-api-key": self._api_key,
+            "x-goog-api-key": secret,
             "content-type": "application/json",
             "accept": "application/json",
         }
+
+    def _acquire_attempt_key(self) -> tuple[int | None, str]:
+        """Acquire the API key for the next attempt."""
+        if self._key_pool is None:
+            if not self._api_key:
+                raise ProviderAuthenticationError(
+                    "gemini provider has no API key configured",
+                    provider=self.name,
+                    cause="missing_credentials",
+                )
+            return None, self._api_key
+        acquired = self._key_pool.acquire()
+        if acquired is None:
+            soonest = self._key_pool.soonest_available_in()
+            retry_after = soonest if soonest > 0 else None
+            raise ProviderRateLimitError(
+                "all gemini API keys are currently cooling down",
+                provider=self.name,
+                upstream_status=429,
+                retry_after_seconds=retry_after,
+                cause="all_keys_cooling_down",
+            )
+        return acquired
+
+    def _record_key_cooldown(
+        self,
+        *,
+        key_index: int,
+        err: ProviderError,
+        model: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        if self._key_pool is None:
+            return
+        cooldown_seconds = self._key_pool.mark_cooldown(
+            key_index,
+            retry_after_seconds=err.retry_after_seconds,
+        )
+        if self._log is not None:
+            snapshot = self._key_pool.snapshot()
+            key_label = (
+                snapshot[key_index]["label"]
+                if 0 <= key_index < len(snapshot)
+                else f"key#{key_index + 1}"
+            )
+            self._log.warning(
+                "provider.key_cooldown",
+                provider=self.name,
+                model=model,
+                request_id=request_id,
+                key_index=key_index,
+                key_label=key_label,
+                error_code=err.code,
+                upstream_status=err.upstream_status,
+                cooldown_seconds=cooldown_seconds,
+            )
 
     def _resolve_model(self, request: ModelRequest) -> str:
         if request.model:
@@ -497,11 +647,14 @@ class GeminiProvider:
         )
 
     # -- error normalization ---------------------------------------------------
-    def _sanitize(self, message: str) -> str:
+    def _sanitize(self, message: str, *, api_key: str | None = None) -> str:
         text = message
-        if self._api_key and len(self._api_key) >= 4:
-            text = text.replace(self._api_key, "[redacted]")
-        return text[:300]
+        secrets = [secret for secret in (self._api_key, api_key) if secret and len(secret) >= 4]
+        for secret in sorted(set(secrets), key=len, reverse=True):
+            text = text.replace(secret, "[redacted]")
+        if self._key_pool is not None:
+            text = self._key_pool.redact(text)
+        return redact_text(text)[:300]
 
     def _normalized_error(
         self,
@@ -509,6 +662,7 @@ class GeminiProvider:
         http_status: int | None,
         error: Any,
         retry_after: float | None = None,
+        api_key: str | None = None,
     ) -> ProviderError:
         upstream_code: str | None = None
         message = ""
@@ -518,8 +672,10 @@ class GeminiProvider:
             message = str(error.get("message") or "")
         elif isinstance(error, str):
             message = error
+        if upstream_code is not None:
+            upstream_code = self._sanitize(upstream_code, api_key=api_key)
         if message:
-            cause = self._sanitize(message)
+            cause = self._sanitize(message, api_key=api_key)
         elif http_status is not None:
             cause = f"http_{http_status}"
         else:
@@ -563,16 +719,10 @@ class GeminiProvider:
             return ProviderInvalidRequestError("provider rejected the request", **common)
         return ProviderError("provider returned an unexpected error", **common)
 
-    def _raise_for_response(self, response: HttpResponse) -> None:
-        if 200 <= response.status < 300:
-            return
-        retry_after: float | None = None
-        retry_header = response.header("retry-after")
-        if retry_header:
-            try:
-                retry_after = float(retry_header)
-            except ValueError:
-                retry_after = None
+    def _error_for_response(
+        self, response: HttpResponse, *, api_key: str | None = None
+    ) -> ProviderError:
+        retry_after = _parse_retry_after(response.header("retry-after"))
         try:
             body: Any = response.json()
         except ValueError:
@@ -580,135 +730,246 @@ class GeminiProvider:
         error: Any = None
         if isinstance(body, Mapping):
             error = body.get("error")
-        raise self._normalized_error(
+        return self._normalized_error(
             http_status=response.status,
             error=error,
             retry_after=retry_after,
+            api_key=api_key,
         )
 
-    # -- generate ------------------------------------------------------------
-    def generate(self, request: ModelRequest) -> ModelResponse:
-        headers = self._headers()
-        model = self._resolve_model(request)
-        url = self._url(model, stream=False)
-        payload = self._build_payload(request, model)
-        self._log_request(
-            request,
-            model=model,
-            max_output_tokens=request.max_output_tokens,
-            stream=False,
-        )
-        started = time.perf_counter()
-        try:
-            response = self._transport.request(
-                "POST",
-                url,
-                headers=headers,
-                body=json.dumps(payload).encode("utf-8"),
-                timeout_seconds=self._timeout_for(request),
-            )
-        except ProviderError as exc:
-            if exc.provider is None:
-                raise self._with_provider(exc) from exc
-            raise
-        latency_ms = (time.perf_counter() - started) * 1000.0
-        self._raise_for_response(response)
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise ProviderInvalidResponseError(
-                "provider response is not valid JSON",
-                provider=self.name,
-                cause="invalid_json",
-            ) from exc
-        if not isinstance(data, Mapping):
-            raise ProviderInvalidResponseError(
-                "provider response is not a JSON object",
-                provider=self.name,
-                cause="invalid_shape",
-            )
-        base = ModelResponse(
-            request_id=request.request_id,
-            provider=self.name,
-            model=model,
-            content="",
-            latency_ms=latency_ms,
-        )
-        return self._parse_response(base, data)
+    def _raise_for_response(self, response: HttpResponse, *, api_key: str | None = None) -> None:
+        if 200 <= response.status < 300:
+            return
+        raise self._error_for_response(response, api_key=api_key)
 
-    def _with_provider(self, exc: ProviderError) -> ProviderError:
+    def _sanitize_provider_error(
+        self, exc: ProviderError, *, api_key: str | None = None
+    ) -> ProviderError:
+        message = self._sanitize(exc.message, api_key=api_key)
         details = dict(exc.details)
         details["provider"] = self.name
-        replacement = type(exc)(exc.message, **{})
+        if isinstance(details.get("cause"), str):
+            details["cause"] = self._sanitize(details["cause"], api_key=api_key)
+        replacement = type(exc)(message)
         replacement.details = details
         replacement.provider = self.name
         replacement.upstream_status = exc.upstream_status
         replacement.retry_after_seconds = exc.retry_after_seconds
         return replacement
 
+    # -- generate ------------------------------------------------------------
+    def generate(self, request: ModelRequest) -> ModelResponse:
+        model = self._resolve_model(request)
+        url = self._url(model, stream=False)
+        payload = self._build_payload(request, model)
+        encoded_body = json.dumps(payload).encode("utf-8")
+        timeout = self._timeout_for(request)
+        self._log_request(
+            request,
+            model=model,
+            max_output_tokens=request.max_output_tokens,
+            stream=False,
+        )
+        max_attempts = len(self._key_pool) if self._key_pool is not None else 1
+        last_error: ProviderError | None = None
+
+        for _attempt in range(max_attempts):
+            key_index, api_key = self._acquire_attempt_key()
+            headers = self._headers(api_key=api_key)
+            started = time.perf_counter()
+            try:
+                response = self._transport.request(
+                    "POST",
+                    url,
+                    headers=headers,
+                    body=encoded_body,
+                    timeout_seconds=timeout,
+                )
+            except ProviderError as exc:
+                err = self._sanitize_provider_error(exc, api_key=api_key)
+                if self._key_pool is not None and key_index is not None and is_throttle_error(err):
+                    self._record_key_cooldown(
+                        key_index=key_index,
+                        err=err,
+                        model=model,
+                        request_id=request.request_id,
+                    )
+                    last_error = err
+                    continue
+                raise err from exc
+
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            if not (200 <= response.status < 300):
+                err = self._error_for_response(response, api_key=api_key)
+                if self._key_pool is not None and key_index is not None and is_throttle_error(err):
+                    self._record_key_cooldown(
+                        key_index=key_index,
+                        err=err,
+                        model=model,
+                        request_id=request.request_id,
+                    )
+                    last_error = err
+                    continue
+                raise err
+
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise ProviderInvalidResponseError(
+                    "provider response is not valid JSON",
+                    provider=self.name,
+                    cause="invalid_json",
+                ) from exc
+            if not isinstance(data, Mapping):
+                raise ProviderInvalidResponseError(
+                    "provider response is not a JSON object",
+                    provider=self.name,
+                    cause="invalid_shape",
+                )
+            base = ModelResponse(
+                request_id=request.request_id,
+                provider=self.name,
+                model=model,
+                content="",
+                latency_ms=latency_ms,
+            )
+            parsed_response = self._parse_response(base, data)
+            if self._key_pool is not None and key_index is not None:
+                self._key_pool.mark_success(key_index)
+            return parsed_response
+
+        assert last_error is not None
+        raise last_error
+
+    def _with_provider(self, exc: ProviderError) -> ProviderError:
+        return self._sanitize_provider_error(exc)
+
     # -- streaming -----------------------------------------------------------
     def stream(self, request: ModelRequest) -> Iterator[StreamChunk]:
-        headers = self._headers()
-        headers["accept"] = "text/event-stream"
         model = self._resolve_model(request)
         url = self._url(model, stream=True)
         payload = self._build_payload(request, model)
+        encoded_body = json.dumps(payload).encode("utf-8")
+        timeout = self._timeout_for(request)
         self._log_request(
             request,
             model=model,
             max_output_tokens=request.max_output_tokens,
             stream=True,
         )
-        started = time.perf_counter()
-        stream_cm = self._transport.stream_lines(
-            "POST",
-            url,
-            headers=headers,
-            body=json.dumps(payload).encode("utf-8"),
-            timeout_seconds=self._timeout_for(request),
-        )
-        with stream_cm as stream:
-            status = stream.status() if hasattr(stream, "status") else 200
-            if status != 200:
-                body_bytes = stream.body() if hasattr(stream, "body") else b""
-                error_response = HttpResponse(status=status, body=body_bytes)
-                self._raise_for_response(error_response)
-            emitted_any = False
+        max_attempts = len(self._key_pool) if self._key_pool is not None else 1
+        last_error: ProviderError | None = None
+
+        for _attempt in range(max_attempts):
+            key_index, api_key = self._acquire_attempt_key()
+            headers = self._headers(api_key=api_key)
+            headers["accept"] = "text/event-stream"
+            started = time.perf_counter()
             try:
-                for chunk in self._iter_sse(stream, request, model, started):
-                    if chunk.done:
-                        yield chunk
-                        return
-                    if chunk.delta:
-                        emitted_any = True
-                        yield chunk
+                stream_cm = self._transport.stream_lines(
+                    "POST",
+                    url,
+                    headers=headers,
+                    body=encoded_body,
+                    timeout_seconds=timeout,
+                )
             except ProviderError as exc:
-                if emitted_any or isinstance(exc, ProviderStreamError):
-                    raise ProviderStreamError(
-                        "provider stream was interrupted after partial output",
-                        provider=self.name,
-                        upstream_code=exc.details.get("upstream_code"),
-                        upstream_status=exc.upstream_status,
-                        cause=exc.message,
-                    ) from exc
-                raise
-            except (OSError, http.client.HTTPException) as exc:
-                # A socket reset / truncated chunked body can surface from the
-                # HTTP layer without going through the transport's own
-                # normalization.  Never let it escape raw: partial output is
-                # reported as a stream interruption, not silently completed.
-                cause = f"read_error: {type(exc).__name__}"
-                if emitted_any:
-                    raise ProviderStreamError(
-                        "provider stream was interrupted after partial output",
+                err = self._sanitize_provider_error(exc, api_key=api_key)
+                if self._key_pool is not None and key_index is not None and is_throttle_error(err):
+                    self._record_key_cooldown(
+                        key_index=key_index,
+                        err=err,
+                        model=model,
+                        request_id=request.request_id,
+                    )
+                    last_error = err
+                    continue
+                raise err from exc
+
+            with stream_cm as stream:
+                status = stream.status() if hasattr(stream, "status") else 200
+                if status != 200:
+                    body_bytes = stream.body() if hasattr(stream, "body") else b""
+                    raw_headers = stream.headers() if hasattr(stream, "headers") else {}
+                    error_response = HttpResponse(
+                        status=status,
+                        headers=dict(raw_headers) if isinstance(raw_headers, Mapping) else {},
+                        body=body_bytes,
+                    )
+                    err = self._error_for_response(error_response, api_key=api_key)
+                    if (
+                        self._key_pool is not None
+                        and key_index is not None
+                        and is_throttle_error(err)
+                    ):
+                        self._record_key_cooldown(
+                            key_index=key_index,
+                            err=err,
+                            model=model,
+                            request_id=request.request_id,
+                        )
+                        last_error = err
+                        continue
+                    raise err
+
+                emitted_any = False
+                completed = False
+                try:
+                    for chunk in self._iter_sse(stream, request, model, started, api_key=api_key):
+                        if chunk.done:
+                            completed = True
+                            yield chunk
+                            break
+                        if chunk.delta:
+                            emitted_any = True
+                            yield chunk
+                except ProviderError as exc:
+                    err = self._sanitize_provider_error(exc, api_key=api_key)
+                    if emitted_any or isinstance(err, ProviderStreamError):
+                        raise ProviderStreamError(
+                            "provider stream was interrupted after partial output",
+                            provider=self.name,
+                            upstream_code=err.details.get("upstream_code"),
+                            upstream_status=err.upstream_status,
+                            cause=err.message,
+                        ) from exc
+                    if (
+                        self._key_pool is not None
+                        and key_index is not None
+                        and is_throttle_error(err)
+                    ):
+                        self._record_key_cooldown(
+                            key_index=key_index,
+                            err=err,
+                            model=model,
+                            request_id=request.request_id,
+                        )
+                        last_error = err
+                        continue
+                    raise err from exc
+                except (OSError, http.client.HTTPException) as exc:
+                    # A socket reset / truncated chunked body can surface from the
+                    # HTTP layer without going through the transport's own
+                    # normalization.  Never let it escape raw: partial output is
+                    # reported as a stream interruption, not silently completed.
+                    cause = f"read_error: {type(exc).__name__}"
+                    if emitted_any:
+                        raise ProviderStreamError(
+                            "provider stream was interrupted after partial output",
+                            provider=self.name,
+                            cause=cause,
+                        ) from exc
+                    raise ProviderUnavailableError(
+                        "provider stream failed before any output",
                         provider=self.name,
                         cause=cause,
                     ) from exc
-                raise ProviderUnavailableError(
-                    "provider stream failed before any output",
-                    provider=self.name,
-                    cause=cause,
-                ) from exc
+                if completed and self._key_pool is not None and key_index is not None:
+                    self._key_pool.mark_success(key_index)
+                return
+
+        assert last_error is not None
+        raise last_error
 
     def _iter_sse(
         self,
@@ -716,6 +977,8 @@ class GeminiProvider:
         request: ModelRequest,
         model: str,
         started: float,
+        *,
+        api_key: str | None = None,
     ) -> Iterator[StreamChunk]:
         content_parts: list[str] = []
         proposals: list[ToolCallProposal] = []
@@ -741,7 +1004,9 @@ class GeminiProvider:
             if not isinstance(event, Mapping):
                 continue
             if event.get("error") is not None:
-                raise self._normalized_error(http_status=None, error=event.get("error"))
+                raise self._normalized_error(
+                    http_status=None, error=event.get("error"), api_key=api_key
+                )
             candidates = event.get("candidates")
             if isinstance(candidates, list) and candidates and isinstance(candidates[0], Mapping):
                 candidate = candidates[0]
@@ -793,18 +1058,44 @@ class GeminiProvider:
         consumes no model tokens.  The identifier from each ``models/{id}``
         resource name is returned without the ``models/`` prefix.
         """
-        headers = self._headers()
         timeout = timeout_seconds if timeout_seconds else self._timeout
         url = f"{self._base_url}/{API_VERSION}/models?pageSize={_MAX_MODELS_PAGE_SIZE}"
-        try:
-            response = self._transport.request(
-                "GET", url, headers=headers, body=None, timeout_seconds=timeout
-            )
-        except ProviderError as exc:
-            if exc.provider is None:
-                raise self._with_provider(exc) from exc
-            raise
-        self._raise_for_response(response)
+        max_attempts = len(self._key_pool) if self._key_pool is not None else 1
+        last_error: ProviderError | None = None
+        response: HttpResponse | None = None
+
+        for _attempt in range(max_attempts):
+            key_index, api_key = self._acquire_attempt_key()
+            headers = self._headers(api_key=api_key)
+            try:
+                attempt_response = self._transport.request(
+                    "GET", url, headers=headers, body=None, timeout_seconds=timeout
+                )
+            except ProviderError as exc:
+                err = self._sanitize_provider_error(exc, api_key=api_key)
+                if self._key_pool is not None and key_index is not None and is_throttle_error(err):
+                    self._record_key_cooldown(key_index=key_index, err=err, model="models.list")
+                    last_error = err
+                    continue
+                raise err from exc
+
+            if not (200 <= attempt_response.status < 300):
+                err = self._error_for_response(attempt_response, api_key=api_key)
+                if self._key_pool is not None and key_index is not None and is_throttle_error(err):
+                    self._record_key_cooldown(key_index=key_index, err=err, model="models.list")
+                    last_error = err
+                    continue
+                raise err
+
+            response = attempt_response
+            if self._key_pool is not None and key_index is not None:
+                self._key_pool.mark_success(key_index)
+            break
+
+        if response is None:
+            assert last_error is not None
+            raise last_error
+
         try:
             data = response.json()
         except ValueError as exc:

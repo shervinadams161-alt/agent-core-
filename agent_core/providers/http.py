@@ -249,6 +249,15 @@ class _ErrorStream:
     def status(self) -> int:
         return int(self._error.code)
 
+    def headers(self) -> dict[str, str]:
+        raw_headers = getattr(self._error, "headers", None)
+        if raw_headers is None:
+            return {}
+        try:
+            return {k: v for k, v in raw_headers.items()}
+        except Exception:
+            return {}
+
     def body(self) -> bytes:
         try:
             return self._error.read() if self._error.fp is not None else b""

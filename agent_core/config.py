@@ -19,6 +19,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -389,13 +390,10 @@ class Settings:
             rate_limit_min_interval_seconds=_float(
                 "AGENT_CORE_RATE_LIMIT_MIN_INTERVAL_SECONDS", "0"
             ),
-            gemini_api_keys=(
-                _parse_list(source.get("GEMINI_API_KEYS"))
-                or (
-                    (source["GEMINI_API_KEY"].strip(),)
-                    if source.get("GEMINI_API_KEY", "").strip()
-                    else ()
-                )
+            gemini_api_keys=_parse_api_keys(
+                source.get("GEMINI_API_KEY"),
+                source.get("AGENT_CORE_GEMINI_API_KEY"),
+                source.get("GEMINI_API_KEYS"),
             ),
             persona_config_path=(
                 Path(source["AGENT_CORE_PERSONA_FILE"].strip())
@@ -742,6 +740,21 @@ def _parse_list(raw: str | None) -> tuple[str, ...]:
     if not raw:
         return ()
     return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _parse_api_keys(*raw_values: str | None) -> tuple[str, ...]:
+    """Extract ordered, deduplicated non-empty API keys from env values."""
+    keys: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values:
+        if not raw:
+            continue
+        for piece in re.split(r"[,\n]+", raw):
+            cleaned = piece.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
+    return tuple(keys)
 
 
 def _parse_bool(raw: str | None, *, default: bool, name: str) -> bool:
