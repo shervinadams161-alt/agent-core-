@@ -122,6 +122,26 @@ class TestUiAsset:
         # The noVNC deep link is the only absolute service URL the page needs.
         assert 'id="novncLiveLink"' in html
 
+    def test_chat_is_wired_to_the_real_endpoint(self) -> None:
+        html = _ui_html()
+        assert 'apiBase + "/v1/chat"' in html
+        assert "window.acLiveChat" in html
+        assert 'id="chatLiveBadge"' in html
+        assert 'id="chatModeNote"' in html
+        # The old preview-only placeholder explanation must be gone.
+        assert "گفت‌وگوی زنده به توکن اختصاصی عامل نیاز دارد" not in html
+
+    def test_chat_no_token_and_loading_states_exist(self) -> None:
+        html = _ui_html()
+        # No-token sends must say the message was not sent and point to settings.
+        assert "پیام شما ارسال نشد" in html
+        assert "کلیدهای API" in html
+        # A thinking indicator while awaiting the provider reply.
+        assert "در حال فکر کردن" in html
+        assert "chatInFlight" in html
+        # Replies are rendered as text, never injected as HTML.
+        assert "thinking.bubble.textContent" in html
+
 
 @pytest.fixture()
 def server(container: Container) -> Any:

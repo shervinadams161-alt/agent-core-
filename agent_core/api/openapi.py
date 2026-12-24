@@ -510,6 +510,38 @@ ROUTES: tuple[RouteSpec, ...] = (
             B("max_output_tokens", "integer"),
         ),
     ),
+    _route(
+        "POST",
+        "/v1/chat",
+        "synchronous chat reply via the model router (Control Panel)",
+        "chat",
+        body=(
+            B(
+                "message",
+                "string",
+                "User message (required, non-empty, max 8000 characters).",
+                required=True,
+            ),
+            B(
+                "model",
+                "string",
+                "Optional model name; defaults to the persona chat policy "
+                "(gemini-3.5-flash-lite when exposed) or the router default.",
+            ),
+            B(
+                "conversation_id",
+                "string",
+                "Optional client conversation identifier, echoed in the response.",
+            ),
+            B(
+                "system_hint",
+                "string",
+                "Optional soft hint appended after the server persona prompt "
+                "(max 1000 characters; cannot override the locked persona).",
+            ),
+        ),
+        success=(200,),
+    ),
     # -- memories -----------------------------------------------------------
     _route(
         "POST",

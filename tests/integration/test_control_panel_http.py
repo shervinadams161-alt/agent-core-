@@ -7,6 +7,7 @@ headers are introduced for cross-origin callers.
 
 from __future__ import annotations
 
+import json
 import urllib.error
 import urllib.request
 
@@ -46,6 +47,35 @@ class TestControlPanelHttp:
                 raise AssertionError("expected 401")
             except urllib.error.HTTPError as err:
                 assert err.code == 401
+
+            # Live chat over the same socket: 401 without a token, then a
+            # real (mock-provider) reply with the test fixture token.
+            chat_request = urllib.request.Request(
+                f"{base}/v1/chat",
+                data='{"message": "سلام"}'.encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(chat_request, timeout=5)
+                raise AssertionError("expected 401")
+            except urllib.error.HTTPError as err:
+                assert err.code == 401
+
+            chat_request = urllib.request.Request(
+                f"{base}/v1/chat",
+                data='{"message": "سلام"}'.encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer test-token",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(chat_request, timeout=5) as resp:
+                assert resp.status == 200
+                payload = json.loads(resp.read().decode("utf-8"))
+                assert "سلام" in payload["reply"]
+                assert payload["model"] == "mock-fast"
         finally:
             server.shutdown()
             container.close()

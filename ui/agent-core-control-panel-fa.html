@@ -1630,6 +1630,7 @@
                     </button>
                   </div>
                   <span class="chip chip-teal"><span class="dot dot-teal"></span>فرمانده</span>
+                  <span class="chip chip-amber" id="chatLiveBadge">پیش‌نمایش گفت‌وگو</span>
                 </div>
 
                 <!-- تب گفت‌وگوی دستیار -->
@@ -1714,6 +1715,7 @@
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                     </button>
                   </div>
+                  <div id="chatModeNote" style="font-size:11px;color:var(--text-muted);margin-top:6px;">حالت پیش‌نمایش: گفت‌وگوی نمونهٔ بالا نمایشی است. برای گفت‌وگوی زنده در «تنظیمات ← کلیدهای API» توکن را وارد و «اتصال» را بزنید؛ پیام‌ها از <span class="mono-ltr">POST /v1/chat</span> ارسال می‌شوند.</div>
                 </div>
               </div>
 
@@ -2794,14 +2796,15 @@
       showToast("پیش‌نمایش: رد واقعی فقط برای تأییدیهٔ در انتظارِ خوانده‌شده از API انجام می‌شود");
     });
 
-    // ارسال پیام چت
+    // ارسال پیام چت — لایهٔ زنده (پایین صفحه) در صورت وجود از POST /v1/chat استفاده می‌کند
     function sendChatMessage() {
       const input = document.getElementById("chatInput");
       const text = input.value.trim();
       if (!text) return;
+      if (typeof window.acLiveChat === "function") { window.acLiveChat(text); return; }
       input.value = "";
       const view = document.getElementById("chatPersonaView");
-      const now = "۰۸:۴۳";
+      const now = new Date().toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit" });
       const userEl = document.createElement("div");
       userEl.className = "msg-row user";
       userEl.innerHTML = `<div class="msg-meta">شما · ${now}</div><div class="bubble bubble-user"></div>`;
@@ -2812,7 +2815,7 @@
       setTimeout(() => {
         const reply = document.createElement("div");
         reply.className = "msg-row assistant";
-        reply.innerHTML = `<div class="msg-meta">agent-core · ${now} · <span class="mono-ltr">gemini-3.5-flash-lite</span></div><div class="bubble bubble-assistant">(پیش‌نمایش) پیام شما به API ارسال نشد؛ گفت‌وگوی زنده به توکن اختصاصی عامل نیاز دارد. متن بالا فقط در پوستهٔ نمایشی ثبت شد.</div>`;
+        reply.innerHTML = `<div class="msg-meta">agent-core · ${now}</div><div class="bubble bubble-assistant">(پیش‌نمایش) پیام شما به API ارسال نشد؛ لایهٔ زنده در دسترس نیست. متن بالا فقط در پوستهٔ نمایشی ثبت شد.</div>`;
         view.appendChild(reply);
         view.scrollTop = view.scrollHeight;
       }, 450);
@@ -3140,6 +3143,8 @@
       var bearerToken = "";
       var operatorKey = "";
       var liveApprovalId = null;
+      var chatInFlight = false;
+      var chatConversationId = "";
 
       function byId(id) { return document.getElementById(id); }
       function toast(msg) { if (typeof showToast === "function") showToast(msg); }
@@ -3430,10 +3435,13 @@
         } catch (e) {
           bearerToken = "";
           operatorKey = "";
+          chatConversationId = "";
+          setChatMode(false);
           setLiveLine("اتصال ناموفق: " + e.message);
           toast("اتصال ناموفق — جزئیات در بخش تنظیمات");
           return;
         }
+        setChatMode(true);
         await runCollector("ارائه‌دهندگان", loadProviders);
         await runCollector("مدل‌ها", loadModels);
         await runCollector("عامل‌ها", loadAgents);
@@ -3442,10 +3450,149 @@
         await runCollector("گزارش بودجه", loadBudget);
       }
 
+      function fmtClock() {
+        try {
+          return new Date().toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit" });
+        } catch (e) {
+          return "";
+        }
+      }
+
+      function setChatMode(live) {
+        var badge = byId("chatLiveBadge");
+        if (badge) {
+          badge.className = "chip " + (live ? "chip-green" : "chip-amber");
+          badge.textContent = live ? "زنده · POST /v1/chat" : "پیش‌نمایش گفت‌وگو";
+        }
+        var note = byId("chatModeNote");
+        if (note) {
+          note.textContent = live
+            ? "گفت‌وگوی زنده فعال است: پیام‌ها با توکن همین نشست به POST /v1/chat ارسال می‌شوند و پاسخ واقعی سرور نمایش داده می‌شود."
+            : "حالت پیش‌نمایش: برای گفت‌وگوی زنده در «تنظیمات ← کلیدهای API» توکن را وارد و «اتصال» را بزنید؛ پیام‌ها از POST /v1/chat ارسال می‌شوند.";
+        }
+      }
+
+      function appendChatBubble(kind, metaText, text) {
+        var view = byId("chatPersonaView");
+        if (!view) return null;
+        var row = document.createElement("div");
+        row.className = "msg-row " + kind;
+        var meta = document.createElement("div");
+        meta.className = "msg-meta";
+        meta.textContent = metaText;
+        var bubble = document.createElement("div");
+        bubble.className = "bubble bubble-" + kind;
+        bubble.textContent = text;
+        row.appendChild(meta);
+        row.appendChild(bubble);
+        view.appendChild(row);
+        view.scrollTop = view.scrollHeight;
+        return { row: row, meta: meta, bubble: bubble };
+      }
+
+      function chatErrorText(status, err) {
+        var code = (err && err.code) || "";
+        var detail = err && err.details ? err.details : {};
+        if (status === 401) {
+          return "نشست معتبر نیست (401) — توکن نامعتبر یا منقضی است؛ در «تنظیمات ← کلیدهای API» دوباره متصل شوید. پیام ارسال نشد.";
+        }
+        if (status === 400 && code === "provider_not_configured") {
+          return "کلید ارائه‌دهنده روی سرور تنظیم نشده است (400) — مثلاً GEMINI_API_KEY روی سرور موجود نیست؛ از مدیر سرور بخواهید آن را تنظیم کند و دوباره تلاش کنید.";
+        }
+        if (status === 400) {
+          return "پیام رد شد (400)" + (err && err.message ? ": " + err.message : "") + "؛ متن پیام را بررسی و دوباره تلاش کنید.";
+        }
+        if (status === 409) {
+          return "مدل درخواستی روی سرور در دسترس نیست (409)؛ تنظیمات مدل سرور را بررسی کنید و دوباره تلاش کنید.";
+        }
+        if (status === 429) {
+          var wait = detail.retry_after_seconds ? " (Retry-After: " + detail.retry_after_seconds + "s)" : "";
+          return "ارائه‌دهنده محدود شده است (429)" + wait + "؛ کمی بعد دوباره تلاش کنید.";
+        }
+        if (status === 503) {
+          return "ارائه‌دهنده در دسترس نیست (503)؛ لحظاتی بعد دوباره تلاش کنید.";
+        }
+        return "خطای سرور (" + status + ")" + (err && err.message ? ": " + err.message : "") + "؛ دوباره تلاش کنید.";
+      }
+
+      window.acLiveChat = async function (text) {
+        var input = byId("chatInput");
+        var sendBtn = byId("sendChatBtn");
+        if (chatInFlight) return;
+        if (!bearerToken) {
+          appendChatBubble(
+            "assistant",
+            "agent-core · " + fmtClock(),
+            "برای ارسال پیام زنده ابتدا در «تنظیمات ← کلیدهای API» توکن دسترسی را وارد و «اتصال» را بزنید. پیام شما ارسال نشد و در کادر پیام باقی ماند."
+          );
+          toast("برای گفت‌وگوی زنده ابتدا در تنظیمات ← کلیدهای API متصل شوید");
+          if (input) input.focus();
+          return;
+        }
+        chatInFlight = true;
+        if (input) { input.value = ""; input.disabled = true; }
+        if (sendBtn) sendBtn.disabled = true;
+        appendChatBubble("user", "شما · " + fmtClock(), text);
+        var thinking = appendChatBubble("assistant", "agent-core · " + fmtClock(), "در حال فکر کردن…");
+        if (thinking && thinking.bubble) {
+          var dot = document.createElement("span");
+          dot.className = "spinner-dot";
+          dot.style.display = "inline-block";
+          dot.style.verticalAlign = "middle";
+          dot.style.marginLeft = "6px";
+          thinking.bubble.insertBefore(dot, thinking.bubble.firstChild);
+        }
+        try {
+          if (!chatConversationId) {
+            chatConversationId = "panel-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1000000).toString(36);
+          }
+          var payload = { message: text, conversation_id: chatConversationId };
+          var routingSelect = document.querySelector("#routingTableBody select");
+          var chosenModel = routingSelect ? String(routingSelect.value || "").trim() : "";
+          if (chosenModel) payload.model = chosenModel;
+          var resp = await fetch(apiBase + "/v1/chat", {
+            method: "POST",
+            headers: {
+              "Accept": "application/json",
+              "Content-Type": "application/json",
+              "Authorization": "Bearer " + bearerToken
+            },
+            body: JSON.stringify(payload)
+          });
+          var data = null;
+          try { data = await resp.json(); } catch (e) { data = null; }
+          if (!resp.ok) {
+            var errObj = (data && data.error) || {};
+            if (thinking) {
+              thinking.meta.textContent = "agent-core · خطا · " + resp.status + (errObj.code ? " · " + errObj.code : "");
+              thinking.bubble.textContent = chatErrorText(resp.status, errObj);
+            }
+            return;
+          }
+          var latency = typeof data.latency_ms === "number" ? " · " + Math.round(data.latency_ms) + "ms" : "";
+          if (thinking) {
+            thinking.meta.textContent = "agent-core · " + fmtClock() + " · " + (data.model || "—") + " · " + (data.provider || "—") + latency;
+            thinking.bubble.textContent = String(data.reply || "پاسخ خالی از سرور رسید.");
+          }
+          if (data.conversation_id) chatConversationId = String(data.conversation_id);
+        } catch (e) {
+          if (thinking) {
+            thinking.meta.textContent = "agent-core · خطای شبکه";
+            thinking.bubble.textContent = "پاسخ API دریافت نشد (خطای شبکه). نشانی API: " + apiBase + " — از نشانی هم‌مبدا صفحه را باز کنید و دوباره تلاش کنید.";
+          }
+        } finally {
+          chatInFlight = false;
+          if (input) { input.disabled = false; input.focus(); }
+          if (sendBtn) sendBtn.disabled = false;
+        }
+      };
+
       window.acDisconnect = function () {
         bearerToken = "";
         operatorKey = "";
         liveApprovalId = null;
+        chatConversationId = "";
+        setChatMode(false);
         setLiveLine("اتصال زنده قطع شد — حالت پیش‌نمایش");
       };
 

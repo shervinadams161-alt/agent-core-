@@ -185,8 +185,10 @@ With the API server running (quick start step 2 above), open
 <http://127.0.0.1:8430/ui/agent-core-control-panel-fa.html> — it is served
 same-origin by the API itself, so no CORS or extra server is involved. Paste
 the API token into Settings → API keys to load live health/provider/model/
-agent/event data; the token (and optional operator key) stay only in the
-tab’s memory and are never stored or shown. Controls without a backing API
+agent/event data and to use the live chat composer (`POST /v1/chat`, one
+synchronous turn through the model router — try sending «سلام»); the token
+(and optional operator key) stay only in the tab’s memory and are never
+stored or shown. Controls without a backing API
 endpoint are labelled preview in the page. See
 [`docs/CONTROL_PANEL.md`](docs/CONTROL_PANEL.md) for the live-versus-preview
 breakdown.

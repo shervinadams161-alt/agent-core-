@@ -61,11 +61,45 @@ pill. After connecting with a token it reads, same-origin:
 | Operations log tab | `GET /v1/events` |
 | Approval card (binds a real pending approval) | `GET /v1/approvals`, decision via `POST /v1/approvals/{id}/decision` (operator key required) |
 | Budget KPIs and per-model cost | `GET /v1/budget/report` (operator key required) |
+| Chat composer (composer screen) | `POST /v1/chat` (single synchronous turn; see below) |
 | noVNC button | Link to `http://<page-host>:6080/vnc.html` |
 
+### Live chat
+
+After connecting with the API token above, the chat composer sends each
+message to `POST /v1/chat` with the in-memory bearer token and shows the
+server's real reply (with the responding model, provider and latency). The
+model is the current value of the first model-routing dropdown (the daily
+chat row), sent per request — changing that dropdown does not persist any
+server routing change. With no token entered, sending shows an inline
+message directing you to Settings → API keys and does **not** send anything;
+while a reply is in flight the composer is disabled so a message cannot be
+submitted twice. Errors are shown as returned (401 wrong/expired token, 400
+server provider credentials not configured — e.g. `GEMINI_API_KEY` unset on
+the server, 429 rate limited, 503 provider unavailable, network failure);
+a failed send never renders a fake reply. The endpoint is stateless and
+single-turn: the page keeps the visible transcript in the tab and echoes one
+`conversation_id` per tab session, but the server does not persist or
+resend chat history. The seeded sample conversation at the top of the chat
+pane remains labelled preview content.
+
+To test live Gemini chat locally, configure the key on the **server** only,
+start the API, connect in the page, and send `سلام`:
+
+```sh
+GEMINI_API_KEY=... .venv/bin/python -m agent_core serve --port 8430
+# open http://127.0.0.1:8430/ui/agent-core-control-panel-fa.html ,
+# Settings → API keys → enter AGENT_CORE_API_TOKEN → «اتصال», then send «سلام»
+
+# equivalent direct check:
+curl -s http://127.0.0.1:8430/v1/chat \
+  -H "Authorization: Bearer $AGENT_CORE_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"message": "سلام", "model": "gemini-3.5-flash-lite"}'
+```
+
 Everything else is a clearly labelled preview, because the API has no such
-endpoint yet: chat (live conversations need a scoped agent token, not the
-operator bearer), the isolated terminal/shell and file saving, browser
+endpoint yet: the isolated terminal/shell and file saving, browser
 actions/screenshots inside the page, the mission table (there is no
 mission-list endpoint), Telegram channels, persona-memory edits, key-pool
 add/toggle/delete (the pool is managed on the server from the environment),
